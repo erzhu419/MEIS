@@ -291,6 +291,8 @@ def run_mvp(seed: int, model_name: str = "gpt-5.4", *,
             sanity_retry: bool = False,
             structured_channel: bool = False,
             persist_belief_path: str | None = None,
+            prior_query_override: str | None = None,
+            config_tag_suffix: str | None = None,
             num_experiments: int = 10, num_evals: int = 10,
             com_limit: int = 200, include_prior: bool = True,
             temperature: float = 0.0, max_tokens: int = 512):
@@ -299,7 +301,10 @@ def run_mvp(seed: int, model_name: str = "gpt-5.4", *,
     np.random.seed(seed)
 
     env_cls, goal_cls = ENV_REGISTRY[env_name]
-    prior_query = PRIOR_QUERIES[env_name]
+    # PR-1 anti-echo control: if an override is passed, retrieve priors for
+    # a DIFFERENT env's query string — same library, different query.
+    prior_query = prior_query_override if prior_query_override \
+                    else PRIOR_QUERIES[env_name]
 
     library = PriorLibrary.load_default()
     env = env_cls()
@@ -446,6 +451,8 @@ def run_mvp(seed: int, model_name: str = "gpt-5.4", *,
     tag = config_tag(scientist_priors, novice_priors, echo_anchor,
                      prior_k=prior_k, sanity_retry=sanity_retry,
                      structured_channel=structured_channel)
+    if config_tag_suffix:
+        tag = f"{tag}_{config_tag_suffix}"
     out_dir = RUNS_ROOT / env_name / tag
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -520,6 +527,16 @@ if __name__ == "__main__":
                         "store at DIR (auto-init from prior library if missing). "
                         "Currently only alice_charlie is wired; other envs are "
                         "silently skipped on the evidence side.")
+    p.add_argument("--prior-query-override", type=str, default=None,
+                   help="PR-1 anti-echo control: retrieve priors using this query "
+                        "string instead of the env-default one. Useful for "
+                        "injecting irrelevant-domain priors while keeping the "
+                        "prompt structure identical (e.g. use peregrines query "
+                        "for dugongs env to supply bird-count priors to a "
+                        "length-growth task).")
+    p.add_argument("--config-tag-suffix", type=str, default=None,
+                   help="Appended to the auto-generated run directory name "
+                        "(e.g. 'irrelevant' to tag an anti-echo variant).")
     args = p.parse_args()
     run_mvp(
         seed=args.seed, model_name=args.model, env_name=args.env,
@@ -530,4 +547,6 @@ if __name__ == "__main__":
         sanity_retry=args.sanity_retry,
         structured_channel=args.structured_channel,
         persist_belief_path=args.persist_belief,
+        prior_query_override=args.prior_query_override,
+        config_tag_suffix=args.config_tag_suffix,
     )
