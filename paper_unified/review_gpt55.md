@@ -1,94 +1,94 @@
 ## Summary (3-5 sentences)
-The paper proposes MEIS, a PPL/LLM pipeline for scoring hypothesis coherence via target-latent posterior drift plus a graph-edit penalty, and extends the same “minimum embedding” idea to cross-network structural transfer. The strongest empirical result is not the primary predictive endpoint but a secondary regex-based scientist-output shift under relevant prior injection. The within-network coherence claims are substantially narrowed by the authors’ own negative results: LLM-mediated encodings preserve orphan-last on only 1/3 benchmarks, and both global and context-dependent $\sigma$-flooring fail. The paper delivers a detailed system specification and several useful diagnostics, but not a convincing validated method for hypothesis coherence discovery.
+The paper defines a coherence score \(D(h,\mathcal B)\) combining posterior KL drift with a BIC-like graph-edit penalty, then asks whether LLM translation of natural-language hypotheses into PPL edits preserves the intended ranking. The strongest delivered result is negative: on three author-constructed coherence benchmarks, hand-coded encodings give orphan-last \(3/3\), while LLM encodings give \(1/3\), apparently due mainly to LLM-chosen observation \(\sigma\). The anti-echo experiment shows relevant priors change LLM scientist prose, but the pre-registered predictive MAE endpoint is null/marginal. The cross-network transfer section is mostly a toy/fixture validation and does not substantively support broad transfer claims.
 
-## Strengths
-- The abstract and introduction are unusually explicit about negative results: primary MAE is null/marginal, orphan-last collapses under LLM encoders, and blind tier discovery fails.
-- PR-1 anti-echo factorial in §3.3 is a real control: relevant priors beat both no-prior and irrelevant-prior on all 5 regex tiers after Holm correction.
-- §4.4–§4.5 correctly diagnose the encoding-invariance gap as mainly due to LLM-emitted $\sigma$, not graph structure.
-- Table 18 / §4.8 blind ablation is valuable: it shows the contradictory tier collapses when kind hints and LLM $\sigma$ choices are removed.
-- Proposition 1 is carefully scoped as a sufficient condition, not a universal orphan-last theorem.
-- The paper repeatedly distinguishes hand-coded fixtures from LLM-mediated results, avoiding several overclaims common in this area.
+## Strengths (bullet list, max 6)
+- Eq. (1) is a clear, inspectable scoring rule with explicit separation of posterior drift and structural penalty.
+- The paper is unusually honest about failed fixes: PR-7 flooring and K \(z\)-thresholding are both reported as failures.
+- Table 1 directly exposes the main failure mode: LLM \(\sigma\)-choices can make in-vocabulary claims outrank orphans.
+- The anti-echo factorial includes an irrelevant-prior control, which is the right control for prompt-echo concerns.
+- The limitations section acknowledges key gaps: no human raters, mostly author-constructed benchmarks, small \(n\), no MC uncertainty on \(D\).
+- Cached LLM outputs and unit tests, if actually released, would help reproducibility.
 
 ## Concerns
 
-1. **Primary empirical claim is not supported by the registered endpoint**  
-   - where in the paper: Abstract; §3.3; Conclusion  
-   - the actual issue: The pre-registered primary endpoint is novice-side predictive MAE, but it is null on Dugong and does not survive Holm correction on Peregrines. The reliable result is a secondary regex mention-rate endpoint, which measures LLM prose behavior rather than inference quality. The paper’s system framing still risks implying MEIS improves scientific inference, while the main endpoint does not show that.  
+1. **Abstract overstates “powered” and “impossibility” relative to evidence**  
+   - where in the paper: Abstract; §3 / Claim 1; §5 limitations  
+   - the actual issue: The abstract calls the anti-echo study “powered” and presents an “empirical impossibility argument,” but the actual evidence is small, fixture-based, and limited to two hand-designed rule families with sparse sweeps. The paper itself later admits no formal impossibility against arbitrary encoding-only functions and no MC uncertainty on threshold-sensitive \(D\) values.  
+   - severity: MAJOR  
+   - concrete fix the authors could make: Rephrase abstract/title-level claims as “failure of two natural \(\sigma\)-normalization families on three constructed benchmarks,” and remove “impossibility” unless a formal indistinguishability pair with identical encoding features and different required outputs is shown.
+
+2. **Proposition 1 is mathematically mostly tautological and needs stronger probabilistic conditions**  
+   - where in the paper: §2, Proposition 1 and proof  
+   - the actual issue: The proposition proves that if the orphan evidence is conditionally independent of \(\theta^*\) and \(\lambda|\Delta|\) exceeds the maximum competitor drift, then the orphan scores higher. This is essentially by definition of \(D\). The proof also silently assumes a valid BN/PPL Markov factorization under deterministic PyMC nodes, positive/regular conditional distributions for observed evidence, and that conditioning on \(\mathcal D,E_h\) is well-defined.  
+   - severity: MAJOR  
+   - concrete fix the authors could make: State explicit regularity assumptions: strictly positive densities or well-defined regular conditionals, treatment of deterministic nodes, finite KL, and support compatibility. Recast the result as a calibration lemma rather than a substantive theorem.
+
+3. **The “metric discovers coherence tier” claim is not earned; tier labels are LLM/self-declared**  
+   - where in the paper: §3.1–§3.4, §3.5 Claim 1, §4 LLM-as-judge panel  
+   - the actual issue: The held-out kind ordering is based on LLM-generated/declared labels, and the LLM-as-judge panel is explicitly not human-validated. Thus the system is partly judged against the same class of models that produce the encodings. The observed failure of H\(_1\)_taller shows that “declared kind” and encoded evidence can diverge, but this does not establish a ground-truth coherence tier.  
    - severity: BLOCKING  
-   - concrete fix the authors could make: Reframe the main empirical claim as “MEIS changes scientist-side NL behavior under anti-echo controls” and move predictive-accuracy improvement to an explicitly unproven hypothesis. Remove or demote language suggesting improved inference quality.
+   - concrete fix the authors could make: Add blinded human/domain-expert labels for in-vocab/orphan/contradict tiers, report agreement, and evaluate \(D\) against those labels rather than LLM-declared kind orderings.
 
-2. **Inconsistent reported Peregrines MAE correction values**  
-   - where in the paper: Abstract says Holm-adj $p=0.064$; §3.3 says $p=0.064$; Conclusion says $p_{\mathrm{adj}}=0.092$ and “$-25\%$”  
-   - the actual issue: The paper reports two different adjusted $p$-values and slightly different relative improvements for the same primary endpoint. This matters because the result is near the significance threshold and is one of the main headline numbers.  
+4. **Cross-family validation does not defeat single-family sycophancy worries**  
+   - where in the paper: §3, §4 LLM-as-judge panel, §5 “Cross-family validation needs…”  
+   - the actual issue: The three encoders are all frontier closed models likely trained on overlapping corpora; the judging panel is 4 OpenAI + 4 Google; the Gemini scientist pilot \(n=6\) replicated only \(1/3\) tiers with two reversals. This does not establish independence from shared LLM priors or prompt-induced agreement.  
    - severity: MAJOR  
-   - concrete fix the authors could make: Audit the PR-1 analysis script and report one consistent raw $p$, adjusted $p$, correction family, and relative MAE reduction throughout.
+   - concrete fix the authors could make: Include at least one open-weight model family and human raters; pre-register prompts; report per-family results without min-over-encoders; remove “cross-family validation” as evidence against sycophancy unless replication improves.
 
-3. **Statistical testing choices are under-justified for small, discrete, LLM-generated outputs**  
-   - where in the paper: §3.2–§3.3, Tables 1–3; §3.8, Table 6  
-   - the actual issue: One-sided Mann–Whitney U tests on regex count distributions with $n=16$ or $n\approx30$ are used as headline tests. Counts are zero-inflated, bounded, and generated by repeated calls to similar LLM prompts; independence and stochastic exchangeability are not established. The $n=6$ Gemini replication reports a Holm-significant result, but with 0/6 vs 4/6 the evidence is fragile and should not be described as “confirming” the effect.  
+5. **Min-over-encoders is an optimistic and poorly justified aggregation rule**  
+   - where in the paper: §3.1, Table 1  
+   - the actual issue: Taking \(\min D\) over encoders gives each claim the most favorable translation but does not correspond to an operational pipeline unless the system can know which encoder is best per claim. It can also mask instability and is not compared to mean/median/worst-case aggregation.  
    - severity: MAJOR  
-   - concrete fix the authors could make: Use permutation or exact tests appropriate to the observed count distributions; report effect sizes with confidence intervals; avoid “confirming” language for $n=6$; specify whether seeds, conversations, and API calls are independent experimental units.
+   - concrete fix the authors could make: Report all aggregation rules: per-encoder rankings, mean/median \(D\), worst-case \(D\), and a pre-specified single-encoder pipeline. Use min-over only as an explicit oracle analysis.
 
-4. **Multiple-comparisons correction is local, not paper-wide, despite many exploratory slices**  
-   - where in the paper: §3.3, §3.8, §4.7–§4.14, §5  
-   - the actual issue: Holm correction is applied within selected families, but the paper contains many empirical slices: regex tiers, MAE, structured channel, LLM panel, BIC disagreement, LLM-gen tier ladder, blind ablation, transfer pairs, GNN v3, garbling, external fingerprints. The positive findings are reported across many semi-exploratory analyses without a clear hierarchy beyond PR-1.  
+6. **Statistical tests for regex outcomes are not appropriate as presented**  
+   - where in the paper: §4, Table 4  
+   - the actual issue: Regex hit rates are binary counts, but the table reports one-sided Mann–Whitney U on per-explanation match counts. If the outcome is binary, Fisher exact or logistic regression is more natural. If counts are multi-token, the binarized table hides the actual tested variable. One-sided tests require strong preregistration, not shown in the LaTeX source.  
    - severity: MAJOR  
-   - concrete fix the authors could make: Define a small set of primary confirmatory claims and mark all others exploratory. For each confirmatory family, state the full family of tests before correction.
+   - concrete fix the authors could make: Use Fisher exact or logistic regression with condition and environment factors; report two-sided \(p\)-values; state the preregistered alternative and correction family; provide effect sizes and CIs.
 
-5. **Proposition 1 is mathematically mostly correct but partly tautological and naming is misleading**  
-   - where in the paper: §4.2, Proposition 1 and proof  
-   - the actual issue: The proof is not a sleight of hand if C0–C2 hold: d-separation plus conservative extension gives zero target drift, so the result follows. However, the condition $\lambda|\Delta|>\kappa^*$ is exactly the desired ordering condition, so the theorem is close to a restatement of the scoring rule under zero drift. Also “orphan dominance” is confusing because lower $D$ is better; the proposition proves orphans are worse than in-vocabulary competitors.  
+7. **Multiple-comparisons handling is incomplete across the paper**  
+   - where in the paper: §3 tables 2–3; §4 Table 4; §5 statistical reporting  
+   - the actual issue: Holm correction is applied to the regex and primary MAE contrasts, but the many \(\sigma\)-rule sweeps, benchmark comparisons, canonicalization checks, and transfer probes are not treated as one exploratory family. This matters because the headline narratives depend on selected threshold-sensitive failures/successes.  
+   - severity: MAJOR  
+   - concrete fix the authors could make: Clearly divide confirmatory vs exploratory analyses. For confirmatory claims, define the family of tests and correction. For sweeps, report them as exploratory model-selection failures, not hypothesis tests.
+
+8. **No uncertainty intervals for \(D\), despite threshold-sensitive conclusions**  
+   - where in the paper: §3 Tables 1–3; §5 “Statistical reporting”  
+   - the actual issue: \(D\) is estimated through NUTS/posterior approximations, but tables give point estimates only. The paper admits the Noh case has \(\kappa^*=2.17\) vs \(\lambda|\Delta|=2.30\), where MC error may be material.  
+   - severity: BLOCKING  
+   - concrete fix the authors could make: For every \(D\) in Tables 1–3, report MC standard errors or bootstrap/posterior-resampling CIs, and recompute orphan-last counts under uncertainty.
+
+9. **The four requested intuition figures are absent from the submitted LaTeX**  
+   - where in the paper: Figures \(\ref{fig:end-to-end-dataflow}\), \(\ref{fig:min-embedding-plane}\), \(\ref{fig:D-vs-BIC}\), \(\ref{fig:llmgen-tier-ladder}\); current source only has Figure 1 \(\ref{fig:arch}\)  
+   - the actual issue: The paper references only \(\ref{fig:arch}\). The four newly added figures named in the review request are not present in the provided source, so they cannot add evidential value. Figure 1 is high-level architecture decoration and does not convey quantitative results or failure modes beyond the text.  
    - severity: MINOR  
-   - concrete fix the authors could make: Rename to “Sufficient condition for orphan penalty to exceed in-vocabulary drift”; explicitly state that the only nontrivial content is zero drift from C0–C2.
+   - concrete fix the authors could make: Include the four figures in the LaTeX or remove references. Ensure each figure encodes a specific quantitative or algorithmic fact not already stated in prose.
 
-6. **The metric does not discover coherence tiers; it preserves labels/encodings supplied upstream**  
-   - where in the paper: §4.6–§4.8, Tables 15–18, Figure 7  
-   - the actual issue: The paper now admits this, but remnants of stronger framing remain in places. In §4.6 the LLM declares the kind and templates encode structural footprints. In §4.7 the LLM emits scoring-critical $\sigma$. In §4.8, removing kind hints and fixing $\sigma$ breaks contradictory tiers. Thus the tier separation is not evidence that $D$ discovers coherence from raw NL.  
-   - severity: BLOCKING  
-   - concrete fix the authors could make: Remove all “discovers tier/coherence” phrasing. State the demonstrated property as: “given a cooperative encoder that maps kinds to appropriate graph edits and evidence strengths, $D$ preserves the induced ordering.”
-
-7. **Cross-family validation does not defeat single-family sycophancy worries**  
-   - where in the paper: §3.7–§3.8, §4.5  
-   - the actual issue: The prompt-only proxy has ceiling baseline rates and $n=3$ per cell. The full Gemini BoxingGym replication has $n=6$ per condition and only 1/3 tiers in the GPT direction. The LLM expert panel uses only OpenAI and Google models, no humans, and judges hand-coded benchmark formulations rather than the LLM-translated pipeline. This reduces but does not defeat sycophancy/shared-training concerns.  
+10. **Cross-network transfer evaluation is too constructed to support transfer claims**  
+   - where in the paper: §5, Table 5  
+   - the actual issue: The law-zoo classes share canonical \(\mu(\theta,t)\) by construction; ARI \(=1.00\) is therefore unsurprising. Transfer has only two positive saturation pairs and two exp-decay nulls. The “+89.5%” claim is based on \(n=2\) positive cases with no variance or independent third-party models.  
    - severity: MAJOR  
-   - concrete fix the authors could make: Present cross-family evidence as preliminary. Run PR-2 and PR-3, or remove claims that cross-family validation establishes robustness beyond GPT-specific behavior.
+   - concrete fix the authors could make: Move transfer to appendix or frame as infrastructure demo. Add third-party PyMC/Stan models, multiple random datasets per pair, CIs over MSE reductions, and negative controls with near-miss functional forms.
 
-8. **The BIC comparison is weak because the baseline is not classical BIC and uses different evidence per hypothesis**  
-   - where in the paper: §4.6, Eq. after “$\mathrm{BIC}_{E_h}$”; Table 14; Figure 6  
-   - the actual issue: The authors correctly disclose that $\mathrm{BIC}_{E_h}$ is not classical BIC. But then disagreement with it on 2/3 benchmarks is not strong evidence that $D$ differs meaningfully from BIC/MDL model selection. It may mainly show that scoring different auxiliary observations creates pathological rankings.  
-   - severity: MAJOR  
-   - concrete fix the authors could make: Move this to an exploratory diagnostic. Implement PR-6 shared-observation BIC or compare against a proper posterior predictive / marginal likelihood baseline on a common observation set.
-
-9. **The four new intuition figures mostly decorate rather than add evidence**  
-   - where in the paper: Figures \ref{fig:end-to-end-dataflow}, \ref{fig:min-embedding-plane}, \ref{fig:D-vs-BIC}, \ref{fig:llmgen-tier-ladder}  
-   - the actual issue: Figure \ref{fig:end-to-end-dataflow} is useful as an architecture map. Figure \ref{fig:min-embedding-plane} restates Eq. 1 without plotting actual hypotheses. Figure \ref{fig:D-vs-BIC} is a schematic explanation of a non-classical BIC baseline and risks over-interpreting the mechanism. Figure \ref{fig:llmgen-tier-ladder} visualizes a circular/template-driven experiment and adds little beyond Table 15.  
+11. **BIC-style structural penalty is not actually justified as BIC**  
+   - where in the paper: §1 Eq. (1), §2 counting rules  
+   - the actual issue: \(\lambda=\frac12\log N\) is borrowed from BIC, but \(|\Delta_h|\) counts nodes plus edges, not parameter dimension, and auxiliary observation nodes are exempt. This is a heuristic graph penalty, not a BIC derivation.  
    - severity: MINOR  
-   - concrete fix the authors could make: Keep Figure \ref{fig:end-to-end-dataflow}; replace the other three with empirical scatter/interval plots using actual $D_{\mathrm{KL}}$ and $\lambda|\Delta|$ values, including encoder variability and blind-ablation failures.
+   - concrete fix the authors could make: Rename it “BIC-inspired” throughout and either derive the effective parameter count for the PyMC families or justify why node/edge count is the desired complexity proxy.
 
-10. **Transfer section remains largely construction-tight**  
-   - where in the paper: §5.1–§5.5  
-   - the actual issue: The law-zoo equivalence recovery has ARI=1.00 largely because each class shares a canonical functional form. The “external benchmark” models are still author-coded textbook models, not third-party PyMC programs. Transfer improvement is shown on two saturation pairs, with a null/negative result on exp-decay. This is infrastructure, not convincing evidence of discovered cross-domain abstraction.  
+12. **Benchmark size is too small for the central invariance conclusion**  
+   - where in the paper: §2 sanity check; §3 Tables 1–3  
+   - the actual issue: The core conclusion rests on three constructed benchmarks with four claims each. The failure mode is plausible, but \(1/3\) vs \(3/3\) is not enough to characterize LLM-mediated PPL scoring generally.  
    - severity: MAJOR  
-   - concrete fix the authors could make: Shorten this section or move to appendix unless PR-4 is run. Report transfer over many source-target pairs with uncertainty and include third-party models.
-
-11. **MCMC/KL uncertainty is insufficiently propagated into rankings**  
-   - where in the paper: §4.1, §4.10, Tables 7–13  
-   - the actual issue: The paper uses Gaussian approximations to marginal posteriors and sometimes fast NUTS settings. It acknowledges MC error near threshold cases, but ranking tables mostly present point estimates. Several conclusions depend on orderings with modest gaps, especially Noh and Eastern Han.  
-   - severity: MAJOR  
-   - concrete fix the authors could make: Report bootstrap or repeated-seed intervals for every $D$ and rank probability. Include R-hat, ESS, divergences, and sensitivity to KDE/non-Gaussian KL for all headline ranking tables.
-
-12. **Paper is overextended relative to evidence**  
-   - where in the paper: whole paper, especially Abstract, Introduction contributions, §5  
-   - the actual issue: The paper combines LLM prior injection, coherence scoring, categorical equivalence, transfer, GNNs, garbling, Fisher information, persistent belief stores, and BIC baselines. Many pieces are small, exploratory, author-constructed, or negative. This breadth makes it difficult to identify a single NeurIPS-level contribution that is validated end-to-end.  
-   - severity: BLOCKING  
-   - concrete fix the authors could make: Split into one focused paper: either (a) the negative/diagnostic study of LLM-to-PPL coherence scoring and encoding invariance, or (b) the structural transfer/signature stack. Remove underpowered ancillary modules.
+   - concrete fix the authors could make: Add a larger benchmark suite with independently authored hypotheses, fixed schemas, blinded tier labels, and pre-specified success metrics.
 
 ## Questions to authors (max 5)
-1. For PR-1 Peregrines MAE, is the Holm-adjusted $p$ equal to 0.064 or 0.092?
-2. How many independent random seeds/MCMC reruns were used per $D$ value in Tables 8–13?
-3. In Table 18, how many invalid LLM-emitted JSON/node-name cases were dropped or repaired before scoring?
-4. For the $n=6$ Gemini replication, was the one-sided MWU test pre-specified before seeing the tier directions?
-5. What is the exact number of human expert ratings collected for any benchmark? If zero, confirm zero.
+1. What is the median MC standard error of \(D\) across all entries in Tables 1–3?
+2. How many of the coherence hypotheses were authored by someone other than the paper authors?
+3. Were the one-sided Mann–Whitney alternatives in Table 4 preregistered before seeing outcomes: yes/no?
+4. Under median-over-encoders rather than min-over-encoders, how many of the three benchmarks are orphan-last?
+5. How many human raters, if any, evaluated the in-vocab/orphan/contradict tier labels?
 
 ## Recommendation
-Reject — the paper is honest and diagnostically useful, but its central empirical and methodological claims are either unsupported by the primary endpoint or shown by the paper’s own ablations to depend on cooperative LLM encodings rather than independent coherence discovery.
+Weak-reject — clear diagnostic framing and useful negative result, but the central claims rely on tiny author-constructed benchmarks, LLM/self-declared labels, missing \(D\)-uncertainty, and an overstated impossibility argument.

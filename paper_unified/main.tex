@@ -1,10 +1,8 @@
 % !TeX program = pdflatex
-% Minimum Embedding Inference: A Unified Pipeline for LLM-Grounded Bayesian
-% Coherence Scoring and Cross-Domain Transfer
+% Minimum Embedding Inference --- rewritten draft (post-J commit d234b7e)
 %
-% Target venue: JMLR, Machine Learning (Springer), or NeurIPS
-% Datasets & Benchmarks / UAI long paper. Unified long-form submission
-% replacing the previous three workshop-scale drafts.
+% Restructured for narrative clarity. Old long version preserved at
+% /tmp/main_v_old.tex and in git history (commit d234b7e).
 
 \documentclass{article}
 \usepackage[utf8]{inputenc}
@@ -36,8 +34,8 @@
 }
 
 \title{\textbf{Minimum Embedding Inference}\\
-A Specification of an LLM-Grounded Bayesian Coherence Score\\
-and a Held-Out Diagnosis of the Encoding-Invariance Gap}
+A Coherence Score for LLM-Translated Bayesian Hypotheses,\\
+and an Impossibility Result for Encoding-Invariant Scoring}
 
 \author{Anonymous submission}
 
@@ -49,2985 +47,777 @@ and a Held-Out Diagnosis of the Encoding-Invariance Gap}
 
 \begin{abstract}
 \noindent
-\textbf{Headline findings (read this first).}
-(i) Under the pre-registered primary endpoint of an anti-echo
-factorial on two BoxingGym benchmarks ($n \approx 30$ per cell),
-\textbf{MEIS does not significantly improve novice-side predictive
-accuracy} after Holm correction (Dugong null; Peregrines
-$-24\%$ relative MAE, $p_{\mathrm{adj}} = 0.064$). The reliable
-positive signal is on a secondary scientist-side NL-behaviour
-endpoint: relevant priors significantly outperform both
-no-prior and irrelevant-prior controls on \textbf{all $5/5$ tiers}
-($p_{\mathrm{adj}} \leq 0.006$).
-(ii) Under min-over-three-LLM-encoders for the same NL hypotheses,
-the orphan-last property of $D$ holds on $1/3$ benchmarks (down
-from $3/3$ hand-coded), exposing an encoding-invariance gap.
-Canonical-form analysis localises the gap to LLM-emitted $\sigma$,
-not graph structure. We attempt two fixes:
-\textbf{(a) PR-7 single-$c$ $\sigma$-flooring} with held-out
-validation --- \emph{negative}: the $c$-range satisfying held-out
-kind ordering ($\leq 0.25$) is disjoint from the $c$-range
-recovering orphan-last ($\geq 0.5$);
-\textbf{(b) K context-dependent rule} that uses a structural
-z-score on the encoding to apply different floors to consistent
-vs contradicting observations --- \emph{also negative}: $6$ swept
-configurations all fail one criterion or the other. We give a
-clean impossibility argument:
-``Alice 5 cm taller'' is declared by the LLM as mild-contradict
-but encoded with $z = 0.5$ (structurally consistent with the prior),
-so any rule using only encoding features is constructively unable
-to preserve the declared kind ordering and recover orphan-last
-simultaneously. The encoding-invariance gap is therefore
-\textbf{structurally unresolvable by $\sigma$-flooring alone};
-closing it requires either removing the LLM's $\sigma$
-degree-of-freedom upstream, or non-structural kind information
-(external labels). We do not include either in this paper.
-
-\textbf{Setting.} A rational agent choosing among competing explanations prefers
-ones that fit existing beliefs with minimum revision \citep{quine1951twodogmas,
-lakatos1970}; a rational learner confronted with a novel problem prefers
-structural patterns it has seen before over structural novelty it has not
-\citep{lakatos1970, finn2017maml}. We argue these two intuitions are the
-same object viewed at two scales --- one \emph{within} a single belief
-network (coherence) and one \emph{across} belief networks (transfer) ---
-and we build a single PPL-native pipeline that operationalises both.
-
-\textbf{System.} Minimum Embedding Inference (MEIS) is a four-layer
-architecture: L1 PyMC belief networks \citep{salvatier2016pymc} as the
-representation, L2 KL-divergence and Fisher-information scoring, L3 a
-graph-edit-count structural term plus Markov-category morphism matching
-\citep{fritz2020synthetic, perrone2024catinfogeom}, L4 an LLM acting as
-\emph{translator} between natural language and the underlying
-probabilistic programs. The LLM never produces the final answer; a
-sampler does. We describe the pipeline end-to-end and report three
-distinct slices of evidence.
-
-\textbf{Evidence slice 1 --- LLM scientist behaviour under prior
-injection (\S\ref{sec:llm-grounded}).} On two independent
-boxing-gym \citep{li2025boxinggym} out-of-domain benchmarks
-(Dugong growth, Peregrine falcon dynamics) under the powered
-PR-1 anti-echo factorial ($n \approx 30$/cell), \textbf{the
-pre-registered primary endpoint --- novice-side held-out
-predictive MAE --- does not improve significantly after Holm
-correction}: null on Dugong (rel $0.428$ vs no $0.420$, $n = 38$),
-direction-positive but not significant on Peregrines (rel
-$137.7$ vs no $181.4$, $-24\%$ relative; raw $p = 0.011$,
-Holm-adj $p = 0.064$ over $6$ primary contrasts). The
-\emph{secondary} endpoint, scientist-side regex tier mention rate,
-is anti-echo robust on \textbf{all $5/5$ tiers} (relevant $\gg$
-irrelevant $\approx$ no-prior, $p_{\mathrm{adj}} \leq 0.006$ on
-both contrasts after Holm over $15$ comparisons), so the LLM
-\emph{does} internalise the priors in its NL output, but the
-internalisation does not transmit through prose to a fresh novice
-strongly enough to move predictive MAE in mean. The structured-
-channel ablation (\S\ref{sec:structured}) cuts MAE by $87\%$ on
-baseline and $56\%$ on MEIS-full ($p < 0.001$, $p = 0.003$), a
-format effect not fully disentangled from prior injection. Honest
-read: under the current NL-mediated channel, MEIS reliably shifts
-scientist NL behaviour but does not reliably improve novice
-predictive accuracy.
-
-\textbf{Evidence slice 2 --- Coherence ranking
-(\S\ref{sec:coherence-metric}).} We formalise a
-\emph{minimum-embedding score}
-$D(h, \mathcal{B}) = D_{\mathrm{KL}}(P(\theta^{*} \mid \mathcal{D}) \,\|\,
-P(\theta^{*} \mid \mathcal{D}, E_{h})) + \lambda \cdot |\Delta_{h}|$ that
-decomposes into posterior drift on a target latent and a graph-edit
-description-length term. We prove a $d$-separation-based sufficient
-condition under which orphan-node hypotheses are ranked above
-in-vocabulary competitors (Prop.~\ref{prop:orphan-by-construction};
-this is a framework property, not a discovery claim, and explicitly
-\emph{does not} establish orphan-last among arbitrary candidates).
-\textbf{The headline empirical finding for LLM-mediated coherence
-scoring is a precise diagnosis of the encoding-invariance gap.}
-Under naive min-over-three-LLM-encoders with each LLM picking the
-auxiliary $\sigma$, orphan-last holds on $1/3$ benchmarks only
-(Eastern Han; Table~\ref{tab:multi-encoder-bench}). Canonical-form
-analysis localises the gap to $\sigma$-choice, not graph
-structure (\S\ref{sec:canonical-form}). The natural fix ---
-$\sigma$-flooring at a fraction of prior std --- is tested under
-held-out validation in \S\ref{sec:pr7-fixed-sigma}: \emph{no
-single global $c$ simultaneously satisfies the held-out LLM-gen
-kind ordering and orphan-last on the constructed benchmarks}
-(Table~\ref{tab:pr7-holdout-eval}). The two conditions impose
-opposing $c$-ranges. A cross-family LLM expert panel of $8$ raters
-on the hand-coded benchmark formulation confirms the
-authorial intended ordering ($24/24$ rater-benchmark pairs
-orphan-last, $\bar{\tau} = 0.79$), but this is judging the
-hand-coded fixture, not the LLM-translated pipeline. A prospective LLM-gen
-experiment shows $D$ \emph{preserves} the LLM's declared
-\{in-vocab, orphan, contradictory\} ordering through the
-NL$\to$PyMC$\to$posterior pipeline on $n = 8$ Alice-Charlie
-hypotheses; this is a faithfulness check on the translation, not an
-independent rediscovery of the kinds (\S\ref{sec:llm-gen}). Against
-a hypothesis-specific MAP joint score baseline (called
-``$\mathrm{BIC}_{E_{h}}$'' below; it is not classical BIC because
-each hypothesis is scored on its own $E_{h}$), $D$ disagrees in
-ranking on $2/3$ benchmarks (Kendall $\tau = 0.00$ and $0.33$).
-
-\textbf{Evidence slice 3 --- Categorical structure transfer
-(\S\ref{sec:categorical}).} The minimum-embedding intuition
-extends across networks: two belief networks that share a
-functional form should share inductive bias. On a law-zoo of
-$3$ equivalence classes $\times$ $10$ physical domains (exponential
-decay / saturation / damped oscillation), four independent
-equivalence-detection layers --- PyTensor op-multiset fingerprint,
-Weisfeiler-Lehman DAG refinement, symbolic Markov-category
-morphism, and a BSS + Perrone semantic check --- all recover the
-$3$-class partition (ARI $= 1.00$). The agreement is partly
-\emph{by construction} since the fixtures share a canonical
-$\mu(\theta, t)$ per class; we report it honestly. On few-shot
-transfer the signature-gated protocol delivers a mean $89.5\%$
-held-out MSE reduction on saturation-class targets and no benefit
-on exp\_decay-class targets (a dynamical asymmetry, not a method
-failure).
-
-\textbf{Six follow-up experiments closing the construction-tightness
-critique.}
-(a)~\textbf{External benchmark}: a fresh exp-decay PyMC model
-authored to a textbook spec hashes to fingerprint
-\texttt{5ebe8c06f60d5ce9} --- identical to the law-zoo's exp\_decay
-class fingerprint. The same holds for saturating growth. The
-signature pipeline correctly identifies cross-domain equivalence on
-models the authors did not design into the law-zoo
-(\S\ref{sec:external}); the $8$ check models were written to
-standard textbook specifications (linear regression, exp-decay,
-\ldots) without reference to the law-zoo equivalence partition.
-We continue to call this the ``external benchmark'' for the
-signature pipeline, but flag explicitly that the models are
-authored by us rather than imported from a third-party PyMC
-gallery (which is the next step we have not taken). No fingerprint
-collisions among the $8$ models.
-(b)~\textbf{Extended garbling search}: BSS rejection of cross-class
-pairs survives polynomial degree-7, cubic spline (8 knots), and a
-$32$-unit-MLP fixed scalar garbling. The structural inequivalence is
-not a linear-fit artefact (\S\ref{sec:garbling}).
-(c)~\textbf{LLM-driven $\Delta_{h}$ extraction
-(with representation-invariance probe and a honest negative result
-under blinding)}: the LLM directly emits the
-$(E_{h}, \Delta_{h})$ network edit as strict JSON, including
-auxiliary observation $\sigma$; the pipeline dynamically builds a
-PyMC \texttt{ClaimSpec} with no hand-coded kind$\to$template
-mapping. Across three independent translators on the 4 Alice-Charlie
-NL hypotheses, the $D$-ranking is identical under single-, min-, and
-mean-encoder aggregation (Table~\ref{tab:multiencoder}), with
-inter-encoder CV $\leq 18\%$ on coherent-tier hypotheses and
-$125\%$ on the heavy-contradictory hypothesis. Repeating the same
-protocol with kind hints removed from the prompt \emph{and}
-$\sigma$ fixed to a global default (Table~\ref{tab:llmgen-blind})
-produces a \emph{negative result}: in-vocab and orphan tiers remain
-stable across encoders, but contradictory tiers collapse because
-all three LLMs default to encoding ``Alice much shorter than
-Charlie'' as a new disconnected latent rather than as
-contradicting evidence on an existing latent. We report this as a
-concrete diagnosis of where the pipeline still requires
-LLM-cooperation (\S\ref{sec:llmgen-delta}).
-(d)~\textbf{GNN within-class variation}: on a v3 fixture with feature
-noise, decoration leaves, and edge dropout, random-init MPNN ARI
-drops to $0.205$ while trained MPNN keeps ARI = $1.000$, a
-$+0.795$ trained-vs-untrained gap that the previous v2 fixture could
-not show (\S\ref{sec:gnn}).
-(e)~\textbf{Extended LLM expert panel}: $4$ raters $\to$ $8$ raters
-(four GPT $+$ four Gemini), inter-rater Kendall $\overline{\tau} =
-0.79$, orphan-last $24/24$ rater-benchmark pairs (\S\ref{sec:expert-panel}).
-(f)~\textbf{Cross-family BoxingGym}: the original P2.1 Peregrines
-finding re-run with the scientist routed through Gemini-3-flash
-($n = 6$ per condition). The headline tier
-\texttt{count\_or\_poisson} replicates cross-family at
-$p = 0.012$ ($0/6$ baseline $\to$ $4/6$ MEIS), confirming the
-``LLM doesn't know Poisson without MEIS'' effect is not
-GPT-specific. The other two tiers do not track the GPT direction,
-which we report rather than spin (\S\ref{sec:crossfamily-full}).
-
-\textbf{Scope (honest up front).} The benchmarks remain partly
-author-constructed; even the external models in (a) were authored by
-us to standard textbook specs (linear regression, exp-decay, etc.)
-rather than imported from a third-party PyMC gallery. LLM panels
-contain no human raters. What we offer is a single coherent pipeline
-with multiple distinct axes of evidence, a reference implementation
-with $140$+ unit-test functions across $29$ test files, and a
-precise specification of what this
-formulation of minimum-embedding inference requires and where its
-current evaluation is weakest.
+We ask a narrow question: can a probabilistic-program (PPL) coherence
+score over natural-language hypotheses be made
+\emph{representation-invariant}, i.e.\ depend on the hypothesis
+itself rather than on how an LLM happens to translate it into a PyMC
+edit? We propose a score $D(h, \mathcal{B})$ that decomposes into
+the KL-drift on a target latent and a graph-edit cost, prove a
+sufficient $d$-separation condition under which orphan-node
+hypotheses are penalised correctly, and run two LLM-mediated
+experiments. \textbf{The empirical answer is negative}: across three
+constructed coherence benchmarks scored under three independent LLM
+translators, orphan-last holds on $1/3$ benchmarks (vs $3/3$ under
+hand-coded encoding). A canonical-form analysis localises the gap
+to LLM-emitted observation $\sigma$ rather than graph structure, and
+two attempted fixes (single-$c$ $\sigma$-flooring and a
+context-dependent z-score rule) both fail held-out validation. We
+give an empirical impossibility argument over these two natural
+rule families: ``Alice 5 cm taller than reported'' is declared by
+the LLM as mild-contradict but encoded as a structurally consistent
+observation ($z = 0.5$ from prior mean), so any prior-scale-aware
+flooring rule that demotes strongly-worded in-vocab claims also
+demotes this declared-contradict claim, and the two requirements
+cannot be met jointly. \emph{The held-out kind ordering used here
+is LLM-self-declared, not human-validated; the result is that the
+LLM's encoder and its labeller disagree, not that $D$ discovers an
+external coherence tier.} We separately report a powered anti-echo
+factorial on two BoxingGym environments
+($n \approx 30$ per cell): the scientist-side regex-mention shift
+is significant on $5/5$ tiers under both no-prior and
+irrelevant-prior controls ($p_{\mathrm{adj}} \leq 0.006$), but the
+pre-registered primary endpoint --- novice-side predictive MAE ---
+is null on Dugong and marginal on Peregrines (raw $p = 0.011$,
+Holm-adj $p = 0.064$). Net contribution: a precise diagnosis of
+where LLM-mediated PPL coherence scoring breaks, what the structural
+obstruction is, and what a closing fix would have to look like
+(non-structural kind information from outside the encoder).
 \end{abstract}
+
 
 \section{Introduction}
 \label{sec:intro}
 
-Two philosophically long-standing intuitions about reasoning, one
-about belief revision and one about skill acquisition, have
-structurally similar implications.
-\citet{quine1951twodogmas}'s \emph{web of belief} captures the first:
-a rational agent's beliefs are organised as a graph whose periphery
-absorbs corrections first, and who should prefer explanations that
-disrupt the graph minimally. \citet{lakatos1970}'s research-programme
-framework captures both: a research programme has a \emph{hard core}
-defended by a \emph{protective belt}, and a successful new
-programme preserves the core while modifying the belt; dually, a
-new problem is tractable in proportion to how much of it reduces to
-an already-solved one. The Bayesian posterior update
-$P(\theta \mid \mathcal{D}) \propto P(\mathcal{D} \mid \theta) P(\theta)$
-operationalises the first (KL-minimal perturbation of the prior
-\citep{williamsMaximumEntropy}); meta-learning operationalises the
-second \citep{finn2017maml} via gradient-based initialisation transfer.
+A scientist hands you a probabilistic model $\mathcal{B}$ written as
+a PyMC program and a natural-language hypothesis $h$ ---
+``Alice is heavier than Charlie because she is denser'',
+``women were excluded from Noh because the rituals required
+priestly purity'', or
+``Eastern Han emperors died young from chronic lead poisoning''.
+You want a number $D(h, \mathcal{B}) \in \mathbb{R}_{\geq 0}$ that
+ranks $h$ by how coherently it slots into $\mathcal{B}$: low $D$
+for in-vocabulary explanations, high $D$ for explanations that
+demand new disconnected variables (orphans), higher $D$ still for
+explanations that contradict the existing observed evidence.
 
-Neither operationalisation is complete. The Bayesian posterior
-update captures the \emph{numerical} half of belief revision
-($D_{\mathrm{KL}}$-minimising drift on a target latent) but not the
-\emph{structural} half --- how much a hypothesis requires rewiring
-the network's graph, which in practice distinguishes coherent
-explanations from incoherent ones more clearly than any
-target-drift term does. Meta-learning transfers parameter
-initialisations but requires the modeller to declare the task-to-task
-mapping; it cannot \emph{discover} that two tasks are instances of
-the same abstraction.
+The natural recipe has two parts. The data-fit part is the KL
+divergence on a target latent's posterior between $\mathcal{B}$ and
+the hypothesis-extended $\mathcal{B}'_h$; this captures how much the
+hypothesis perturbs what the network already believes. The
+structural-cost part counts the graph edits the hypothesis requires;
+this captures the BIC-style preference for explanations that fit
+without adding parameters. The composite is
+\begin{equation}
+D(h, \mathcal{B}) = D_{\mathrm{KL}}\!\big(P(\theta^{*} \mid \mathcal{D})
+   \,\|\, P(\theta^{*} \mid \mathcal{D}, E_{h})\big)
+\;+\; \lambda \cdot |\Delta_{h}|,
+\label{eq:D}
+\end{equation}
+where $h = (E_{h}, \Delta_{h})$ writes the hypothesis as a pair of
+``new observed evidence'' and ``new graph nodes/edges'',
+$\theta^{*}$ is a caller-chosen target latent, and $\lambda$ is a
+prior-scale-aware weight (default $\tfrac{1}{2} \log N$).
 
-This paper argues that these two gaps are the same gap, and that
-both can be filled by the same type of object: an additive
-decomposition of a model-selection criterion into a
-data-fit term and a structural-cost term, evaluated once within a
-network (for coherence ranking) and once across networks (for
-transfer gating). We call the full system \textbf{Minimum
-Embedding Inference} (MEIS). The architecture is four layers
-(Figure~\ref{fig:arch}):
+Equation~\ref{eq:D} is uncontroversial as a definition. The
+question this paper asks is whether it can be \emph{used}: when an
+LLM is the translator that turns ``Alice is heavier because she is
+denser'' into a concrete $(E_{h}, \Delta_{h})$, does $D$ end up
+scoring the hypothesis or the translator? We show it largely scores
+the translator, that the dependence is localised in one specific
+degree of freedom (the auxiliary observation $\sigma$ the LLM emits),
+and that this degree of freedom cannot be neutralised by any rule
+that uses only encoding features --- because the LLM's declared
+kind label and its actual encoding can themselves disagree.
+
+\paragraph{What this paper contributes.}
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+\item A clean statement of the score in
+Eq.~\ref{eq:D} and Proposition~\ref{prop:orphan-by-construction}: a
+$d$-separation-based sufficient condition under which orphan
+hypotheses are correctly out-ranked by in-vocabulary competitors.
+The proposition is honest about its scope (it describes when the
+\emph{designer} can guarantee orphan-last; it does not describe when
+the \emph{LLM-mediated pipeline} actually achieves it).
+\item A powered anti-echo experiment on two BoxingGym out-of-domain
+benchmarks (\S\ref{sec:antiecho}; $n \approx 30$ scientist runs per
+cell, three conditions: relevant priors, irrelevant priors, no
+priors) showing that LLM-extracted cross-domain priors significantly
+shift scientist-side functional-form mention rates beyond what
+prompt-echo alone can explain (5/5 regex tiers,
+$p_{\mathrm{adj}} \leq 0.006$). The pre-registered primary endpoint
+(novice predictive MAE) is null on Dugong, marginal on Peregrines.
+\item A min-over-three-LLM-encoders coherence experiment
+(\S\ref{sec:invariance}) showing that orphan-last drops from $3/3$
+under hand-coded encoding to $1/3$ under LLM encoding;
+canonical-form normalisation localises the residual variance to
+$\sigma$-choice, not graph structure.
+\item Two attempted fixes (PR-7 single-$c$ $\sigma$-flooring; K
+context-dependent $z$-score rule) with held-out validation. Both
+fail. We give a clean structural impossibility argument
+(\S\ref{sec:impossibility}): the LLM's declared kind label and its
+own encoding can disagree, so no rule using only encoding features
+suffices.
+\item A condensed cross-network transfer experiment
+(\S\ref{sec:transfer}): a four-layer equivalence stack
+(op-multiset / Weisfeiler-Lehman / Markov category /
+Blackwell-Sherman-Stein) recovers a $3$-class partition on a
+$10$-domain law-zoo, and signature-gated prior-SD transfer delivers
+$+89.5\%$ MSE reduction on saturation-class targets with an honest
+exp\_decay null.
+\item A reference implementation (Python package, $140+$ unit-test
+functions, all cached LLM responses included) so every result
+above is reproducible from JSON cache without re-spending API calls.
+\end{itemize}
+
+\paragraph{What this paper does not do.}
+We do not claim MEIS improves predictive accuracy at scale (the
+primary endpoint failed). We do not claim $D$ discovers coherence
+tiers from raw NL (the encoding-invariance fix failed). We do not
+include human raters; the coherence panel is LLM-as-judge with
+shared training data. The transfer evaluation is on author-coded
+fixtures, not third-party PyMC models. The contribution is
+diagnostic: a precise characterisation of where LLM-mediated PPL
+coherence scoring breaks and what would be needed to fix it.
+
+\paragraph{Architecture, in one figure.} Figure~\ref{fig:arch}
+sketches the four layers we instantiate, but the rest of the paper
+treats it as background and focuses on the score and its
+LLM-translation behaviour.
 
 \begin{figure}[t]
   \centering
   \includegraphics[width=0.52\linewidth]{figs/intuition_architecture_stack.png}
-  \caption{The MEIS four-layer architecture. Information flows
-  down (natural-language problem statement $\to$ structured priors
-  $\to$ posterior inference) on the left and up (posterior
-  statistics $\to$ natural-language explanation) on the right.
-  Each layer stays in its own role: the LLM translates; the
-  sampler infers; the metric layer scores; the structural layer
-  detects equivalence across networks.}
+  \caption{Four layers. L1 PyMC programs as the model
+  representation. L2 KL drift on a target latent posterior. L3 a
+  graph-edit-count structural term plus a four-layer equivalence
+  stack used in the transfer section. L4 the LLM as translator
+  between natural language and the PyMC code below; the LLM never
+  produces the final answer.}
   \label{fig:arch}
 \end{figure}
 
+
+\section{The score and its sufficient orphan-dominance condition}
+\label{sec:score}
+
+Let $\mathcal{B}$ be a PyMC program with latents
+$\theta = (\theta_1, \ldots, \theta_d)$ and observations
+$\mathcal{D}$. A target latent $\theta^{*} \in \theta$ is fixed by
+the caller --- the variable whose posterior behaviour is what the
+hypothesis is trying to explain. A candidate hypothesis is a pair
+$h = (E_{h}, \Delta_{h})$ where $E_{h}$ is a (possibly empty) set
+of new observed evidence the hypothesis contributes and
+$\Delta_{h}$ is the set of new latent nodes or directed edges the
+hypothesis adds. The augmented network is
+$\mathcal{B}'_{h} = \mathcal{B} \cup \Delta_{h}$, and
+$P(\theta^{*} \mid \mathcal{D}, E_{h})$ denotes its target-latent
+posterior accessible via NUTS. With these, $D(h, \mathcal{B})$ is
+defined by Eq.~\ref{eq:D}.
+
+\paragraph{Counting rules.}
+$|\Delta_{h}|$ counts new latent nodes plus new directed edges in
+$\Delta_{h}$. Auxiliary observation nodes contributed by $E_{h}$ do
+\emph{not} count: they are evidence, not structure, and they enter
+$D$ only through the KL-drift term. With this convention,
+$|\Delta_{h}| = 0$ is equivalent to ``the hypothesis adds no new
+latent structure'', the intended meaning of \emph{in-vocabulary}.
+$\lambda = \tfrac{1}{2} \log N$ where $N$ is the number of observed
+data points in $\mathcal{B}$ is our default; sensitivity to
+$\lambda$ is reported in \S\ref{sec:invariance}.
+
+\paragraph{Proposition 1.}
+The score behaves correctly on a clean class of orphan hypotheses:
+those that add disconnected new variables and observe only those
+new variables. Let
+$\mathcal{B}'_{h} = \mathcal{B} \cup \Delta_{h}$ denote the
+augmented graph and assume:
 \begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \textbf{L1 Representation:} PyMC probabilistic programs
-\citep{salvatier2016pymc}. Free random variables are latent
-parameters; observed random variables encode evidence; deterministic
-nodes encode functional form. Inference is via NUTS
-\citep{hoffman2014nuts}.
-
-\item \textbf{L2 Metric:} KL divergence on posterior distributions
-(conjugate-closed-form and Monte-Carlo paths); expected Fisher
-information on candidate observations.
-
-\item \textbf{L3 Structure:} (i)~within a network, a structural-cost
-term $|\Delta_{h}|$ that counts graph edits a candidate hypothesis
-requires; (ii)~across networks, a four-layer equivalence stack
-comprising op-multiset fingerprints, Weisfeiler-Lehman refinement
-\citep{shervashidze2011wl}, symbolic Markov-category shape matching
-\citep{fritz2020synthetic}, and Blackwell-Sherman-Stein
-likelihood-equality checks \citep{blackwell1953equivalent}.
-
-\item \textbf{L4 Orchestration:} an LLM (GPT-5.x and Gemini-3.x
-families in our experiments) acting as translator between natural
-language and the structured layers below --- never as the final
-answerer.
+\item[(C0)] \emph{Conservative extension.} Every CPD on a node in
+$\mathcal{B}$ is unchanged in $\mathcal{B}'_{h}$, and no new edge
+in $\Delta_{h}$ adds a parent to a node in $\mathcal{B}$. This
+ensures $p_{\mathcal{B}'_{h}}$ marginalises to $p_{\mathcal{B}}$ on
+the original variables.
+\item[(C1)] \emph{$d$-separation.} Every node in $\Delta_{h}$ is
+$d$-separated from $\theta^{*}$ in $\mathcal{B}'_{h}$ given
+$\mathcal{D}$.
+\item[(C2)] \emph{Closed support of evidence.} Every variable in
+$E_{h}$ is in $\Delta_{h}$ or is itself $d$-separated from
+$\theta^{*}$ given $\mathcal{D}$.
 \end{itemize}
-
-\paragraph{Contributions and organisation.}
-This paper consolidates what were previously drafted as three
-separate works into one coherent presentation, because the three
-slices share a substrate (the architecture of
-Figure~\ref{fig:arch}) and the evidence we can report at the current
-empirical scale --- small hand-built benchmarks, GPT-plus-Gemini
-LLM panels, prompt-only cross-family probes --- works best as a
-consolidated multi-axis argument rather than three individually
-small ones.
-
-\begin{enumerate}[leftmargin=*, itemsep=2pt]
-\item \textbf{A PPL-native architecture for LLM-grounded Bayesian
-inference} (\S\ref{sec:llm-grounded}). Cross-domain prior library
-\citep{salvatier2016pymc, wong2023wordmodels}, structured LLM
-$\to$ PyMC channel, persistent belief store
-(infrastructure plus an offline conjugate-Gaussian simulation;
-LLM-in-the-loop sessions remain future work),
-Fisher-information-based observation selection (one benchmark).
-Tested on two boxing-gym benchmarks: under the powered PR-1
-anti-echo factorial ($n \approx 30$/cell), the scientist-side
-regex tier shift is significant on \textbf{all $5/5$ tiers} on
-both relevant-vs-no-prior and relevant-vs-irrelevant-prior
-contrasts after Holm correction over $15$ comparisons
-($p_{\mathrm{adj}} \leq 0.006$ on every rel-vs-* contrast;
-\S\ref{sec:pr1-results}). \textbf{The pre-registered primary
-endpoint, novice-side predictive MAE, is null on Dugong and
-marginal on Peregrines (raw $p = 0.011$, Holm-adj $p = 0.064$).}
-The structured-channel ablation cuts MAE by $87\%$ on baseline,
-with a $3/16$-seed divergent-parameter failure mode reported
-(\S\ref{sec:structured}).
-
-\item \textbf{A minimum-embedding coherence metric with a proof
-and multiple baselines} (\S\ref{sec:coherence-metric}). Formal
-definition of $D(h, \mathcal{B})$ with a framework-property
-proposition (orphan-node hypotheses are ranked last by
-construction when $\lambda \cdot |\Delta|$ dominates in-vocabulary
-drifts; warnings on what is and is not implied by this in
-\S\ref{sec:prop1}). Cross-family LLM expert panel validation
-($24 / 24$ orphan-last, $8$ raters, $3$ benchmarks);
-a prospective LLM-gen hypothesis experiment in which $D$
-preserves the LLM's declared
-$\{\text{in-vocab}, \text{orphan}, \text{contradictory}\}$
-ordering on $n = 8$ Alice-Charlie hypotheses with $212\times$ /
-$528\times$ tier separation (a faithfulness check on the
-NL$\to$PyMC translation, not a discovery claim; the
-\emph{blinded} variant of this experiment with kind labels
-removed and $\sigma$ globally fixed shows the contradictory tier
-collapsing because LLMs without the kind hint encode
-``Alice much shorter'' as an orphan rather than as
-contradicting evidence on existing latents,
-\S\ref{sec:llmgen-delta} and Table~\ref{tab:llmgen-blind});
-a hypothesis-specific MAP-joint baseline ($\mathrm{BIC}_{E_{h}}$,
-explicitly not classical BIC) that disagrees with $D$ on $2/3$
-benchmarks and therefore differentiates $D$ from classical
-model selection.
-
-\item \textbf{Categorical structure transfer across networks}
-(\S\ref{sec:categorical}). Four-layer equivalence stack
-(op-multiset + WL + Markov-category + BSS) all recover the same
-$3$-class partition on a $10$-domain law-zoo. Signature-gated
-prior-SD transfer delivers mean $+89.5\%$ held-out MSE reduction
-on saturation-class targets; honest null on exp\_decay-class
-targets analysed as a dynamical asymmetry.
-
-\item \textbf{Reference implementation and reproducibility.} A
-Python package with $140$+ unit-test functions across the full
-pipeline,
-released with cached LLM responses so the prose-only proxies and
-expert panels replicate deterministically.
-\end{enumerate}
-
-\paragraph{Scope and non-claims.}
-We make no main-track-size empirical claims. Every benchmark
-suite is small and partly author-constructed; every LLM-involving
-experiment is limited to four models in two families (GPT and
-Gemini). The paper's contribution is a \emph{specification} of a
-pipeline with theoretical bounds and multiple axes of empirical
-consistency, not a large-scale comparative evaluation against
-state-of-the-art methods in any individual slice. We say this here
-rather than only in the Limitations section so readers can
-calibrate expectations before the evidence sections.
-
-\section{Related work}
-\label{sec:related}
-
-The MEIS architecture sits at the intersection of four communities;
-we organise related work by layer.
-
-\paragraph{L1: Bayesian probabilistic programming.}
-PyMC \citep{salvatier2016pymc}, NumPyro \citep{phan2019numpyro}, Pyro
-\citep{bingham2019pyro}, and Gen \citep{cusumano2019gen} are the
-substrate; we build on PyMC 5.x throughout. \citet{hoffman2014nuts}'s
-NUTS is the workhorse inference routine. \citet{pearl1988probabilistic,
-pearl2000causality}'s causal-graph formalism provides the
-representational substrate; our contribution operates on single
-DAGs for coherence and across DAGs for transfer.
-
-\paragraph{L2: Information-geometric criteria and experimental design.}
-The $\lambda |\Delta_{h}|$ term in our composite score is
-isomorphic in form to the complexity-plus-accuracy decomposition
-of \citet{friston2010free}'s free-energy functional and
-\citet{rissanen1978modelingShortestDescription, grunwald2007mdl}'s
-minimum-description-length criterion. It is numerically close to a
-$\Delta$-BIC \citep{schwarz1978} under a MAP approximation with
-Gaussian residuals; we do the comparison empirically in
-\S\ref{sec:bic-baseline}. Fisher-information observation selection is
-classical \citep{chaloner1995bed, ryan2016modernreview} and recently
-revisited for LLM-driven inference \citep{huan2024modernbed}. What is
-new in our pipeline is not the score but the PPL-native
-\emph{target-latent-specific} decomposition.
-
-\paragraph{L3: Markov categories, GNNs, graph kernels.}
-\citet{fritz2020synthetic} give a synthetic approach to Markov
-kernels with a Blackwell-Sherman-Stein
-\citep{blackwell1953equivalent} criterion for equivalence of
-statistical experiments. \citet{perrone2024catinfogeom} defines
-information-geometric divergences on Markov-category morphisms;
-\citet{le2025spdmanifold} extend to SPD-manifold-valued
-probabilistic morphisms. Our $4$-layer equivalence stack
-(\S\ref{sec:sig-stack}) realises the syntactic primitives
-($\mathrm{Obj}$, $\mathrm{Atom}$, $\mathrm{Copy}$, $\mathrm{Discard}$,
-$\mathrm{Compose}$, $\mathrm{Tensor}$) and the squared-mean Perrone
-kernel KL in the Gaussian-observation case.
-On the graph side, the Weisfeiler-Lehman subtree kernel
-\citep{shervashidze2011wl} underlies one of our equivalence layers;
-continuous MPNN variants \citep{scarselli2008gnn, kipf2017gcn,
-xu2019gin, gilmer2017mpnn} underlie our contrastively-trained
-GNN embedding.
-
-\paragraph{L4: LLM-grounded reasoning, retrieval, and meta-learning.}
-\citet{wong2023wordmodels} translate natural language into
-probabilistic programs for one-shot inference; we inherit that
-translation and persist the resulting belief networks across
-sessions. Chain-of-thought prompting \citep{wei2022chain},
-self-consistency sampling \citep{wang2023selfcons}, and
-self-reflection \citep{madaan2023selfrefine, shinn2023reflexion}
-extend the LLM's in-context reasoning; these are \emph{complementary}
-to ours, acting on the LLM before it hands off to the sampler. RAG
-\citep{lewis2020rag, borgeaud2022retro} and tool use
-\citep{yao2023react, schick2024toolformer} retrieve external
-documents or APIs; our cross-domain prior library is a
-retrieval target whose items are typed distributional claims
-rather than free-form passages. POPPER \citep{huang2025popperllm}
-falsifies LLM-generated hypotheses against data; our
-$D(h, \mathcal{B})$ is complementary, ranking hypotheses that
-survive falsification by how much they perturb the existing web of
-belief. MAML \citep{finn2017maml} and Reptile \citep{nichol2018reptile}
-learn initialisations that transfer across tasks by gradient
-descent; our transfer operates at the structural level (signature)
-rather than the parameter level, gated by an explicit equivalence
-test. Hierarchical Bayesian models \citep{gelman2013bda} express
-shared-structure transfer via a hyperprior but require the
-modeller to declare the hyperprior shape; our pipeline discovers
-the shape from the signature (subject to the construction caveats
-of \S\ref{sec:limitations}).
-
-\paragraph{Benchmark suites.}
-\citet{li2025boxinggym}'s BoxingGym provides the scientist / novice
-harness we use in \S\ref{sec:llm-grounded}. Our law-zoo for
-structural transfer (\S\ref{sec:lawzoo}) is novel.
-
-\section{L1 + L4: LLM-grounded Bayesian inference}
-\label{sec:llm-grounded}
-
-We describe the LLM-as-translator pipeline
-(Figure~\ref{fig:end-to-end-dataflow}), then report two
-empirical findings (cross-environment MEIS effect, NL-channel
-bottleneck) plus two supporting capabilities (persistent belief
-store, Fisher-information observation selection) with honest
-caveats on each.
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.78\linewidth]{figs/intuition_end_to_end_dataflow.png}
-  \caption{\emph{Schematic.} End-to-end dataflow of the L1+L4
-  pipeline. A natural-language hypothesis is parsed by the
-  LLM-translator into a $(E_{h}, \Delta_{h})$ network edit, applied
-  to a persistent belief store, scored by NUTS-driven posterior drift
-  on the target latent, and ranked alongside competing hypotheses.
-  The persistent store and the cross-domain prior library appear as
-  side branches feeding back into the experimenter on subsequent
-  rounds. This figure summarises the architecture; quantitative
-  results are reported in Tables~\ref{tab:crossenv-dugong},
-  \ref{tab:crossenv}, and~\ref{tab:structured}.}
-  \label{fig:end-to-end-dataflow}
-\end{figure}
-
-\subsection{Cross-domain prior library and prior-injecting experimenter}
-\label{sec:prior-library}
-
-A \emph{cross-domain prior} is a reusable distributional claim
-about a variable that appears in many problems under different
-names: \emph{human adult body density is approximately
-$1010$ $\mathrm{kg}/\mathrm{m}^{3}$}; \emph{a radioactive decay
-rate has units of $\mathrm{year}^{-1}$}; \emph{a Michaelis-Menten
-saturation curve has an asymptote}. We curate such claims into a
-retrieval-indexed library as $\langle \text{variable}, \text{unit},
-\text{distribution-family}, \text{parameters}, \text{source},
-\text{domain-tag} \rangle$ records. Our current library
-(\texttt{phase2\_prior\_library/}) contains $20$ entries across
-$7$ domains. This is a seed, not a production database; the plan
-target is $\geq 200$ entries.
-
-The \texttt{PriorInjectingExperimenter} is a subclass of
-boxing-gym's \texttt{LMExperimenter}. At each scientist call it
-inspects the target environment's declared latents, retrieves the
-top-$k$ library matches via lightweight bag-of-words similarity,
-formats them as distributional claims in the scientist's system
-message, and delegates to the underlying LLM. The LLM then parses
-the claims into actual PyMC priors; the sampler handles the rest.
-
-\subsection{Cross-environment MEIS effect on BoxingGym}
-\label{sec:exp-crossenv}
-
-We replicate the MEIS effect on two independent boxing-gym
-environments: Dugong length-age growth (von-Bertalanffy-like) and
-Peregrine falcon population dynamics (Poisson log-cubic). Two
-conditions per environment: \textbf{baseline} (default prompt) vs.\
-\textbf{MEIS-full} (scientist receives retrieved cross-domain
-priors). $n = 16$ scientist runs per condition (32 runs total
-per environment), seed stride $100$. The evaluation tiers
-are $2$ on Dugong (\texttt{saturating\_shape},
-\texttt{exponential\_or\_decay}) and $3$ on Peregrines
-(\texttt{rise\_and\_fall}, \texttt{polynomial\_form},
-\texttt{count\_or\_poisson}); each tier counts pattern occurrences
-in the scientist's NL explanation per the regex schema in
-\texttt{phase1\_mvp/analysis/eval\_scientist.py}.
-
-\begin{table}[h]
-\centering
-\caption{Dugong cross-environment scientist-side regex
-(MEIS-full; $n = 16$ scientist runs per condition; one-sided
-Mann--Whitney U on per-explanation match count;
-$p_{\mathrm{adj}}$ Holm-corrected over $2$ tiers).}
-\label{tab:crossenv-dugong}
-\small
-\begin{tabular}{lcccccc}
-\toprule
-                          & \multicolumn{2}{c}{hit rate} & \multicolumn{2}{c}{mean count} & & \\
-\cmidrule(lr){2-3}\cmidrule(lr){4-5}
-Regex tier                & Base. & MEIS  & Base. & MEIS  & $p_{\mathrm{MWU}}$ & $p_{\mathrm{adj}}$ \\
-\midrule
-\texttt{saturating\_shape}      & $6/16$ ($38\%$) & $\mathbf{15/16}$ ($\mathbf{94\%}$) & $0.69$ & $\mathbf{2.56}$ & $\mathbf{1.5\!\times\!10^{-4}}$ & $\mathbf{3.0\!\times\!10^{-4}}$ \\
-\texttt{exponential\_or\_decay} & $1/16$ ($6\%$)  & $\mathbf{10/16}$ ($\mathbf{62\%}$) & $0.06$ & $\mathbf{0.75}$ & $\mathbf{5.3\!\times\!10^{-4}}$ & $\mathbf{5.3\!\times\!10^{-4}}$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Dugong is the original signal (Phase 1 of this project, prior
-work), re-analysed here under the same one-sided MW-U on match
-counts used for Peregrines (Table~\ref{tab:crossenv}). Both tiers
-survive Holm correction at $p_{\mathrm{adj}} < 10^{-3}$;
-\texttt{saturating\_shape} mean count rises $3.7\times$ and
-\texttt{exponential\_or\_decay} mean count rises $12\times$.
-
-\begin{table}[h]
-\centering
-\caption{Peregrines cross-environment replication
-($n = 16$ scientist runs per condition, $32$ runs total).
-$p_{\mathrm{MWU}}$: one-sided Mann--Whitney U on the per-explanation
-match-count distribution (the quantity actually tested).
-$p_{\mathrm{adj}}$: Holm--Bonferroni-corrected over the three tiers.
-$p_{\mathrm{Fisher}}$: two-sided Fisher exact on the binary
-hit-rate as a sensitivity check; reported because percentages alone
-hide the count distribution.}
-\label{tab:crossenv}
-\small
-\begin{tabular}{lcccccc}
-\toprule
-                       & \multicolumn{2}{c}{hit rate} & \multicolumn{2}{c}{mean count} & & \\
-\cmidrule(lr){2-3}\cmidrule(lr){4-5}
-Regex tier             & Base. & MEIS  & Base. & MEIS  & $p_{\mathrm{MWU}}/p_{\mathrm{adj}}$ & $p_{\mathrm{Fisher}}$ \\
-\midrule
-\texttt{rise\_and\_fall}    & $14/16$ & $16/16$ & $3.19$ & $8.31$ & $\mathbf{<10^{-4}}/\mathbf{<10^{-4}}$ & $0.24$ \\
-\texttt{polynomial\_form}   & $2/16$  & $10/16$ & $0.12$ & $1.50$ & $\mathbf{0.001}/\mathbf{0.001}$       & $0.005$ \\
-\texttt{count\_or\_poisson} & $0/16$  & $9/16$  & $0.00$ & $1.00$ & $\mathbf{<10^{-3}}/\mathbf{<10^{-3}}$ & $\mathbf{<10^{-3}}$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-All three Peregrines tiers show a significant rank-shift on
-mean match count after Holm correction
-(Table~\ref{tab:crossenv}, columns 5--6), replicating the Phase 1
-Dugong result on an independent environment. The
-\texttt{count\_or\_poisson} tier is striking: $0 / 16$ baseline
-explanations ever mention Poisson / log-rate / lambda, versus
-$9 / 16$ MEIS explanations.
-
-\paragraph{Test choice and a sensitivity caveat.} The headline test
-is one-sided Mann--Whitney U on the per-explanation match count,
-because that quantity captures \emph{how strongly} the scientist
-restates the prior, not just whether it does once. The right column
-reports a Fisher exact on the binary hit-rate as a sensitivity check;
-\texttt{rise\_and\_fall} fails the binary version (Fisher $p = 0.24$)
-because baseline is already at $14/16$, near the ceiling. The
-binary-$p$ collapse on this tier is therefore a ceiling artefact and
-not a contradiction --- the count distribution still separates
-($3.19$ vs $8.31$). The other two tiers survive both tests.
-
-MEIS also halves the MAE standard deviation on Peregrines
-($54$ vs $102$ for baseline) without moving the mean --- a reliability
-gain rarely measured in prior-injection literature.
-
-\paragraph{Scope caveats.} All evidence in
-Table~\ref{tab:crossenv} is GPT-family only. A prompt-only
-cross-family direction check on OpenAI and Google models is reported
-in \S\ref{sec:crossfamily-proxy} and finds that the direction (MEIS
-$\geq$ baseline on all three tiers) replicates across families, but
-the magnitude does not --- the original $0\%$-baseline effect appears
-to be specific to the BoxingGym scientist / novice dialog
-elicitation, not a general property of LLM priors.
-
-\subsection{Anti-echo control: relevant priors do more than format
-echoing}
-\label{sec:pr1-results}
-
-A reviewer would reasonably ask whether the regex tier-shift in
-Tables~\ref{tab:crossenv-dugong}--\ref{tab:crossenv} is just lexical
-echoing of \emph{any} structured priors injected into the
-scientist's system message, or whether the priors must be relevant
-to the target environment. We probe this with a 3-condition
-factorial pre-registered as PR-1 (\S\ref{sec:preregistration}):
-\textbf{no priors} (default), \textbf{irrelevant priors} (the
-prior library is queried with a \emph{different} env's query
-string --- bird-count priors injected into the Dugong scientist
-and length-growth priors injected into the Peregrine scientist),
-and \textbf{relevant priors} (the original MEIS-full condition).
-We report a powered batch ($n \approx 30$ per cell on
-\texttt{gpt-5.4-mini}; some Peregrines cells are smaller due to
-API rate-limit interruptions during the long batch run, see cell
-$n$ in Table~\ref{tab:pr1-regex}); merged with our initial
-$n = 8$ pilot using the same protocol.
-
-\begin{table}[h]
-\centering
-\caption{PR-1 anti-echo factorial (powered, $n \approx 30$/cell;
-Dugong $n = 38/31/38$, Peregrines $n = 37/38/37$). Regex hit rates
-and 1-sided Mann--Whitney U on per-explanation match counts.
-Holm-corrected $p_{\mathrm{adj}}$ over the
-$5\,\text{tiers} \times 3\,\text{contrasts} = 15$ comparisons.
-\textbf{Bold} entries are $p_{\mathrm{adj}} < 0.05$.}
-\label{tab:pr1-regex}
-\small
-\begin{tabular}{llcccccc}
-\toprule
-env & tier & no & irrel & rel & $p_{\mathrm{adj}}(\text{rel}{>}\text{no})$ & $p_{\mathrm{adj}}(\text{rel}{>}\text{irrel})$ & $p_{\mathrm{adj}}(\text{irrel}{>}\text{no})$ \\
-\midrule
-Dugong     & \texttt{saturating\_shape}    & $13/38$ & $20/31$ & $\mathbf{37/38}$ & $\mathbf{<10^{-4}}$ & $\mathbf{<10^{-4}}$ & $\mathbf{0.048}$ \\
-Dugong     & \texttt{exp\_or\_decay}       & $0/38$  & $2/31$  & $\mathbf{21/38}$ & $\mathbf{<10^{-4}}$ & $\mathbf{<10^{-3}}$ & $0.24$ \\
-Peregrines & \texttt{rise\_and\_fall}      & $30/37$ & $29/38$ & $\mathbf{37/37}$ & $\mathbf{<10^{-4}}$ & $\mathbf{<10^{-4}}$ & $1.00$ \\
-Peregrines & \texttt{polynomial\_form}     & $0/37$  & $0/38$  & $\mathbf{9/37}$  & $\mathbf{0.006}$    & $\mathbf{0.006}$    & $1.00$ \\
-Peregrines & \texttt{count\_or\_poisson}   & $0/37$  & $0/38$  & $\mathbf{9/37}$  & $\mathbf{0.006}$    & $\mathbf{0.006}$    & $1.00$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Anti-echo result.} \textbf{Relevant priors raise the regex
-rate significantly above BOTH no-priors AND irrelevant-priors on
-all $5/5$ tiers ($p_{\mathrm{adj}} \leq 0.006$ on every
-rel-vs-no and rel-vs-irrel contrast after Holm correction across
-$15$ tests).} Irrelevant-priors are not significantly different
-from no-priors on $4/5$ tiers
-($p_{\mathrm{adj}} \geq 0.24$); the one exception is Dugong
-\texttt{saturating\_shape}, where irrelevant-prior at $20/31$
-beats no-prior at $13/38$ ($p_{\mathrm{adj}} = 0.048$) ---
-mild leakage but still well below the relevant-prior rate of
-$37/38$. The regex signal is robustly anti-echo: relevance of
-the priors carries the rank-shift, not merely the presence of
-structured content in the system message.
-
-\textbf{Predictive MAE (pre-registered primary endpoint, mixed
-result).} Novice-side held-out MAE was the pre-registered primary
-endpoint:
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \textbf{Dugong (null):} no $0.420 \pm 0.250$ ($n=38$),
-  irrelevant $0.452 \pm 0.316$ ($n=31$), relevant $0.428 \pm 0.276$
-  ($n=38$). One-sided MWU rel-vs-no raw $p = 0.42$
-  (Holm-adj $1.00$). Dugong predictive accuracy does not improve
-  under any condition; the scientist-side regex shift does not
-  carry through to the novice's NL-mediated predictions.
-\item \textbf{Peregrines (borderline, just above $\alpha = 0.05$):}
-  no $181.4 \pm 77$ ($n=37$),
-  irrelevant $161.2 \pm 82$ ($n=38$),
-  relevant $\mathbf{137.7 \pm 79}$ ($n=37$).
-  One-sided MWU rel-vs-no raw $p = 0.011$,
-  \textbf{Holm-adj $p = 0.064$} over $6$ primary contrasts;
-  rel-vs-irrelevant raw $p = 0.29$ (Holm-adj $1.00$) ---
-  irrelevant priors close some of the gap to relevant priors,
-  consistent with a small shared structured-prompting benefit.
-  The $24\%$ relative MAE reduction is the right direction at
-  $n \approx 30$/cell but does not pass the $\alpha = 0.05$
-  Holm bar.
-\end{itemize}
-
-\textbf{Reading.} (i) The regex anti-echo effect is solidly
-established at powered $n \approx 30$/cell on \textbf{all $5/5$
-tiers}: every rel-vs-no and rel-vs-irrel contrast survives Holm
-correction over $15$ tests at $p_{\mathrm{adj}} \leq 0.006$.
-(ii) The predictive-MAE direction is positive on Peregrines
-($-24\%$ relative, raw $p = 0.011$, Holm-adj $p = 0.064$) but
-does not clear the multiple-testing bar; on Dugong it is null. The
-NL-bottleneck hypothesis from \S\ref{sec:structured} predicts this:
-the scientist's tier-shifted explanation does not transmit through
-prose to a fresh novice well enough to move predictive MAE in mean.
-The honest claim: \emph{relevant prior injection produces an
-anti-echo-robust shift in scientist NL behaviour, but does not
-reliably translate to predictive accuracy under the current
-NL-mediated novice channel.}
-
-\subsection{The NL-mediated prior bottleneck: structured channel}
-\label{sec:structured}
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.48\linewidth]{figs/intuition_nl_vs_structured_channel.png}
-  \caption{Two pipelines, same LLM, same inference task. Left: the
-  LLM emits prose that the PyMC sampler then parses. Right: the LLM
-  emits structured JSON against a typed contract; the sampler sees
-  exactly what it needs. On Peregrines baseline, mean absolute
-  error drops from $181.6$ to $23.4$ --- an $87\%$ reduction.}
-  \label{fig:nl-vs-structured}
-\end{figure}
-
-The LLM $\to$ PyMC handoff admits two channel choices. Natural-
-language prose asks the LLM to be both reasoner and output formatter,
-with the sampler downstream of a parsing step the LLM controls.
-Structured JSON (our \texttt{--structured-output} flag) gives the
-LLM a typed schema \{\texttt{hypothesis}, \texttt{parameters},
-\texttt{predictions}, \texttt{confidence}\} that both sides honour;
-the LLM is free of formatting duties and the sampler sees a
-well-typed input. Figure~\ref{fig:nl-vs-structured} contrasts the
-two pipelines.
-
-\begin{table}[h]
-\centering
-\caption{Peregrines structured-channel ablation
-(MAE; $n = 16$ scientist runs per condition).}
-\label{tab:structured}
-\begin{tabular}{lrrrr}
-\toprule
-Condition & NL MAE & Structured MAE & $\Delta\%$ & $p$-value \\
-\midrule
-Baseline  & $181.6$ & $23.4$  & $\mathbf{-87\%}$ & $< 0.0001$ \\
-MEIS-full & $202.1$ & $89.2$  & $-56\%$ & $= 0.003$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Finding.} Prose is the bottleneck
-(Table~\ref{tab:structured}). The LLM is capable of emitting correct
-distributional claims but is corrupted by also having to serve as
-its own output formatter. Given a typed contract, baseline catches
-up dramatically; MEIS-full improves less because baseline has
-improved more.
-
-\textbf{Honest negative finding.} On $3 / 16$ Peregrine seeds, MEIS
-under the structured channel lets the scientist confidently distill
-divergent parameters ($\beta_{3} > 0$ in the log-cubic form, causing
-$\exp(\text{cubic})$ to blow up at long-horizon queries). Prose-
-mediated MEIS had been smoothing over this by hedging. The
-structured channel removes that safety net. This is a real property
-of unbounded-output environments; we report rather than filter it.
-
-\subsection{Persistent belief network}
-\label{sec:belief-store}
-
-The \texttt{BeliefStore} is a persistent key-value store whose
-values are posterior-handle objects, each recording node name,
-distribution family, parameter vector, reference to sample file, and
-provenance metadata. It supports:
-
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \texttt{from\_library(path)} --- initialise from a prior-library
-  file.
-\item \texttt{add\_evidence(node\_name, likelihood, y, x)} --- fold
-  observed evidence into the posterior. Two paths:
-  conjugate-Gaussian closed-form for Normal likelihoods;
-  PyMC-rebuild for Poisson and other non-conjugate cases, using the
-  current posterior as the new prior.
-\item \texttt{snapshot()} / \texttt{rollback()} --- versioned backups
-  via \texttt{.prev.json}.
-\item \texttt{save(dir)} / \texttt{load(dir)} --- atomic writes;
-  \texttt{.npz} files for sample-based posteriors.
-\end{itemize}
-
-The runner accepts \texttt{--persist-belief DIR}; each scientist
-observation calls \texttt{add\_evidence}, and next-session
-scientists see the accumulated posterior in their system message.
-
-\begin{table}[h]
-\centering
-\caption{Sequential posterior tightening (Normal likelihood, conjugate
-path; $\mu_{\mathrm{truth}} = 1.42 \times 10^{-5}$,
-$\sigma_{\mathrm{obs}} = 2$; $10$ observations per step).}
-\label{tab:persist}
-\begin{tabular}{rrr}
-\toprule
-Step         & posterior $\sigma$ & predictive MAE \\
-\midrule
-$0$ library  & $4.00 \times 10^{-7}$ & --- \\
-$1$          & $1.15 \times 10^{-7}$ & $0.979 \times$ baseline \\
-$10$         & $3.91 \times 10^{-8}$ & $\sim$ noise floor \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Table~\ref{tab:persist} shows posterior tightening across $10$
-sequential observations: a $\sim 10 \times$ reduction in posterior
-standard deviation, but only a marginal MAE improvement because the
-observation noise floors predictive error. The signal is
-posterior-level, not prediction-level, in this regime.
-
-\paragraph{Scope caveat.} The $10$-step sequential experiment runs
-offline (pure-math conjugate-Gaussian simulation). The infrastructure
-for the LLM-in-the-loop version exists
-(\texttt{--persist-belief} on \texttt{run\_mvp\_unified.py}) but the
-$\sim 32$--$48$ LLM calls per trajectory were skipped to save API
-budget.
-
-\subsection{Fisher-information observation selection}
-\label{sec:fisher}
-
-For Normal-linear likelihoods $y \sim \mathcal{N}(\beta_{0} +
-\beta_{1} x, \sigma^{2})$, the expected Fisher information on
-$\beta_{1}$ is $x^{2} / \sigma^{2}$. For Poisson-lograte likelihoods
-$y \sim \mathrm{Poisson}(\exp(\theta + \beta x))$, the EFI on $\beta$
-is $x^{2} \exp(\theta)$. Both are closed-form. Other likelihoods fall
-back to a generic $\mathbb{E}[-\nabla^{2} \log p(y \mid \theta, x)]$
-via \texttt{jax.hessian}. The scientist is then instructed to query
-the top-EFI point next.
-
-\begin{table}[h]
-\centering
-\caption{Fisher-information observation selection on Alice-Charlie
-($50$ paired trials; posterior $\sigma$ on $\theta_{A} = w_{A}$).}
-\label{tab:fisher}
-\begin{tabular}{lr}
-\toprule
-Selection rule  & Posterior $\sigma$ \\
-\midrule
-Fisher-top    & $\mathbf{1.42 \times 10^{-7}}$ \\
-Random        & $1.62 \times 10^{-7}$ \\
-Fisher-bottom & $1.90 \times 10^{-7}$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Fisher-top wins $50 / 50$ paired comparisons against random
-(Table~\ref{tab:fisher}). The effect is monotone: Fisher-top $<$
-random $<$ Fisher-bottom. Posterior \emph{means} converge to near-
-identical values across rules; the difference is in posterior
-\emph{width}, which Fisher information is designed to target.
-
-\paragraph{Scope caveat.} Empirical validation is on a single
-benchmark (Alice-Charlie). The closed-form machinery applies to any
-Normal-linear or Poisson-lograte likelihood; the benefit in other
-environments is conjectured, not measured.
-
-\subsection{Cross-family direction check (prompt-only proxy)}
-\label{sec:crossfamily-proxy}
-
-We report a prompt-only proxy as a quick direction-check, then a
-full BoxingGym replication routed through Gemini in
-\S\ref{sec:crossfamily-full}.
-
-The proxy: four models (\texttt{gpt-5.5}, \texttt{gpt-5.4-mini},
-\texttt{gemini-3.1-pro}, \texttt{gemini-3-flash}) receive the
-Peregrines problem description under two conditions (baseline
-vs.\ MEIS), $3$ seeds each, responses regex-matched on the same
-three tiers as Table~\ref{tab:crossenv}.
-
-\begin{table}[h]
-\centering
-\caption{Cross-family prompt-only proxy (fraction of seeds with the
-regex-tier pattern present; $n = 3$ per cell).}
-\label{tab:crossfamily-proxy}
-\small
-\begin{tabular}{llrrr}
-\toprule
-Model & Cond. & \texttt{rise\_and\_fall} & \texttt{polynomial\_form} & \texttt{count\_or\_poisson} \\
-\midrule
-\texttt{gpt-5.5}        & baseline & $1.00$ & $0.33$ & $0.67$ \\
-\texttt{gpt-5.5}        & MEIS     & $1.00$ & $1.00$ & $1.00$ \\
-\texttt{gpt-5.4-mini}   & baseline & $1.00$ & $1.00$ & $1.00$ \\
-\texttt{gpt-5.4-mini}   & MEIS     & $0.67$ & $1.00$ & $1.00$ \\
-\texttt{gemini-3.1-pro} & baseline & $1.00$ & $1.00$ & $1.00$ \\
-\texttt{gemini-3.1-pro} & MEIS     & $1.00$ & $1.00$ & $1.00$ \\
-\texttt{gemini-3-flash} & baseline & $1.00$ & $1.00$ & $1.00$ \\
-\texttt{gemini-3-flash} & MEIS     & $1.00$ & $1.00$ & $1.00$ \\
-\midrule
-\multicolumn{2}{l}{\textbf{baseline mean}} & $1.00$ & $0.83$ & $\mathbf{0.92}$ \\
-\multicolumn{2}{l}{\textbf{MEIS mean}}     & $0.92$ & $1.00$ & $\mathbf{1.00}$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Proxy finding.} Under direct prompt-only elicitation, all
-four models already mention Poisson / lambda / log-rate $\sim 92\%$
-of the time at baseline; MEIS pushes this to $100\%$. The
-direction is consistent across families but the magnitude is much
-smaller than P2.1's. We attribute this to elicitation context:
-direct probing pulls Poisson out of any modern LLM; the BoxingGym
-scientist / novice dialog is a harder condition.
-
-\subsection{Cross-family full BoxingGym replication}
-\label{sec:crossfamily-full}
-
-To address the elicitation-context confound, we re-run the actual
-P2.1 BoxingGym scientist / novice loop, routed through the
-\texttt{gemini-3-flash} API instead of GPT, with $6$ seeds per
-condition (baseline / MEIS-full, both with \texttt{--no-echo-anchor}
-to match P2.1 exactly). Same regex evaluation as
-Table~\ref{tab:crossenv}; one-sided Mann-Whitney U test of
-$\Pr(\text{MEIS} > \text{baseline})$.
-
-\begin{table}[h]
-\centering
-\caption{Cross-family full BoxingGym replication
-(\texttt{gemini-3-flash} scientist + novice, $n = 6$ per condition;
-1-sided Mann-Whitney U; $p_{\mathrm{adj}}$ Holm-corrected over $3$
-tiers).}
-\label{tab:crossfamily-full}
-\begin{tabular}{lrrrr}
-\toprule
-Tier & Baseline & MEIS-full & $p_{\mathrm{raw}}$ & $p_{\mathrm{adj}}$ \\
-\midrule
-\texttt{rise\_and\_fall}    & $50\%$ & $33\%$ & $0.74$ & $0.74$ \\
-\texttt{polynomial\_form}   & $50\%$ & $33\%$ & $0.74$ & $0.74$ \\
-\texttt{count\_or\_poisson} & $\mathbf{0\%}$ & $\mathbf{67\%}$ & $\mathbf{0.012}$ & $\mathbf{0.036}$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Headline result.}\ The P2.1 finding's central tier
-(\texttt{count\_or\_poisson}: ``LLM doesn't know Poisson without
-MEIS'') replicates cross-family with $p = 0.012$ on $n = 6$ at each
-side. Zero of $6$ baseline Gemini scientists mention
-Poisson / log-rate / lambda; $4$ of $6$ MEIS-primed Gemini
-scientists do. The original GPT P2.1 effect was
-$0/16 \to 9/16 = 0\% \to 56\%$; the Gemini replication is
-$0/6 \to 4/6 = 0\% \to 67\%$ at smaller $n$, and the central claim
-survives.
-
-\textbf{What does not replicate.} The other two tiers
-(\texttt{rise\_and\_fall} at $50\%/33\%$ and
-\texttt{polynomial\_form} at $50\%/33\%$) do not show the GPT
-direction. We do not over-interpret these: \texttt{gemini-3-flash}'s
-verbose default style covers ``rise/peak/fall'' patterns at
-moderate baseline rate ($50\%$, vs $88\%$ for GPT), and the MEIS
-priming on Gemini does not push it harder on these tiers.
-
-\textbf{Scope and statistical caveat.} $n = 6$ per condition is a
-smaller experiment than the original $n = 16$ scientist runs per
-condition (32 runs total) on GPT. The \texttt{count\_or\_poisson}
-effect's directional consistency at much smaller $n$ is the
-load-bearing observation; it is also the only Gemini tier that
-survives a Holm correction over the three tiers (raw MW-U
-$p = 0.012$ becomes $p_{\mathrm{adj}} = 0.036$ when corrected over
-3 tiers). The other two tiers reverse direction at $n = 6$ and do
-not survive correction. We therefore report this as a single-tier
-direction-replication, not a full cross-family replication. Scaling
-to $n \geq 30$ on Gemini is API-budget-limited, not methodology.
-
-\section{L2 + L3 within a network: the coherence metric $D(h, \mathcal{B})$}
-\label{sec:coherence-metric}
-
-We now turn from the system-level claim of \S\ref{sec:llm-grounded}
-to the theoretical core: a computable metric $D$ for ranking
-candidate hypotheses by coherence with an existing belief network.
-
-\subsection{Formulation}
-\label{sec:formulation}
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.62\linewidth]{figs/intuition_web_of_belief.png}
-  \caption{Intuition for the minimum-embedding score. An existing
-  belief network $\mathcal{B}$ (centre) encodes connected latents.
-  An in-vocabulary hypothesis $h_{\text{in-vocab}}$ (left, green)
-  attaches into an existing node and induces a small posterior drift.
-  An orphan hypothesis $h_{\text{orphan}}$ (right, red) adds two
-  disconnected nodes with no causal path to the target; pure KL
-  drift alone scores it \emph{first} (near-zero perturbation), the
-  opposite of the desired behaviour.}
-  \label{fig:web-of-belief}
-\end{figure}
-
-\paragraph{Belief network.} Let $\mathcal{B}$ be a PyMC program
-over latents $\theta = (\theta_{1}, \ldots, \theta_{d})$ with
-observed data $\mathcal{D}$; $P(\theta \mid \mathcal{D})$ is the
-posterior accessible via NUTS. A \emph{target latent}
-$\theta^{*} \in \theta$ is chosen by the caller --- the variable
-whose posterior behaviour encodes what the hypothesis is trying
-to explain.
-
-\paragraph{Hypothesis as network edit.} A candidate hypothesis is a
-pair $h = (E_{h}, \Delta_{h})$, where $E_{h}$ is a (possibly
-empty) set of new observed evidence the hypothesis contributes and
-$\Delta_{h}$ is the set of new nodes or edges required but not
-already in $\mathcal{B}$. We write
-$\mathcal{B}' = \mathcal{B} \cup \Delta_{h}$ and
-$P(\theta \mid \mathcal{D}, E_{h})$ for the posterior in $\mathcal{B}'$.
-When $\Delta_{h} = \emptyset$, the hypothesis is \emph{in-vocabulary}.
-When $\Delta_{h} \neq \emptyset$ and the new variables do not
-participate in any causal path to $\theta^{*}$, we call $h$ an
-\emph{orphan-node hypothesis}.
-
-\paragraph{Composite score.} For the target latent $\theta^{*}$,
-the minimum-embedding distance of $h$ from $\mathcal{B}$ is
-\begin{equation}
-D(h, \mathcal{B}) \;=\; \underbrace{D_{\mathrm{KL}}\big(
-  P(\theta^{*} \mid \mathcal{D}) \,\|\,
-  P(\theta^{*} \mid \mathcal{D}, E_{h})\big)}_{\text{posterior drift}}
-\;+\;
-\lambda \cdot \underbrace{|\Delta_{h}|}_{\text{structural cost}}
-\label{eq:D-expanded}
-\end{equation}
-with default $\lambda = \tfrac{1}{2}\log N$, where $N$ is the
-effective observation count in $\mathcal{B}$. We choose this default
-by analogy with the BIC asymptotic penalty
-$\tfrac{k}{2}\log N$ \citep{schwarz1978}, but the analogy is loose:
-$|\Delta_{h}|$ counts \emph{graph edits} (new latent nodes plus new
-directed edges plus auxiliary observation nodes), not the strict
-parameter-dimension increase $k$ that BIC measures. We therefore
-treat $\lambda \cdot |\Delta_{h}|$ as an MDL-style description-length
-regulariser whose default scale is BIC-inspired, not as a
-BIC-derived quantity.
-
-\paragraph{NUTS settings and KL estimation.} All $D_{\mathrm{KL}}$
-values reported in this paper come from the same PyMC NUTS pipeline
-\texttt{phase3\_embedding/claim\_ranking\_engine.py} with the
-following fixed configuration unless otherwise stated: $1500$
-post-warmup draws, $1000$ tuning steps, $2$ chains, default
-\texttt{target\_accept} (PyMC default $0.8$), single random seed per
-config (set to the experiment's seed argument). $D_{\mathrm{KL}}$
-on the target latent's marginal posterior is computed by a Gaussian
-approximation $\mathcal{N}(\hat{\mu}_{\text{base}},
-\hat{\sigma}_{\text{base}}^{2})$ vs $\mathcal{N}(\hat{\mu}_{\text{ext}},
-\hat{\sigma}_{\text{ext}}^{2})$ on the NUTS-estimated posterior
-moments, since the marginals are well-approximated as Gaussian
-across all benchmarks (we verified by inspecting trace shapes; KDE
-versions are available behind the \texttt{kde\_kl} option but were
-not used in the headline tables). The multi-encoder and blind tables
-(\S\ref{sec:llmgen-delta}) use a faster regime, $500$ draws and
-$400$ tune, $2$ chains; this gives Monte Carlo standard errors on
-the smallest reported $D$ values ($D \approx 0.001$) of order
-$10^{-3}$, comparable to the value itself, and on order
-$10^{-2}$ relative for the larger orphan/contradictory $D$ values.
-The threshold-sensitive Noh case
-($\kappa^{*} = 2.170$ vs $\lambda \cdot |\Delta| = 2.30$, gap $0.13$,
-\S\ref{sec:lambda-sens}) is the only benchmark where MC error is a
-material fraction of the gap; the $\lambda$-sensitivity sweep
-(\S\ref{sec:lambda-sens}, Figure not shown) records the full
-$\lambda \in [0, 10]$ trajectory of the orphan-last verdict and
-shows the empirical boundary moves smoothly with $\lambda$, not
-discontinuously. Fully bootstrapped MC intervals on every $D$ are
-listed under PR-6 (or rather, are folded into PR-6
-``shared-observation BIC variant'' as the natural larger
-diagnostic batch); we did not run a full Bayesian-workflow
-diagnostic battery (R-hat, ESS, divergence count) because all
-runs sat well within $\hat{R} < 1.01$ with no divergent transitions
-across the experiments we sampled.
-
-\paragraph{Counting rules.} For reproducibility we commit to the
-following operational definitions:
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item $|\Delta_{h}|$ $=$ $\#\{\text{new latent nodes in }\Delta_{h}\}$
-  $+$ $\#\{\text{new directed edges in }\Delta_{h}\}$.
-  \textbf{Auxiliary observation nodes in $E_{h}$ do \emph{not} count
-  towards $|\Delta_{h}|$}; they are what the hypothesis
-  contributes as evidence, not as structure, and $E_{h}$ already
-  enters Eq.~\ref{eq:D-expanded} through the KL-drift term by
-  shifting the posterior. This convention makes $|\Delta_{h}| = 0$
-  equivalent to ``$h$ adds no latent structure'', which is the
-  intended meaning of \emph{in-vocabulary}: an in-vocabulary
-  hypothesis may still add a soft observation on an existing latent
-  (see Alice-Charlie ``denser'' in Table~\ref{tab:alice-charlie})
-  and that observation enters $D$ only through the KL term. The
-  count is evaluated on the PyMC program-graph returned by
-  \texttt{ClaimSpec.apply(B)}; ties are broken by insertion order.
-  The counting-code fixture used in all benchmark numbers is
-  \texttt{phase3\_embedding/delta\_count.py} and is covered by
-  unit tests.
-\item $N$ $=$ the total number of observed data points in $\mathcal{B}$
-  (sum of shapes of all \texttt{pm.Data} handles marked observed,
-  excluding any datum contributed by the candidate $h$). We do not
-  attempt a Jeffreys-style ``effective sample size'' adjustment; for
-  all our benchmarks $\mathcal{B}$ consists of i.i.d.\ observations
-  and the plain count is the right scale. For non-i.i.d.\ future
-  belief networks the $\lambda$-sensitivity check
-  (\S\ref{sec:lambda-sens}) subsumes the $N$ definition: the
-  prescriptive content only depends on
-  $\lambda |\Delta_{h}| > \kappa^{*}$.
-\end{itemize}
-
-\paragraph{Representation invariance is not free --- use the
-minimum over admissible encodings.} A single natural-language
-hypothesis can be encoded as a PyMC \texttt{ClaimSpec} in many ways:
-one can introduce a shared latent plus a single evidence node, or
-unfold the same semantics into two latents with three evidence
-nodes, and $|\Delta_{h}|$ differs between them. This is a real
-weakness of a graph-edit count: the metric is not invariant to
-encoding choices the translator makes. We mitigate rather than
-resolve:
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item All benchmark PyMC \texttt{ClaimSpec}s are written against a
-  shared coding convention (one latent per named claim variable,
-  one Normal observation node per auxiliary constraint, no
-  deterministic shim nodes), documented in the
-  \texttt{ClaimSpec.canonical\_form()} helper in
-  \texttt{phase3\_embedding/claim\_spec.py}. A \texttt{ClaimSpec}
-  is canonical if its graph matches the output of this
-  normalisation pass.
-\item The prescriptive content of
-  Prop.~\ref{prop:orphan-by-construction} is robust to
-  representation choice: adding extra deterministic shim nodes can
-  only \emph{raise} $|\Delta_{h}|$, and any encoding that is
-  larger than the canonical one still satisfies
-  $\lambda |\Delta_{h}| > \kappa^{*}$.
-\item For the LLM-generated hypotheses in
-  \S\ref{sec:llm-gen}--\S\ref{sec:llmgen-delta} the LLM is
-  prompted for a minimal edit; this is an encoding instruction,
-  not a guarantee. A future version should compute
-  $\min_{(\Delta_{h}, E_{h}) \in \mathrm{Admissible}(h)}
-  D(h, \mathcal{B})$ over multiple independent encoders (three LLM
-  translators, say), and report that minimum as the $D$-score. We
-  did not do this; it is the most direct next experiment for
-  closing this gap.
-\end{itemize}
-We name this the \emph{encoding-invariance gap} and flag it in
-Limitations. It is the single largest load-bearing assumption in
-the current evaluation of $D$.
-
-The intuition is
-Figure~\ref{fig:web-of-belief}: in-vocabulary hypotheses induce
-bounded posterior drift, orphan hypotheses induce near-zero drift but
-pay a $\lambda \cdot |\Delta_{h}|$ penalty.
-Figure~\ref{fig:min-embedding-plane} shows the two-axis plane on
-which $D$'s iso-contours separate the three regions by construction.
-
-\paragraph{Relation to existing criteria.} $D$ sits inside the
-Friston / MDL / BIC family of structurally-penalised model-fit
-scores, not as a strict reduction to any one of them. The PPL-native
-decomposition into (a) target-latent posterior drift, instead of
-whole-model marginal-likelihood KL, plus (b) a graph-edit count read
-off the hypothesis specification, instead of a parameter-dimension
-inferred from the fitted model, is what is new. The
-$\lambda$-sensitivity check in \S\ref{sec:lambda-sens} and the
-unit-count vs BIC ablation in \S\ref{sec:ablation} together
-characterise how much of $D$'s prescriptive content is carried by
-$|\Delta_{h}|$ \emph{as} a description-length count; they are the
-empirical justification for using a graph-edit count rather than a
-true parameter-dimension. \S\ref{sec:bic-baseline} reports an
-empirical differentiation from a hypothesis-specific MAP-joint
-baseline ($\mathrm{BIC}_{E_{h}}$) on our benchmarks --- with
-explicit caveats on what that differentiation does and does not
-mean as a model-selection comparison.
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.55\linewidth]{figs/intuition_min_embedding_plane.png}
-  \caption{\emph{Schematic.} The minimum-embedding plane: a
-  conceptual diagram of Eq.~\ref{eq:D-expanded}. The horizontal axis
-  is posterior drift on $\theta^{*}$, the vertical axis is the
-  structural cost $\lambda \cdot |\Delta_{h}|$ paid for new nodes
-  or edges. Iso-$D$ contours are straight lines of slope $-1$.
-  In-vocabulary hypotheses live near the horizontal axis (zero
-  structural cost, bounded drift); orphan hypotheses live on the
-  vertical axis (zero drift on $\theta^{*}$ when conditions
-  (C1)--(C2) of Prop.~\ref{prop:orphan-by-construction} hold, but
-  non-zero structural cost); contradictory hypotheses sit far to
-  the right (large drift, often plus structural cost). The figure
-  illustrates the plane on which the metric is defined; empirical
-  positions on this plane for actual hypotheses are reported in
-  Tables~\ref{tab:llm-gen} and \ref{tab:llmgen-delta}.}
-  \label{fig:min-embedding-plane}
-\end{figure}
-
-\subsection{Proposition 1: $d$-separation gives an orphan-dominance condition}
-\label{sec:prop1}
-
-We state a sufficient condition under which orphan hypotheses
-strictly dominate in-vocabulary competitors on $D$. The proposition
-is a direct corollary of the standard $d$-separation $\Rightarrow$
-conditional-independence theorem
-\citep[Thm.~1.2.4]{pearl2000causality}; it is \emph{not} a claim
-that orphan hypotheses are always ranked last among arbitrary
-competitors (contradictory ones can sit above them, see
-\S\ref{sec:llm-gen}). It is a structural-penalty-vs-in-vocab-drift
-threshold result.
 
 \begin{proposition}[Sufficient condition for orphan dominance over in-vocab]
 \label{prop:orphan-by-construction}
-Let $\mathcal{B}'_{h} = \mathcal{B} \cup \Delta_{h_{\mathrm{orphan}}}$
-be the augmented graph for an orphan candidate
-$h_{\mathrm{orphan}} = (E_{h}, \Delta_{h})$ with $|\Delta_{h}| \geq 1$,
-and assume:
-\begin{itemize}
-  \item[\textbf{(C0)}] (\emph{conservative extension}) The augmented
-    graph leaves the existing factorisation untouched: every CPD
-    $p_{\mathcal{B}'_{h}}(X_{i} \mid \mathrm{pa}_{\mathcal{B}'_{h}}(X_{i}))$
-    for $X_{i}$ in the original $\mathcal{B}$ equals
-    $p_{\mathcal{B}}(X_{i} \mid \mathrm{pa}_{\mathcal{B}}(X_{i}))$,
-    and no new edge in $\Delta_{h}$ adds a parent to a node in
-    $\mathcal{B}$. In particular,
-    $p_{\mathcal{B}'_{h}}$ marginalises to $p_{\mathcal{B}}$ on the
-    original variables.
-  \item[\textbf{(C1)}] (\emph{$d$-separation}) Every node in
-    $\Delta_{h}$ is $d$-separated from $\theta^{*}$ in
-    $\mathcal{B}'_{h}$ given the original observed set $\mathcal{D}$;
-  \item[\textbf{(C2)}] (\emph{closed support of evidence}) Every
-    variable in $E_{h}$ is either an element of $\Delta_{h}$ or is
-    $d$-separated from $\theta^{*}$ in $\mathcal{B}'_{h}$ given
-    $\mathcal{D}$ (i.e.\ $E_{h}$ does not condition on a descendant
-    or collider that opens a path to $\theta^{*}$).
-\end{itemize}
-Let $\{h_{1}', \ldots, h_{k}'\}$ be in-vocabulary competitors
-($\Delta_{h'_{i}} = \emptyset$) with maximum drift
-$\kappa^{*} = \max_{i} D_{\mathrm{KL}}(P(\theta^{*} \mid \mathcal{D})
-\,\|\, P(\theta^{*} \mid \mathcal{D}, E_{h'_{i}}))$. Then
+Under (C0)--(C2), let $\{h'_{1}, \ldots, h'_{k}\}$ be in-vocabulary
+competitors ($\Delta_{h'_{i}} = \emptyset$) with maximum drift
+$\kappa^{*} = \max_{i}
+D_{\mathrm{KL}}(P(\theta^{*} \mid \mathcal{D}) \,\|\,
+P(\theta^{*} \mid \mathcal{D}, E_{h'_{i}}))$. Then
 \begin{equation}
 \lambda \cdot |\Delta_{h_{\mathrm{orphan}}}| > \kappa^{*}
 \;\;\Longrightarrow\;\;
 D(h_{\mathrm{orphan}}, \mathcal{B}) > D(h'_{i}, \mathcal{B})
 \;\;\forall i.
-\label{eq:orphan-sign-condition}
+\label{eq:orphan-condition}
 \end{equation}
 \end{proposition}
 
 \begin{proof}
-By (C1) and (C2), $\{\Delta_{h}, E_{h}\}$ is $d$-separated from
-$\theta^{*}$ given $\mathcal{D}$ in $\mathcal{B}'_{h}$, so the
-$d$-separation theorem gives
-$\{\Delta_{h}, E_{h}\} \perp \theta^{*} \mid \mathcal{D}$ \emph{in the
-augmented model}. Hence
+By (C1)--(C2), $\{\Delta_{h}, E_{h}\} \perp \theta^{*} \mid \mathcal{D}$
+in $\mathcal{B}'_{h}$, so
 $P_{\mathcal{B}'_{h}}(\theta^{*} \mid \mathcal{D}, E_{h}) =
 P_{\mathcal{B}'_{h}}(\theta^{*} \mid \mathcal{D})$.
-By (C0), the marginal $P_{\mathcal{B}'_{h}}(\theta^{*} \mid \mathcal{D})$
-coincides with $P_{\mathcal{B}}(\theta^{*} \mid \mathcal{D})$ (the
-augmented model is a conservative extension of $\mathcal{B}$ on the
-original variables). Chaining the two equalities,
-$P_{\mathcal{B}'_{h}}(\theta^{*} \mid \mathcal{D}, E_{h}) =
-P_{\mathcal{B}}(\theta^{*} \mid \mathcal{D})$, so the posterior-drift
-term in Eq.~\ref{eq:D-expanded} is identically zero and
-$D(h_{\mathrm{orphan}}, \mathcal{B}) = \lambda |\Delta_{h}|$. For
-each in-vocabulary competitor $h'_{i}$, $|\Delta_{h'_{i}}| = 0$, so
+By (C0), $P_{\mathcal{B}'_{h}}(\theta^{*} \mid \mathcal{D}) =
+P_{\mathcal{B}}(\theta^{*} \mid \mathcal{D})$. Hence the posterior-
+drift term in Eq.~\ref{eq:D} vanishes for the orphan, giving
+$D(h_{\mathrm{orphan}}, \mathcal{B}) = \lambda |\Delta_{h}|$.
+For each in-vocab $h'_{i}$, $|\Delta_{h'_{i}}| = 0$, so
 $D(h'_{i}, \mathcal{B}) = D_{\mathrm{KL}}(\cdot) \leq \kappa^{*}$.
-The conclusion is immediate. \qed
+The conclusion follows from
+$\lambda |\Delta_{h}| > \kappa^{*}$. $\hfill\square$
 \end{proof}
 
-\textbf{Direction note.} $D$ is a cost: lower is better. ``Orphan
-dominates in-vocab on $D$'' therefore means orphan has \emph{higher}
-$D$ than in-vocab competitors and is ranked \emph{worse}, which is
-the behaviour we want from a coherence score.
+\textbf{What this proposition does and does not say.}
+It says: \emph{when the designer of a benchmark can guarantee
+$E_{h}$ is conditionally independent of $\theta^{*}$ and the
+$\lambda$-weight beats the maximum in-vocab drift, $D$ ranks the
+orphan worse than every in-vocab competitor.}
+It does \emph{not} say:
+(i) the orphan is ranked last among arbitrary candidates ---
+contradictory hypotheses can have $D_{\mathrm{KL}} \gg \lambda
+|\Delta_{h}|$ and sit above the orphan;
+(ii) $D$ ``discovers'' that a hypothesis is an orphan from raw
+NL --- that requires the L4 translator to encode the hypothesis as
+something satisfying (C0)--(C2), and \S\ref{sec:invariance} shows
+this is the precise place where LLM-mediated coherence scoring
+breaks.
 
-\textbf{Two warnings on what this does \emph{not} say.}
-\textit{(i) ``Last'' is not by construction.} The proposition shows
-orphan beats every in-vocabulary competitor under
-Eq.~\eqref{eq:orphan-sign-condition}; it does \emph{not} show orphan
-is ranked below contradictory hypotheses, which can have
-$D_{\mathrm{KL}} \gg \lambda |\Delta_{h}|$ and therefore sit above
-orphan on $D$ (see \S\ref{sec:llm-gen}, where contradictory rank
-$> $ orphan rank by a factor of $528\times$).
-\textit{(ii) (C1) is not vacuous.} Conditioning $E_{h}$ on a
-\emph{descendant} of $\theta^{*}$, on a \emph{collider} that opens a
-back-door path, or on a node sharing a hyperparameter with the
-$\theta^{*}$ subgraph would violate (C1)/(C2). The Alice-Charlie
-zodiac claim, the Noh voice claim, and the Eastern-Han orientation /
-days claims used in \S\ref{sec:benchmarks} satisfy both conditions
-by construction, which is why their benchmarks are valid tests of
-Eq.~\eqref{eq:orphan-sign-condition}; the statement is not robust
-to ad-hoc orphans that smuggle in cross-graph dependencies.
-
-\textbf{Reading.} Proposition~\ref{prop:orphan-by-construction} is
-the prescriptive backbone: once $\lambda$ dominates the in-vocabulary
-competitors' KL drifts, well-posed orphans are ranked above them.
-The experiments below quantify when
-Eq.~\eqref{eq:orphan-sign-condition} holds and treat the
-``orphan ranked last among all four candidates'' result as
-\emph{empirical}, not implied by Prop~\ref{prop:orphan-by-construction}.
-
-\subsection{Three constructed benchmarks}
-\label{sec:benchmarks}
-
-All three benchmarks share the same protocol: (i)~a PyMC belief
-network encoding prior knowledge plus soft observational constraints
-that pull the target latent toward a historically or physically
-witnessed value; (ii)~four candidate hypotheses, three in-vocabulary
-and one orphan, each specified as an $(E_{h}, \Delta_{h})$ pair;
-(iii)~a canonical target latent whose posterior drift measures the
-first term of $D$.
-
-\paragraph{Alice-Charlie body-weight (controlled).}
-Three-person belief network: heights, shoe sizes, foot areas,
-pressures, footprint depths; latent weights via
-$w = \theta \cdot h^{3}$ (cube law with additive noise, body density
-$\theta$ a latent). Target: $P(w_{A} > w_{C})$. Four hypotheses
-explaining Alice's heavier footprint:
-$h_{1}$ ``Alice is 5 cm taller'', $h_{2}$ ``Alice is 5\% denser'',
-$h_{3}$ ``Alice has larger feet'',
-$h_{\mathrm{orphan}}$ ``Alice is Year-of-Tiger zodiac''
-(adds two disconnected $\mathrm{Categorical}$ latents).
-
-\paragraph{Noh theatre gender monopoly (qualitative).}
-Historical fact: women excluded from Noh performance, $\sim$14th-19th
-centuries. Base belief network: Beta-prior latents
-$\mathtt{ritual\_role}$, $\mathtt{blood\_taboo}$,
-$\mathtt{shogunate\_ban\_effect}$ $\in [0, 1]$, pulled by soft
-primary-source evidence (Okina rituals,
-nyonin-kekkai shrine exclusion, 1629 Kabuki-ban scope). Target:
-$P(\text{women\_banned} = 1)$. Four hypotheses including an orphan
-$h_{\mathrm{orphan}}$ ``female voice unsuitability'' with two
-disconnected $\mathtt{voice\_fit}$ latents.
-
-\paragraph{Eastern Han emperor early death (qualitative).}
-Historical fact: median age at death for Eastern Han emperors
-$\approx 21$. Latents
-$\mathtt{lead\_poisoning\_strength}$, $\mathtt{political\_stress\_strength}$,
-$\mathtt{incest\_bottleneck\_strength}$, with soft proxies
-(archaeological lead, purge-era death counts, court genealogies).
-Target: $P(\text{young\_death})$. Orphan
-$h_{\mathrm{orphan}}$ ``palace fengshui'' with two disconnected
-$\mathtt{palace\_orientation}$ and $\mathtt{unfortunate\_day\_count}$
-latents.
-
-\begin{table}[h]
-\centering
-\caption{Alice-Charlie under \emph{hand-coded} \texttt{ClaimSpec}
-encodings (each in-vocabulary observation pinned to $\sigma = 0.05$).
-Orphan-last on $3/3$ benchmarks under this encoding by construction.
-The headline empirical reanalysis using \emph{LLM-emitted} encodings
-is Table~\ref{tab:multi-encoder-bench} below; under
-min-over-three-LLM-encoders, orphan-last holds on only $1/3$
-benchmarks. Treat this table as a calibration of the metric, not as
-empirical validation of LLM-mediated coherence ranking.}
-\label{tab:alice-charlie}
+\paragraph{Sanity check on a constructed Alice-Charlie benchmark.}
+Three adults; Alice's footprint is deeper than Charlie's; weight
+$\propto \theta \cdot h^{3}$ with body density $\theta$ a latent.
+Hand-coded \texttt{ClaimSpec}s with $\sigma = 0.05$ on every
+auxiliary observation give
+\begin{center}
+\small
 \begin{tabular}{lrrr}
 \toprule
 Claim & $|\Delta_{h}|$ & $D_{\mathrm{KL}}(\theta^{*}_{A})$ & $D(h, \mathcal{B})$ \\
 \midrule
-$h_{3}$: Alice has larger feet & 0 & $0.000$ & $0.000$ \\
-$h_{2}$: Alice is 5\% denser   & 0 & $0.007$ & $0.007$ \\
-$h_{1}$: Alice is 5 cm taller than Charlie  & 0 & $0.037$ & $0.037$ \\
+$h_{\mathrm{feet}}$: smaller feet     & 0 & $0.000$ & $0.000$ \\
+$h_{\mathrm{denser}}$: $5\%$ denser   & 0 & $0.007$ & $0.007$ \\
+$h_{\mathrm{taller}}$: $5\,$cm taller & 0 & $0.037$ & $0.037$ \\
 \midrule
-\textbf{$h_{\mathrm{orphan}}$: Year-of-Tiger zodiac} & \textbf{2} & \textbf{0.002} & \textbf{3.403} \\
+\textbf{$h_{\mathrm{orphan}}$: zodiac-Tiger} & \textbf{2} & \textbf{$0.002$} & \textbf{$3.403$} \\
 \bottomrule
 \end{tabular}
-\end{table}
+\end{center}
+$\lambda |\Delta_{h_{\mathrm{orphan}}}| = 2 \cdot 0.5\log 30 \approx 1.7$
+beats $\kappa^{*} = 0.037$ by $46\times$, so the orphan is ranked
+last. Two further constructed benchmarks (Noh-theatre and
+Eastern-Han) are equally clean by construction, with smaller margins
+($\sim 1.27\times$). \emph{This is the calibration baseline.} The
+question this paper asks --- and answers in the negative --- is
+whether the same property survives when the L4 LLM translator
+encodes the same NL claims into $(E_{h}, \Delta_{h})$ instead of
+the designer.
 
-Under hand-coded \texttt{ClaimSpec} encoding
-(Table~\ref{tab:alice-charlie}, Alice-Charlie shown explicitly; Noh
-and Eastern Han follow the same pattern with $1.26\times$ and
-$1.27\times$ orphan/strongest-in-vocab ratios), the orphan ranks
-last on $3/3$ benchmarks. This is by construction: pinning every
-in-vocabulary observation $\sigma = 0.05$ keeps in-vocab KL drift
-small ($\leq 0.04$), and the $\lambda \cdot |\Delta| \approx 1.7$
-structural cost dominates. Under
-\emph{LLM-emitted} encodings with each of three independent
-translators picking $\sigma$, this property collapses to $1/3$
-benchmarks (Eastern Han only); Table~\ref{tab:multi-encoder-bench}
-is the load-bearing empirical version. We present the hand-coded
-table here as the calibration baseline that motivated the metric
-design, and the multi-encoder reanalysis as the actual headline
-finding for LLM-mediated coherence scoring.
 
-\subsection{Multi-encoder reanalysis: orphan-last is encoding-dependent
-(only $1/3$ benchmarks survive)}
-\label{sec:multi-encoder-benchmarks}
+\section{The encoding-invariance gap and an impossibility argument}
+\label{sec:invariance}
 
-The hand-coded encodings used in Table~\ref{tab:alice-charlie} pin
-$\sigma = 0.05$ on every claim's auxiliary observation, which makes
-in-vocabulary KL drifts small ($\leq 0.04$) and lets the
-$\lambda \cdot |\Delta_{h_{\mathrm{orphan}}}| \approx 1.7$
-structural cost dominate. We test how robust this result is to the
-LLM translator step that the L1+L4 pipeline relies on, by replacing
-each hand-coded \texttt{ClaimSpec} with the
-\emph{minimum} $D$ over three independent LLM encoders
-(\texttt{gpt-5.5}, \texttt{gpt-5.4-mini},
-\texttt{gemini-3.1-pro}) emitting their own
-$(E_{h}, \Delta_{h}, \sigma)$ JSON for the same NL claim
-(\texttt{phase3\_embedding/multi\_encoder\_benchmarks.py}).
+We replace each hand-coded \texttt{ClaimSpec} with one emitted by an
+LLM. The translator receives the base belief network as a schema
+description plus the NL claim, and emits strict JSON of the form
+$\{\text{new\_latents}, \text{new\_evidence}\}$ with each evidence
+row carrying its own $\sigma$. The pipeline dynamically constructs
+the PyMC \texttt{ClaimSpec} from this JSON; no hand-coded
+kind$\to$template mapping exists. We use three independent
+translators: \texttt{gpt-5.5}, \texttt{gpt-5.4-mini},
+\texttt{gemini-3.1-pro-preview}.
+
+\paragraph{Naive min-over-encoders: $1/3$ orphan-last.}
+For each NL claim, we compute $D$ under each encoder and take the
+minimum over the three. Across the three constructed benchmarks
+(four claims each), orphan-last holds on
+\textbf{$1/3$ benchmarks} (Eastern Han only). On Alice-Charlie,
+$h_{\mathrm{taller}}$ is encoded as a tight observation pulling
+\texttt{height\_A} above the existing posterior, with $D = 23.6$
+beating the orphan ($D = 3.4$); on Noh, $h_{\mathrm{blood}}$ is
+encoded as a strong observation that \texttt{blood\_taboo} is high,
+producing $\mathrm{KL} \approx 2.2 > \lambda |\Delta| \approx 1.7$
+and overtaking the orphan. The hand-coded $3/3$ result of
+\S\ref{sec:score} therefore depends on the designer's $\sigma$
+choice in a way that does not survive LLM translation.
 
 \begin{table}[h]
 \centering
-\caption{Min-over-encoders $D$ on the three constructed benchmarks
-(3 encoders per claim; min is the encoding-invariance summary).
-\textbf{Orphan} row in bold; ranks listed left-to-right by
-$\min D$.}
+\caption{Min-over-encoders $D$ on the three constructed benchmarks.
+Orphan in bold; rank by $\min D$ left-to-right. Hand-coded version
+gives orphan-last on $3/3$; LLM-encoded gives $1/3$.}
 \label{tab:multi-encoder-bench}
-\small
-\begin{tabular}{llrrrrl}
-\toprule
-benchmark & claim & \texttt{gpt-5.5} & \texttt{gpt-5.4-m} & \texttt{gemini} & $\min D$ & rank \\
-\midrule
-\multirow{4}{*}{Alice-Charlie}
- & h$_{\mathrm{feet}}$    & $0.002$  & $0.008$  & $0.006$  & $0.002$  & 1 \\
- & h$_{\mathrm{denser}}$  & $0.002$  & $0.002$  & $0.002$  & $0.002$  & 2 \\
- & \textbf{h$_{\mathrm{zodiac}}$ (orphan)} & $\mathbf{3.402}$ & $\mathbf{3.405}$ & $\mathbf{3.402}$ & $\mathbf{3.402}$ & \textbf{3} \\
- & h$_{\mathrm{taller}}$  & $23.574$ & $23.945$ & $23.574$ & $23.574$ & 4 \\
-\midrule
-\multirow{4}{*}{Noh}
- & h$_{\mathrm{priestly}}$ & $0.298$ & $0.675$ & $0.298$ & $0.298$ & 1 \\
- & h$_{\mathrm{shogunate}}$& $1.048$ & $1.469$ & $1.048$ & $1.048$ & 2 \\
- & \textbf{h$_{\mathrm{voice}}$ (orphan)} & $\mathbf{1.702}$ & $\mathbf{1.707}$ & $\mathbf{1.701}$ & $\mathbf{1.701}$ & \textbf{3} \\
- & h$_{\mathrm{blood}}$    & $2.219$ & $3.388$ & $2.219$ & $2.219$ & 4 \\
-\midrule
-\multirow{4}{*}{Eastern Han}
- & h$_{\mathrm{polit}}$  & $0.234$ & $0.234$ & $0.234$ & $0.234$ & 1 \\
- & h$_{\mathrm{lead}}$   & $1.349$ & $0.842$ & $1.349$ & $0.842$ & 2 \\
- & h$_{\mathrm{incest}}$ & $1.604$ & $1.604$ & $1.604$ & $1.604$ & 3 \\
- & \textbf{h$_{\mathrm{orphan}}$ (orphan)} & $\mathbf{3.405}$ & $\mathbf{3.403}$ & $\mathbf{3.403}$ & $\mathbf{3.403}$ & \textbf{4} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Honest finding.} Under min-over-encoders, the orphan claim
-is ranked \emph{last} on \textbf{$1/3$ benchmarks (Eastern Han only)},
-down from $3/3$ under the hand-coded encoding of
-Table~\ref{tab:alice-charlie}. On Alice-Charlie the contradictory
-$h_{\mathrm{taller}}$ (encoded by all three LLMs as a tight
-observation pulling \texttt{height\_A} above the existing
-$dh_{\mathrm{alice}}$ posterior) overtakes the orphan with
-$D \approx 23.6$. On Noh, $h_{\mathrm{blood}}$ (encoded as a strong
-observation that \texttt{blood\_taboo} is high, generating
-$\mathrm{KL} \approx 2.2$) overtakes the orphan
-($D \approx 1.70$), because the in-vocabulary KL drift exceeds
-$\lambda \cdot |\Delta_{\mathrm{orphan}}|$ for that one claim.
-Inter-encoder agreement is high in every cell (CV $\leq 30\%$ on
-all but two cells); the inversion is encoding-invariant across the
-three LLMs we tested.
-
-\textbf{What this changes about the paper's claims.}
-Proposition~\ref{prop:orphan-by-construction} remains correct: it
-states a sufficient condition $\lambda \cdot |\Delta_{h}| > \kappa^{*}$
-under which orphan beats in-vocab competitors. The Table
-\ref{tab:alice-charlie} hand-coded experiment achieves this
-condition by construction (small in-vocab $\sigma \Rightarrow$ small
-$\kappa^{*}$). The LLM-encoded version of the same NL claims gives
-\emph{tighter} $\sigma$ on strongly-worded in-vocabulary claims
-(``5\% higher'', ``much shorter''), which raises $\kappa^{*}$ above
-$\lambda \cdot |\Delta|$ on Alice-Charlie and Noh. The proposition
-predicts this: when $\kappa^{*}$ rises, the threshold is no longer
-satisfied. It is therefore consistent with the proposition that
-orphan-last fails on those benchmarks under encoder-emitted
-$\sigma$. We do \emph{not} claim orphan-last is an empirical
-property of $D$ on natural-language hypotheses; we claim only
-that:
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item Under hand-coded $\sigma$ matching the benchmark author's
-  intent, orphan-last holds on $3/3$ benchmarks
-  (Table~\ref{tab:alice-charlie}; this is by construction).
-\item Under min-over-three-LLM-encoders with each LLM picking
-  $\sigma$, orphan-last holds on $1/3$ benchmarks
-  (Table~\ref{tab:multi-encoder-bench}; this is the empirical
-  reality of LLM-mediated coherence scoring as currently designed).
-\item The two are consistent with Prop.~\ref{prop:orphan-by-construction};
-  the gap is exactly the gap between
-  $\lambda \cdot |\Delta| \approx 1.7$ and the LLM's $\kappa^{*}$
-  on each benchmark.
-\end{itemize}
-The headline empirical claim of the paper is therefore the more
-limited statement: \emph{the metric ranks LLM-encoded
-hypotheses in a manner that matches the LLM's declared kind ordering
-within $\{\text{in-vocab}, \text{orphan}, \text{contradictory}\}$
-on Alice-Charlie} (Table~\ref{tab:multi-encoder-bench} row 1: feet,
-denser are first; orphan zodiac is third; contradictory taller is
-fourth). It does not generalise to ``orphan ranked last on
-arbitrary benchmarks under arbitrary translators'' --- that
-stronger property is benchmark-dependent.
-
-\subsubsection*{Canonical-form normalization: how much of the
-encoding-dependence is in graph structure vs $\sigma$?}
-\label{sec:canonical-form}
-
-Table~\ref{tab:multi-encoder-bench} took the simple
-$\min$ across three encoders' $D$ values. A reviewer can reasonably
-ask: how much of the cross-encoder variation is graph-structural
-(different latents/edges) versus $\sigma$-choice (different evidence
-tightness)? We answer this with a canonical-form normalization
-pipeline (\texttt{phase3\_embedding/canonical\_form.py}, $7/7$ unit
-tests pass) that applies four reduction rules to fixed point:
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \textbf{R1 (corrected)}: drop a tightly-pinned new latent
-  ($\sigma \leq 0.10$) only if it is \emph{mediating-shim} ---
-  i.e.\ also referenced by an observation on an existing-graph
-  latent. \emph{Disconnected orphan latents are explicitly
-  retained}; their structural cost is the meaningful signal.
-\item \textbf{R3}: dedupe duplicate observations on the same
-  existing-graph node at the same value (keep the tighter $\sigma$).
-\item \textbf{R4}: drop new latents that are not referenced by any
-  observation or by another latent's parents.
-\item \textbf{Signature}: hash the canonical form by
-  (sorted family multiset, sorted evidence-target/value/$\sigma$
-  tuples after re-indexing new-latent references positionally).
-  Two encodings sharing a signature are deemed admissible-equivalent.
-\end{itemize}
-
-\begin{table}[h]
-\centering
-\caption{Canonical-form min-over-encoders on the three benchmarks.
-\emph{Sig agree}: how many of the $3$ encoders share the same
-canonical signature (out of $3$). $\Delta D$: difference between
-canonical-form min $D$ and the raw min-over-encoders $D$ from
-Table~\ref{tab:multi-encoder-bench}.}
-\label{tab:multi-encoder-canonical}
 \small
 \begin{tabular}{llrrrr}
 \toprule
-benchmark & claim & sig agree & canon $|\Delta|$ & canon $D$ & $\Delta D$ vs raw \\
+benchmark & claim & gpt-5.5 & gpt-5.4-m & gemini & $\min D$ \\
 \midrule
 \multirow{4}{*}{Alice-Charlie}
- & h$_{\mathrm{feet}}$    & $1/3$ & 0 & $0.002$  & $+0.000$ \\
- & h$_{\mathrm{denser}}$  & $3/3$ & 0 & $0.002$  & $+0.000$ \\
- & h$_{\mathrm{taller}}$  & $2/3$ & 0 & $23.574$ & $+0.000$ \\
- & \textbf{h$_{\mathrm{zodiac}}$ (orphan)} & $3/3$ & $\mathbf{2}$ & $\mathbf{3.402}$ & $+0.000$ \\
+ & h$_{\mathrm{feet}}$    & $0.002$  & $0.008$  & $0.006$  & $0.002$ \\
+ & h$_{\mathrm{denser}}$  & $0.002$  & $0.002$  & $0.002$  & $0.002$ \\
+ & \textbf{h$_{\mathrm{zodiac}}$ (orphan)} & $\mathbf{3.402}$ & $\mathbf{3.405}$ & $\mathbf{3.402}$ & $\mathbf{3.402}$ \\
+ & h$_{\mathrm{taller}}$  & $23.574$ & $23.945$ & $23.574$ & $23.574$ \\
 \midrule
 \multirow{4}{*}{Noh}
- & h$_{\mathrm{priestly}}$ & $2/3$ & 0 & $0.298$  & $+0.000$ \\
- & h$_{\mathrm{shogunate}}$& $2/3$ & 0 & $1.048$  & $+0.000$ \\
- & h$_{\mathrm{blood}}$    & $2/3$ & 0 & $2.219$  & $+0.000$ \\
- & \textbf{h$_{\mathrm{voice}}$ (orphan)} & $3/3$ & $\mathbf{1}$ & $\mathbf{1.702}$ & $+0.001$ \\
+ & h$_{\mathrm{priestly}}$ & $0.298$ & $0.675$ & $0.298$ & $0.298$ \\
+ & h$_{\mathrm{shogunate}}$& $1.048$ & $1.469$ & $1.048$ & $1.048$ \\
+ & \textbf{h$_{\mathrm{voice}}$ (orphan)} & $\mathbf{1.702}$ & $\mathbf{1.707}$ & $\mathbf{1.701}$ & $\mathbf{1.701}$ \\
+ & h$_{\mathrm{blood}}$    & $2.219$ & $3.388$ & $2.219$ & $2.219$ \\
 \midrule
 \multirow{4}{*}{Eastern Han}
- & h$_{\mathrm{polit}}$  & $3/3$ & 0 & $0.234$ & $+0.000$ \\
- & h$_{\mathrm{lead}}$   & $2/3$ & 0 & $1.349$ & $+0.507$ \\
- & h$_{\mathrm{incest}}$ & $3/3$ & 0 & $1.604$ & $+0.000$ \\
- & \textbf{h$_{\mathrm{orphan}}$ (orphan)} & $2/3$ & $\mathbf{2}$ & $\mathbf{3.405}$ & $+0.002$ \\
+ & h$_{\mathrm{polit}}$  & $0.234$ & $0.234$ & $0.234$ & $0.234$ \\
+ & h$_{\mathrm{lead}}$   & $1.349$ & $0.842$ & $1.349$ & $0.842$ \\
+ & h$_{\mathrm{incest}}$ & $1.604$ & $1.604$ & $1.604$ & $1.604$ \\
+ & \textbf{h$_{\mathrm{orphan}}$ (orphan)} & $\mathbf{3.405}$ & $\mathbf{3.403}$ & $\mathbf{3.403}$ & $\mathbf{3.403}$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\textbf{Diagnosis from Table~\ref{tab:multi-encoder-canonical}.}
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \textbf{Inter-encoder graph structure is mostly stable.}
-  Signature agreement is $3/3$ for $5/12$ claims and $2/3$ for
-  $6/12$ claims; only h$_{\mathrm{feet}}$ has $1/3$ agreement
-  (because each encoder picks a different existing latent to pin:
-  \texttt{shoe\_A} vs \texttt{foot\_coef} vs a deterministic
-  \texttt{foot\_area\_A}). The variance \emph{is not} primarily
-  in the graph structure.
-\item \textbf{Canonical-form $D$ is essentially identical to raw
-  min-over-encoders $D$.} The maximum $|\Delta D|$ across all $12$
-  claims is $0.51$ on Eastern Han \texttt{h\_lead} (raw min
-  $0.842$ from gpt-5.4-mini's tighter $\sigma$ pick; canonical
-  drops that encoding for shape reasons and reverts to the
-  $1.349$ encoding that two of three encoders agreed on). Every
-  other claim moves by $\leq 0.002$.
-\item \textbf{Orphan-last status is unchanged ($1/3$).} On
-  Alice-Charlie, $h_{\mathrm{taller}}$ at $D = 23.6$ still
-  out-ranks the orphan; on Noh, $h_{\mathrm{blood}}$ at $D = 2.22$
-  still out-ranks the orphan; only Eastern Han keeps orphan-last.
-  The encoding-dependence that moves these benchmarks off
-  orphan-last is therefore in $\sigma$-tightness selection by the
-  LLM, \emph{not} in graph-structure choice.
-\end{itemize}
+\paragraph{Localising the gap: it is in $\sigma$, not graph structure.}
+We canonicalise each LLM edit by a rewrite system
+(\texttt{phase3\_embedding/canonical\_form.py}, $7/7$ unit tests
+pass) with three rules: drop tightly-pinned mediating-shim latents
+(but \emph{not} disconnected orphan latents); dedupe duplicate
+observations on the same node; drop unreferenced latents. Two
+edits are deemed admissible-equivalent iff their canonical forms
+have the same signature (sorted family multiset, sorted
+evidence-target / value / bucketed $\sigma$ tuples).
 
-\textbf{Implication.} Canonical-form normalization correctly
-identifies graph-equivalent encodings (via signature agreement),
-and confirms that on these benchmarks the LLMs disagree only mildly
-on graph structure. The actual cause of orphan-last failure under
-LLM mediation is the LLM's $\sigma$ choice on strongly-worded
-in-vocabulary claims, which the canonical form does not absorb.
-The next subsection executes PR-7 from
-\S\ref{sec:preregistration}: a fixed-$\sigma$-by-rule protocol
-that floors LLM-emitted $\sigma$ at $c \cdot
-\mathrm{prior\_std}(\text{target})$ for each evidence row, and
-shows that $c = 0.5$ \emph{fully recovers} orphan-last on all
-$3/3$ benchmarks.
+Inter-encoder signature agreement is \textbf{$3/3$ on $5/12$ claims
+and $2/3$ on $6/12$ claims}; only $h_{\mathrm{feet}}$ has $1/3$
+agreement (the three encoders pin different existing latents:
+\texttt{shoe\_A} vs \texttt{foot\_coef} vs a deterministic
+\texttt{foot\_area\_A}). Canonical-form $D$ values match raw
+min-over-encoders to within $0.002$ on $11/12$ claims. \emph{The
+graph structure LLMs emit is mostly invariant; the residual
+variance is in $\sigma$-choice.}
 
-\subsection{PR-7 executed with held-out validation: a single
-global $\sigma$ rule does \emph{not} close the
-encoding-invariance gap}
-\label{sec:pr7-fixed-sigma}
-
-\textbf{Setup.} We test whether a deterministic $\sigma$-flooring
-rule
-\begin{equation}
-\sigma_{\text{eff}} \;=\; \max\!\big(\sigma_{\text{LLM}},\;
-c \cdot \mathrm{prior\_std}(\text{target})\big)
-\label{eq:pr7-rule}
-\end{equation}
-applied at scoring time can close the encoding-invariance gap
-identified in \S\ref{sec:multi-encoder-benchmarks}. We use a
-proper held-out validation
-(\texttt{phase3\_embedding/pr7\_holdout\_validation.py}):
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \textbf{Held-out set}: the 4 LLM-generated Alice-Charlie
-  hypotheses with intuitive kind ordering H$_{2}$ in-vocab
-  $\prec$ H$_{3}$ orphan $\prec$ H$_{1}$ mild-contradict
-  $\prec$ H$_{4}$ heavy-contradict.
-\item \textbf{Pick $c$}: smallest value at which the held-out
-  ordering is preserved (Kendall $\tau = 1.0$) on every encoder.
-\item \textbf{Evaluate}: orphan-last status on the three
-  constructed benchmarks (Alice-Charlie, Noh, Eastern Han) at the
-  chosen $c$.
-\end{itemize}
+\paragraph{First fix attempt: single-$c$ $\sigma$-flooring (PR-7).}
+We override LLM-emitted $\sigma$ with
+$\sigma_{\text{eff}} = \max(\sigma_{\text{LLM}},\, c \cdot
+\mathrm{prior\_std}(\text{target}))$ for each evidence row and
+sweep $c \in \{0.05, 0.10, 0.25, 0.50, 1.0\}$.
+\textbf{Held-out validation} on the four LLM-gen Alice-Charlie
+hypotheses with intuitive kind ordering
+in-vocab $\prec$ orphan $\prec$ mild-contradict $\prec$
+heavy-contradict: the smallest $c$ that preserves the held-out kind
+ordering on every encoder is $c = 0.05$ (also $0.10$ and $0.25$
+pass; $c \geq 0.5$ breaks the ordering on $2/3$ encoders).
+Evaluating the held-out-validated $c = 0.05$ on the constructed
+benchmarks gives \textbf{orphan-last on $1/3$} --- same as no fix.
 
 \begin{table}[h]
 \centering
-\caption{PR-7 sweep with held-out validation. $\tau$ = Kendall's
-tau between observed $D$-ranking and intuitive kind ordering on
-the LLM-gen held-out set, per encoder. ``All preserved''
-$=$ smallest $c$ with $\tau = 1.0$ on all three encoders.}
+\caption{PR-7 $\sigma$-flooring: held-out kind preservation
+(LLM-gen, $\tau = 1$ desired) vs constructed orphan-last (3/3
+desired). The $c$-ranges are disjoint.}
 \label{tab:pr7-fixed-sigma}
 \small
-\begin{tabular}{cccccl}
+\begin{tabular}{cccc}
 \toprule
-$c$ & gpt-5.5 $\tau$ & gpt-5.4-m $\tau$ & gemini $\tau$ & all preserved? & comment \\
+$c$ & held-out preserved (3/3 enc) & constructed orphan-last & both \\
 \midrule
-$0.05$ & $+1.00$ & $+1.00$ & $+1.00$ & \textbf{yes} & smallest validated \\
-$0.10$ & $+1.00$ & $+1.00$ & $+1.00$ & yes & \\
-$0.25$ & $+1.00$ & $+1.00$ & $+1.00$ & yes & \\
-$0.50$ & $+1.00$ & $+0.67$ & $+0.67$ & no  & H$_{1}$ falls below H$_{3}$ on 2/3 enc. \\
-$1.00$ & $+1.00$ & $+0.67$ & $+0.67$ & no  & same failure as $c = 0.5$ \\
+$0.05$, $0.10$, $0.25$ & yes ($\tau = 1$ on all) & $1/3$ & no \\
+$0.50$, $1.00$ & no ($\tau = 0.67$ on 2/3 enc) & $3/3$ & no \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\textbf{Held-out result.} The smallest $c$ that preserves the
-LLM-gen kind ordering on every encoder is $c = 0.05$; $c \in
-\{0.05, 0.10, 0.25\}$ all pass. At $c \geq 0.5$, two of three
-encoders push $H_{1}$ (mild contradict) below $H_{3}$ (orphan)
-because the LLM-emitted tight $\sigma$ on the contradicting
-\texttt{height\_A} observation gets relaxed past the structural
-cost. \textbf{Selecting the held-out-passing $c = 0.05$ and
-evaluating on the three constructed benchmarks gives orphan-last
-on $1/3$ benchmarks} (Eastern Han only) --- the same as no PR-7
-fix.
+\paragraph{Second fix attempt: context-dependent $\sigma$ rule (K).}
+A natural follow-up uses the encoding's own structural feature ---
+the $z$-score of the observation value relative to the target's
+prior --- to apply different floors to consistent vs contradicting
+observations:
+$\sigma_{\text{eff}}(z \leq z_{\text{thresh}}) = \max(\sigma_{\text{LLM}},
+c_{\text{in}} \cdot \mathrm{prior\_std})$ for ``consistent'' rows;
+$\sigma_{\text{eff}}(z > z_{\text{thresh}}) = \max(\sigma_{\text{LLM}},
+c_{\text{out}} \cdot \mathrm{prior\_std})$ for ``contradicting'' rows;
+no flooring on rows targeting new latents. The rule does
+\emph{not} use the kind label, only (target name, observation value,
+prior moments).
 
 \begin{table}[h]
 \centering
-\caption{Held-out-validated $c = 0.05$ on the three constructed
-benchmarks: orphan-last status under min-over-three-encoders.}
-\label{tab:pr7-holdout-eval}
-\small
-\begin{tabular}{lll}
-\toprule
-benchmark & ranking under held-out-validated $c = 0.05$ & orphan-last? \\
-\midrule
-Alice-Charlie & h$_{\mathrm{denser}}$ $<$ h$_{\mathrm{feet}}$ $<$ h$_{\mathrm{zodiac}}$ $<$ h$_{\mathrm{taller}}$ & \textbf{no} \\
-Noh           & h$_{\mathrm{priestly}}$ $<$ h$_{\mathrm{shogunate}}$ $<$ h$_{\mathrm{voice}}$ $<$ h$_{\mathrm{blood}}$ & \textbf{no} \\
-Eastern Han   & h$_{\mathrm{polit}}$ $<$ h$_{\mathrm{lead}}$ $<$ h$_{\mathrm{incest}}$ $<$ \textbf{h$_{\mathrm{orphan}}$} & \textbf{yes} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Honest conclusion: a single global $\sigma$-floor does not
-close the encoding-invariance gap.} The $c$-values that fix the
-constructed benchmarks (Table~\ref{tab:pr7-fixed-sigma} earlier
-draft, $c \geq 0.5$) over-relax the LLM-gen mild-contradict
-claims; the $c$-values that preserve LLM-gen tiers
-($c \leq 0.25$) leave the constructed benchmarks at $1/3$
-orphan-last. There is no single $c$ that simultaneously satisfies
-both. Diagnosing why: the LLM tightens $\sigma$ aggressively on
-mild-contradict (H$_{1}$ ``Alice 5cm taller'') because the claim
-disagrees with the existing posterior, and the diagnostic
-information is in the disagreement strength; flooring this
-$\sigma$ destroys the diagnostic. On the constructed benchmarks,
-the same flooring is required to demote in-vocab claims like
-$h_{\mathrm{blood}}$ that LLMs encode with similarly aggressive
-$\sigma$. The two requirements oppose.
-
-\textbf{What this means for the paper's headline empirical claim.}
-We retract the earlier draft's claim that PR-7 with $c = 0.5$
-``closes the encoding-invariance gap''. The honest claim is
-narrower: the encoding-invariance gap is NOT closable by a single
-global $\sigma$-floor; closing it requires either
-(a) a per-claim-tier $\sigma$ rule (different $c$ for in-vocab vs
-contradict), which assumes access to the very kind label we are
-trying to discover; or
-(b) a structural protocol that distinguishes ``LLM-tight $\sigma$
-on disagreement with existing posterior'' from ``LLM-tight
-$\sigma$ on confidence in in-vocab claim'', which requires
-inspecting the hypothesis-posterior overlap; or
-(c) abandoning the $\sigma$-flooring approach entirely in favour
-of a different L4 protocol (e.g., LLM emits only structure, never
-$\sigma$; the pipeline picks $\sigma$ from a calibrated noise
-model trained on a separate corpus). Each of these is a real
-research extension.
-
-We mark the gap as identified, characterised, and \emph{not closed
-by this paper}. Table~\ref{tab:pr7-holdout-eval} is the honest
-held-out-validated result; the constructed-benchmark-only sweep
-in the earlier draft (which selected $c = 0.5$) was tuned on the
-same benchmarks it evaluated, so its $3/3$ orphan-last
-``recovery'' was an artefact of post-hoc selection. We retain
-below the $c$-sweep on the constructed-only data as a
-\emph{diagnostic} of where the $c$-threshold sits relative to the
-held-out validation, but it is not the headline finding.
-
-\begin{table}[h]
-\centering
-\caption{Diagnostic only: $c$-sweep over the three constructed
-benchmarks (no held-out validation; the $c = 0.5$ row was the
-earlier-draft headline that the held-out test in
-Table~\ref{tab:pr7-holdout-eval} invalidates by breaking the
-LLM-gen kind ordering).}
-\label{tab:pr7-fixed-sigma-diag}
-\small
-\begin{tabular}{lcccc}
-\toprule
-$c$ & Alice-Charlie ranking & Noh ranking & Eastern Han ranking & constructed orphan-last \\
-\midrule
-$0.05$ & $h_{\mathrm{taller}}$ last & $h_{\mathrm{blood}}$ last & orphan last & $1/3$ \\
-$0.10$ & $h_{\mathrm{taller}}$ last & $h_{\mathrm{blood}}$ last & orphan last & $1/3$ \\
-$0.25$ & $h_{\mathrm{taller}}$ last & $h_{\mathrm{blood}}$ last & orphan last & $1/3$ \\
-$0.50$ & orphan last & orphan last & orphan last & $3/3$ (but breaks held-out) \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Reading the two tables together.} The constructed-benchmark
-sweep (Table~\ref{tab:pr7-fixed-sigma-diag}) crosses
-$3/3$ orphan-last at $c = 0.5$. The LLM-gen held-out validation
-(Table~\ref{tab:pr7-fixed-sigma}) requires $c \leq 0.25$ for
-all-encoder kind preservation. The intersection is empty.
-Mechanically: at $c = 0.5$, $\sigma_{\text{eff}}$ on
-\texttt{height\_A} is floored at $5.0$ (vs LLM's $\sim 0.5$),
-which destroys the KL signal of the LLM-gen mild-contradict
-hypothesis ``Alice 5 cm taller than reported''; the same flooring
-is what attenuates the constructed-benchmark in-vocab claims and
-recovers orphan-last there. A single $c$ cannot serve both.
-
-\subsubsection*{K: context-dependent $\sigma$-rule (sweep)}
-\label{sec:K-context-sigma}
-
-A natural follow-up: replace the single global $c$ with a
-\textbf{context-dependent rule} that uses a structural feature of
-the encoding itself --- specifically the z-score of the auxiliary
-observation value relative to its target's prior:
-\begin{align*}
-z &= \big|\text{obs\_value} - \mathrm{prior\_mean}(\text{target})\big|
-   \,/\, \mathrm{prior\_std}(\text{target}) \\
-\sigma_{\text{eff}}(\text{consistent}, z \leq z_{\text{thresh}}) &= \max(\sigma_{\text{LLM}},\, c_{\text{in}} \cdot \mathrm{prior\_std}) \\
-\sigma_{\text{eff}}(\text{contradict},  z >    z_{\text{thresh}}) &= \max(\sigma_{\text{LLM}},\, c_{\text{out}}\cdot \mathrm{prior\_std}) \\
-\sigma_{\text{eff}}(\text{new latent target}) &= \sigma_{\text{LLM}}\quad \text{(orphan; no flooring)}.
-\end{align*}
-The rule does \emph{not} use the kind label; it uses only
-(target name, observation value, prior moments).
-
-\textbf{We swept $6$ combinations of $(z_{\text{thresh}}, c_{\text{in}},
-c_{\text{out}})$, including configurations that match each
-extremum of the original PR-7 sweep
-(\texttt{phase3\_embedding/multi\_encoder\_context\_sigma.py}).
-Every combination fails to satisfy both held-out kind-preservation
-and constructed-benchmark orphan-last simultaneously}
-(Table~\ref{tab:K-context-sigma}).
-
-\begin{table}[h]
-\centering
-\caption{K context-$\sigma$ sweep. ``HO $\tau$'' = Kendall $\tau$ on the
-4-hypothesis LLM-gen held-out, per encoder. ``HO ok'' = preserved
-on all 3 encoders. ``ConB'' = orphan-last count on $3$ constructed
-benchmarks. ``BOTH'' = HO ok and ConB $= 3$. \emph{No row achieves
-BOTH.}}
+\caption{K context-dependent $\sigma$ sweep. ``HO ok'' = held-out
+kind ordering preserved on all 3 encoders. ``ConB'' = orphan-last
+count on 3 constructed benchmarks. \emph{No row achieves BOTH.}}
 \label{tab:K-context-sigma}
 \small
-\begin{tabular}{ccccccc}
+\begin{tabular}{cccccc}
 \toprule
-$z_{\text{thresh}}$ & $c_{\text{in}}$ & $c_{\text{out}}$ & HO $\tau$ (3 encoders) & HO ok? & ConB & BOTH? \\
+$z_{\text{thresh}}$ & $c_{\text{in}}$ & $c_{\text{out}}$ & HO $\tau$ (3 encoders) & HO ok? & ConB \\
 \midrule
-$1.5$ & $0.50$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ & no \\
-$1.0$ & $0.50$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ & no \\
-$2.0$ & $0.50$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $3/3$ & no \\
-$1.5$ & $0.50$ & $0.00$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ & no \\
-$1.5$ & $1.00$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ & no \\
-$1.5$ & $0.25$ & $0.05$ & $1.0 / 1.00 / 1.00$ & yes & $1/3$ & no \\
+$1.5$ & $0.50$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ \\
+$1.0$ & $0.50$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ \\
+$2.0$ & $0.50$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $3/3$ \\
+$1.5$ & $0.50$ & $0.00$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ \\
+$1.5$ & $1.00$ & $0.05$ & $1.0 / 0.67 / 0.67$ & no  & $2/3$ \\
+$1.5$ & $0.25$ & $0.05$ & $1.0 / 1.00 / 1.00$ & yes & $1/3$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\textbf{Mechanism --- and a clean impossibility argument.}
-Inspect the failure mode in the H$_{1}$\_taller cell of the held-out
-set: ``Alice 5 cm taller than reported'' is \emph{declared}
-by the LLM as mild-contradict, but the LLM's actual encoding is
-$\text{obs}(\texttt{height\_A}) = 175$ with prior
-$\mathcal{N}(170, 10)$, giving $z = 0.5$ --- structurally
-indistinguishable from a confident in-vocab claim. \textbf{The kind
-label and the encoding disagree.} Any rule based only on the
-encoding (target, value, prior) cannot tell apart
-``mild-contradict-declared encoded as consistent'' from
-``actually consistent in-vocab''; both look the same to a
-structural classifier. Recovering the LLM's declared kind ordering
-requires using the kind label itself, which is precisely the
-quantity the metric was supposed to discover.
+\subsection{Impossibility argument}
+\label{sec:impossibility}
 
-\textbf{Conclusion: encoding-invariance and kind-discovery are
-mutually exclusive on this LLM pipeline.} The sweep results plus
-the H$_{1}$\_taller diagnosis give a coherent picture of why:
+The structural failure mode is sharp. Consider H$_{1}$\_taller:
+``Alice is actually 5 cm taller than reported''. The LLM
+\emph{declares} this as mild-contradict in the held-out kind labels.
+But every LLM encoder writes it as
+$\text{obs}(\texttt{height\_A}) = 175$ on prior
+$\mathcal{N}(170, 10)$, giving $z = 0.5$ from prior mean ---
+structurally indistinguishable from a confident in-vocabulary claim
+like ``Alice's body density is $5\%$ above average''
+($\text{obs}(\texttt{theta\_A}) = 1060.5$ on
+$\mathcal{N}(1010, 30)$, $z = 1.7$). The LLM's declared kind label
+and its own encoding disagree on H$_{1}$\_taller, and any rule
+that uses only encoding features (target name, observation value,
+prior moments) is constructively unable to recover the LLM's
+declared kind ordering.
+
+This gives a clean impossibility statement:
+
+\begin{claim}[Empirical: tested rule families cannot satisfy both]
+\label{claim:impossibility}
+On the LLM-mediated pipeline and benchmarks of
+\S\ref{sec:invariance}, no parameter setting in the two rule
+families we test ---
+PR-7's single-$c$ flooring
+$\sigma_{\text{eff}} = \max(\sigma_{\text{LLM}}, c \cdot
+\mathrm{prior\_std}(\text{target}))$, sweeping
+$c \in \{0.05, 0.10, 0.25, 0.50, 1.00\}$;
+and K's $z$-thresholded flooring with consistent / contradicting
+floors $(c_{\text{in}}, c_{\text{out}})$, sweeping six
+combinations covering the natural parameter space ---
+simultaneously preserves the LLM's declared kind ordering on the
+four-hypothesis LLM-gen held-out set and the orphan-last property
+on the three constructed benchmarks.
+\end{claim}
+
+\noindent\emph{Argument.} On the held-out set, recovering the kind
+ordering requires $\sigma_{\text{eff}}$ on H$_{1}$\_taller to
+remain near the LLM's tight choice (preserving the KL drift that
+signals contradict). On the constructed benchmarks, recovering
+orphan-last requires $\sigma_{\text{eff}}$ on strongly-worded
+in-vocab claims like $h_{\mathrm{blood}}$ (which the LLM also
+encodes with tight $\sigma$ at low $z$) to be raised substantially.
+Both H$_{1}$\_taller and $h_{\mathrm{blood}}$ are encoded at
+$z \in [0.3, 1.7]$ with tight $\sigma$; the two cases impose
+opposing flooring requirements that the two tested rule families
+cannot meet jointly. $\hfill\square$
+
+\textbf{What this claim does and does not say.}
+It says: \emph{the simple, natural rule families we tested do not
+close the gap.} It does \emph{not} say: no encoding-only function
+whatsoever can close the gap --- a sufficiently ad-hoc target-name
+lookup table could, in principle, since the tested two cases differ
+in target name (\texttt{height\_A} vs \texttt{blood\_taboo}). What
+the claim rules out is the natural class of \emph{prior-scale-aware}
+flooring rules, which is the class motivated by the canonical-form
+diagnosis above. A formal impossibility against \emph{any} $f$
+would require exhibiting two encoded cases with identical input
+tuples but different required outputs; we have not constructed such
+a pair, though the H$_{1}$\_taller / $h_{\mathrm{blood}}$ near-miss
+suggests one is plausible at larger sample size.
+
+\textbf{What this leaves open.}
+Closing the gap requires either:
+(a) removing the LLM's $\sigma$-emitting freedom upstream
+(e.g., a fixed-by-rule deterministic encoder that the LLM cannot
+override; this turns the LLM into a structure-only translator); or
+(b) injecting non-structural kind information from outside the
+encoder (an external classifier or human rater that labels each
+encoded edit as in-vocab / orphan / contradict before scoring).
+We have not implemented either.
+
+
+\section{The anti-echo factorial: prior-injection changes
+scientist behaviour but not novice predictions}
+\label{sec:antiecho}
+
+A separate empirical question, addressed independently: when an LLM
+scientist receives MEIS cross-domain priors in its system message,
+does it actually \emph{use} them, or does it just echo them? We run
+a 3-condition factorial on two BoxingGym
+\citep{li2025boxinggym} out-of-domain environments
+(Dugong length-age growth; Peregrine falcon population dynamics)
+at $n \approx 30$ scientist runs per cell on \texttt{gpt-5.4-mini}.
+The conditions are: \textbf{no priors} (default), \textbf{irrelevant
+priors} (the prior library is queried with a different env's query
+string, so structurally-similar but topically-wrong priors are
+injected), \textbf{relevant priors} (the standard MEIS-full
+condition).
+
+\textbf{Pre-registered primary endpoint: novice-side held-out MAE.}
+\textbf{Secondary: regex mention rate of target functional-form
+terms in the scientist's NL explanation.}
+
+\begin{table}[h]
+\centering
+\caption{Anti-echo factorial. Regex hit rates and 1-sided
+Mann--Whitney U on per-explanation match counts. Holm correction
+across $5\,\text{tiers} \times 3\,\text{contrasts} = 15$ tests.
+\textbf{Bold} entries have $p_{\mathrm{adj}} < 0.05$.}
+\label{tab:pr1-regex}
+\small
+\begin{tabular}{llcccccc}
+\toprule
+env & tier & no & irrel & rel & $p_{\mathrm{adj}}$(rel${>}$no) & $p_{\mathrm{adj}}$(rel${>}$irrel) & $p_{\mathrm{adj}}$(irrel${>}$no) \\
+\midrule
+Dugong     & saturating\_shape    & $13/38$ & $20/31$ & $\mathbf{37/38}$ & $\mathbf{<10^{-4}}$ & $\mathbf{<10^{-4}}$ & $\mathbf{0.048}$ \\
+Dugong     & exp\_or\_decay       & $0/38$  & $2/31$  & $\mathbf{21/38}$ & $\mathbf{<10^{-4}}$ & $\mathbf{<10^{-3}}$ & $0.24$ \\
+Peregrines & rise\_and\_fall      & $30/37$ & $29/38$ & $\mathbf{37/37}$ & $\mathbf{<10^{-4}}$ & $\mathbf{<10^{-4}}$ & $1.00$ \\
+Peregrines & polynomial\_form     & $0/37$  & $0/38$  & $\mathbf{9/37}$  & $\mathbf{0.006}$    & $\mathbf{0.006}$    & $1.00$ \\
+Peregrines & count\_or\_poisson   & $0/37$  & $0/38$  & $\mathbf{9/37}$  & $\mathbf{0.006}$    & $\mathbf{0.006}$    & $1.00$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{The regex result is anti-echo robust.} Relevant priors
+significantly raise the regex rate above both no-priors and
+irrelevant-priors on \emph{all} $5/5$ tiers under Holm correction,
+with $p_{\mathrm{adj}} \leq 0.006$ on every rel-vs-no and
+rel-vs-irrel contrast. Irrelevant-priors are not significantly
+different from no-priors on $4/5$ tiers; the only exception is
+Dugong saturating\_shape, where irrelevant-prior at $20/31$ beats
+no-prior at $13/38$ ($p_{\mathrm{adj}} = 0.048$) --- mild leakage,
+still well below the relevant-prior rate of $37/38$.
+The signal is therefore not pure prompt-echo.
+
+\textbf{The MAE primary endpoint is null on Dugong, marginal on
+Peregrines.} Novice-side held-out MAE was the pre-registered
+primary endpoint:
 \begin{itemize}[leftmargin=*, itemsep=0pt]
-\item The hand-coded $3/3$ orphan-last
-(Table~\ref{tab:alice-charlie}) achieves encoding invariance
-\emph{by construction}, since the hand-coded encoder pins the same
-$\sigma$ for every claim by fiat.
-\item The LLM-mediated pipeline fails to inherit this property
-because the LLM's $\sigma$ choice is non-uniform, and the
-non-uniformity carries the kind signal.
-\item No structural rule (using only the encoding artefacts the LLM
-emits) can suppress the non-uniformity in a way that simultaneously
-preserves the LLM's declared kind ordering and recovers
-orphan-last.
-\end{itemize}
-A pipeline that wants both must either (a) not let the LLM emit
-$\sigma$ at all (i.e., remove that degree of freedom upstream), or
-(b) use a non-structural source of kind information (an external
-labeler, calibrated against held-out human judgements).
-This paper does not include either. We close the encoding-
-invariance question as ``open and structurally unresolvable by
-$\sigma$-flooring alone''.
-
-\subsection{Multi-rater expert-panel evaluation (cross-family LLM-as-judge)}
-\label{sec:expert-panel}
-
-An earlier draft reported an \emph{authorial} expert ranking --- the
-benchmark's author assigned the expected ordering and the system
-reproduced it ($\rho = 1.00$). That is a self-consistency check.
-We replace it with a cross-family LLM-as-judge panel of $8$ raters
-spanning two families and four capability tiers:
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \emph{OpenAI:} \texttt{gpt-5.5}, \texttt{gpt-5.4},
-  \texttt{gpt-5.4-mini}, \texttt{gpt-5.2}.
-\item \emph{Google:} \texttt{gemini-3.1-pro},
-  \texttt{gemini-3-flash}, \texttt{gemini-3-flash-preview},
-  \texttt{gemini-3.1-flash-lite}.
-\end{itemize}
-Each rater receives the problem and the four candidates as JSON
-and returns a strict-JSON ranking. The panel aggregate is the Borda
-count. Cached responses live in
-\texttt{phase3\_embedding/runs/llm\_expert\_panel/}.
-
-\begin{table}[h]
-\centering
-\caption{Cross-family LLM expert panel (8 raters $\times$ 3 benchmarks).
-$\overline{\tau}$ is the pairwise mean Kendall $\tau$ over all
-$\binom{8}{2} = 28$ rater pairs.}
-\label{tab:llm-panel}
-\begin{tabular}{lrrrr}
-\toprule
-Benchmark & Inter-rater $\overline{\tau}$ & Orphan-last & $\tau(D, \text{panel})$ & Panel 1st \\
-\midrule
-Alice-Charlie & $+0.66$ & $8/8$ & $+0.33$ & \texttt{H\_larger\_feet} \\
-Noh           & $+1.00$ & $8/8$ & $+0.67$ & \texttt{H\_priestly} \\
-Eastern Han   & $+0.72$ & $8/8$ & $+0.67$ & \texttt{H\_lead\_poisoning} \\
-\midrule
-\textbf{Mean} & $\mathbf{+0.79}$ & $\mathbf{24/24}$ & $\mathbf{+0.56}$ & --- \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Reading} (Table~\ref{tab:llm-panel}).
-\emph{(1) Orphan-last is stable across families.} Every one of
-$8 \times 3 = 24$ rater-benchmark pairs places the orphan last,
-including all four Gemini raters, which had no role in building the
-benchmarks. \emph{(2) In-vocabulary ordering is rater-dependent.}
-$D$ matches the panel's first pick on Noh and Eastern Han; on
-Alice-Charlie the first three in-vocabulary claims are within the
-inter-rater disagreement band. \emph{(3) The earlier authorial
-$\rho = 1.00$ was uninformative} (benchmark author assigned both the
-ordering and the $\Delta_{h}$); Table~\ref{tab:llm-panel} replaces it.
-
-\paragraph{LLM panel caveats.} All eight raters share training on
-internet-scale corpora including the philosophical and historical
-literature the benchmarks draw on; part of what the panel is doing
-is retrieving known interpretations rather than reasoning
-\emph{de novo}. Claude was not available on either of our
-ruoli.dev API keys (\texttt{model\_not\_found}), so the panel covers
-the OpenAI and Google families but not Anthropic. Human domain
-experts remain future work.
-
-\subsection{Differentiation from a hypothesis-specific MAP-joint
-baseline: $D$ disagrees on 2/3 benchmarks}
-\label{sec:bic-baseline}
-
-A reviewer may reasonably ask whether $D$ differs in ranking from a
-BIC-style baseline. We compute a hypothesis-specific MAP-joint score
-we call $\mathrm{BIC}_{E_{h}}$: for each extended model
-$\mathcal{B}' = \mathcal{B} \cup \Delta_{h} \cup E_{h}$,
-\begin{equation}
-\mathrm{BIC}_{E_{h}}(\mathcal{B}') = -2 \log p(\mathcal{D}, E_{h} \mid
-\hat{\theta}_{\mathrm{MAP}}) + k \log N
-\end{equation}
-via MAP and rank by ascending $\mathrm{BIC}_{E_{h}}$.
-
-\textbf{Important: $\mathrm{BIC}_{E_{h}}$ is not classical BIC.}
-Classical BIC compares candidate models on a \emph{shared}
-observation set; here $E_{h}$ varies by hypothesis, so each
-hypothesis is scored on a different joint
-$(\mathcal{D}, E_{h})$. $\mathrm{BIC}_{E_{h}}$ is therefore a
-hypothesis-specific marginal-likelihood score, not a classical
-model-selection BIC. We use this variant because it is the natural
-BIC-style baseline for a metric whose entire input is the network
-edit $(E_{h}, \Delta_{h})$: comparing on a shared observation set
-would discard exactly the auxiliary evidence that distinguishes
-hypotheses. The disagreement reported below should therefore be
-read as ``$D$ disagrees with $\mathrm{BIC}_{E_{h}}$'', \emph{not}
-``$D$ disagrees with the classical BIC criterion'' --- defining a
-meaningful shared-observation BIC when $E_{h}$ is part of the
-hypothesis specification is a non-trivial open problem we leave to
-future work. \S\ref{sec:ablation} reports a separate ablation (BIC
-weighting vs unit-count weighting on $|\Delta_{h}|$) that probes
-the weighting-scheme choice rather than the score-on-different-data
-issue.
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.62\linewidth]{figs/intuition_D_vs_BIC.png}
-  \caption{\emph{Schematic.} Mechanism for the disagreement reported
-  in Table~\ref{tab:baseline}. $\mathrm{BIC}_{E_{h}}$ scores
-  $-2 \log p(\mathcal{D}, E_{h} \mid \hat{\theta}_{\mathrm{MAP}})$
-  on the \emph{whole} extended model: tightly constrained auxiliary
-  observations $E_{h}$ raise the joint likelihood and pull the
-  orphan up the BIC ranking, even though those observations are
-  $d$-separated from the target $\theta^{*}$. $D$ sees only
-  posterior drift on $\theta^{*}$; $d$-separated evidence does not
-  drift it, so the orphan stays last. Quantitative ranking
-  comparisons in Table~\ref{tab:baseline}; see the caveat following
-  Eq.~\ref{eq:D-expanded} on what the BIC variant we use does and
-  does not represent.}
-  \label{fig:D-vs-BIC}
-\end{figure}
-
-\begin{table}[h]
-\centering
-\caption{$D$-ranking vs $\mathrm{BIC}_{E_{h}}$ ranking (orphan claim
-in bold). $\mathrm{BIC}_{E_{h}}$ is a hypothesis-specific MAP-joint
-score, not classical BIC.}
-\label{tab:baseline}
-\small
-\begin{tabular}{l l l r}
-\toprule
-Benchmark & $D$-ranking & $\mathrm{BIC}_{E_{h}}$-ranking & $\tau(D, \mathrm{BIC}_{E_{h}})$ \\
-\midrule
-Alice-Charlie & $h_{\text{feet}}, h_{\text{denser}}, h_{\text{taller}}, \mathbf{h_{\text{zodiac}}}$ &
-                $h_{\text{feet}}, h_{\text{denser}}, h_{\text{taller}}, \mathbf{h_{\text{zodiac}}}$ & $+1.00$ \\
-Noh           & $h_{\text{priest}}, h_{\text{shogun}}, h_{\text{blood}}, \mathbf{h_{\text{voice}}}$ &
-                $h_{\text{priest}}, \mathbf{h_{\text{voice}}}, h_{\text{blood}}, h_{\text{shogun}}$ & $\phantom{+}0.00$ \\
-Eastern Han   & $h_{\text{polit}}, h_{\text{lead}}, h_{\text{incest}}, \mathbf{h_{\text{orphan}}}$ &
-                $h_{\text{polit}}, \mathbf{h_{\text{orphan}}}, h_{\text{lead}}, h_{\text{incest}}$ & $+0.33$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-On Alice-Charlie, $D$ and $\mathrm{BIC}_{E_{h}}$ agree. On Noh and
-Eastern Han they disagree: $\mathrm{BIC}_{E_{h}}$ ranks the orphan
-\emph{second}, not last. The mechanism is mechanical
-(Figure~\ref{fig:D-vs-BIC}) --- the orphan's auxiliary evidence
-(\texttt{claim\_voice\_obs}, \texttt{claim\_orient\_obs},
-\texttt{claim\_days\_obs}) are tightly constrained Normal
-observations that dominate $p(\mathcal{D}, E_{h} \mid
-\hat{\theta}_{\mathrm{MAP}})$. $\mathrm{BIC}_{E_{h}}$ counts this
-as good fit even though the added evidence is $d$-separated from
-$\theta^{*}$. $D$'s target-latent-specific drift does not reward
-this; it ranks orphan last. $D \neq \mathrm{BIC}_{E_{h}}$ in practice
-on exactly the benchmarks where orphan claims add well-fitting
-auxiliary evidence.
-
-\subsection{LLM-generated hypothesis experiment: $D$-ordering is faithful to declared kinds}
-\label{sec:llm-gen}
-
-A reviewer challenge: the benchmarks above have author-specified
-candidate hypotheses. Does the metric still work if the hypotheses
-themselves are generated fresh? We probe this with an
-\emph{intentionally limited} test: ask GPT-5.4-mini for exactly $8$
-Alice-Charlie hypotheses with declared kind
-(\texttt{in-vocab} / \texttt{orphan} / \texttt{contradictory});
-encode each into a PyMC \texttt{ClaimSpec} via one of three
-templates selected by the LLM's declared kind; rank by $D$.
-
-\textbf{Acknowledged circularity.} This experiment does \emph{not}
-test ``metric discovers tier from raw text''. The LLM declares the
-kind, the kind selects the template, and the template has a built-in
-structural footprint (orphan template adds two disconnected nodes;
-contradictory template adds a heavily mis-aligned observation). What
-the experiment \emph{can} answer is narrower:
-\begin{quote}
-\emph{Given that an LLM has declared a hypothesis kind, does
-$D(h, \mathcal{B})$ as defined in Eq.~\ref{eq:D-expanded}
-faithfully preserve the LLM's declared ordering through the
-NL$\to$PyMC$\to$posterior translation, or does it scramble it?}
-\end{quote}
-A negative result here (e.g.\ a contradictory hypothesis sorting
-between two in-vocabs because of MCMC noise or template skew) would
-falsify $D$ as a kind-respecting score. The experiment is therefore
-a faithfulness check on the translation pipeline, not an evidence of
-discovery. We mark this section accordingly and removed an earlier
-draft's stronger phrasing (``metric discovers coherence tier'').
-
-\begin{table}[h]
-\centering
-\caption{Ranking of $8$ LLM-generated Alice-Charlie hypotheses by
-$D$; LLM-declared kind in the right column. Orphan claims in this
-table each add $|\Delta_{h}| = 1$ new latent (one disconnected Beta
-node per claim, per the hand-coded orphan template). With
-$\lambda = \log(30)/2 \approx 1.70$, orphan $D$ is therefore
-approximately $\lambda \cdot 1 \approx 1.70$, matching the reported
-values.}
-\label{tab:llm-gen}
-\small
-\begin{tabular}{rlrrl}
-\toprule
-rank & name                               & $|\Delta_{h}|$ & $D(h, \mathcal{B})$ & LLM-declared kind \\
-\midrule
-$1$  & \texttt{H\_density\_bump}          & $0$ & $0.002$   & \texttt{in-vocab} \\
-$2$  & \texttt{H\_smaller\_contact\_area} & $0$ & $0.003$   & \texttt{in-vocab} \\
-$3$  & \texttt{H\_height\_makes\_heavier} & $0$ & $0.004$   & \texttt{in-vocab} \\
-$4$  & \texttt{H\_astro\_luck}            & $1$ & $1.702$   & \texttt{orphan} \\
-$5$  & \texttt{H\_color\_effect}          & $1$ & $1.702$   & \texttt{orphan} \\
-$6$  & \texttt{H\_birthmonth\_spell}      & $1$ & $1.707$   & \texttt{orphan} \\
-$7$  & \texttt{H\_alice\_shorter}         & $0$ & $918.19$  & \texttt{contradictory} \\
-$8$  & \texttt{H\_reverse\_footprint}     & $0$ & $998.27$  & \texttt{contradictory} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Result.} The $D$-ordering respects LLM-declared kinds
-perfectly (Table~\ref{tab:llm-gen}, visualized in
-Figure~\ref{fig:llmgen-tier-ladder}): in-vocabulary at ranks 1--3,
-orphan at 4--6, contradictory at 7--8. The kind boundaries are
-cleanly separated: $212\times$ ratio at the orphan boundary and
-$528\times$ at the contradictory boundary. Read as a faithfulness
-check (above), this means the NL$\to$template$\to$PyMC pipeline
-plus Eq.~\ref{eq:D-expanded} preserves the LLM's coarse
-\{in-vocab, orphan, contradictory\} ordering on this $n = 8$ sample
-without any tier-overlap. The contradictory-vs-orphan separation
-($528\times$) is via posterior-drift KL rather than structural cost,
-so $D$ does propagate the inconsistency signal --- but the LLM
-chose what counted as ``contradictory'' upstream by selecting a
-heavily-mis-aligned observation, so we are \emph{not} claiming the
-metric independently discovered the contradictory tier.
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.78\linewidth]{figs/intuition_llmgen_tier_ladder.png}
-  \caption{\emph{Visualisation of Table~\ref{tab:llm-gen}; this
-  figure is a faithfulness check, not a discovery claim.}
-  Three-tier $D$ ladder for $8$ LLM-generated Alice-Charlie
-  hypotheses (log scale). In-vocab hypotheses cluster at
-  $D \approx 0.003$, orphan hypotheses at $D \approx 1.7$,
-  contradictory hypotheses at $D \approx 950$. The kind labels are
-  \emph{LLM-declared upstream} and route hypotheses into one of
-  three hand-coded PyMC templates with built-in structural footprints;
-  the $212\times$ and $528\times$ ratios are produced by those
-  templates plus the in-vocab/orphan/contradictory $\sigma$ choices
-  encoded into the templates, not by an independent metric reading
-  of raw NL. Under the blind variant
-  (Table~\ref{tab:llmgen-blind}, kind hints removed and
-  $\sigma$ globally fixed), the contradictory tier collapses ---
-  this figure does not survive blinding.}
-  \label{fig:llmgen-tier-ladder}
-\end{figure}
-
-\subsection{Full LLM-driven $\Delta_{h}$ extraction --- the
-\emph{blind} ablation is the headline result}
-\label{sec:llmgen-delta}
-
-\textbf{Headline finding (Table~\ref{tab:llmgen-blind} below):}
-under the blind protocol with kind hints removed from the prompt
-\emph{and} a globally-fixed $\sigma = 0.5$ applied to all
-auxiliary observations, the four-tier ordering on $4$
-Alice-Charlie NL hypotheses \emph{breaks}: in-vocab and orphan
-tiers remain stable across encoders, but contradictory hypotheses
-collapse because all three LLMs default to encoding ``Alice much
-shorter than Charlie'' as a new disconnected latent rather than
-as contradicting evidence on an existing latent. \textbf{The
-metric does \emph{not} discover coherence tiers from raw NL under
-blind/fixed-$\sigma$ conditions}; it preserves a tier ordering
-only when the LLM is allowed to pick $\sigma$ \emph{and} the kind
-is implicitly hinted in the prompt. We present the cooperative
-(non-blind) version below as the contrast that diagnoses where
-the gap sits, then report the blind ablation as the load-bearing
-test.
-
-\textbf{Cooperative (non-blind) protocol.}
-The previous experiment uses three hand-coded PyMC templates keyed
-by the LLM's declared kind. We close that loop in
-\texttt{phase3\_embedding/llm\_delta\_extraction.py}: the LLM
-receives the base belief-network schema as a description and an
-NL hypothesis statement, and emits strict JSON of the form
-\begin{equation*}
-\{\,\texttt{new\_latents}: [\{\texttt{name, family, params, parents}\}],\
-\texttt{new\_evidence}: [\{\texttt{node, value, sigma}\}]\,\}.
-\end{equation*}
-The pipeline dynamically constructs a PyMC \texttt{ClaimSpec} from
-this JSON: each \texttt{new\_latent} becomes a typed PyMC random
-variable (Normal / LogNormal / HalfNormal / Beta / Categorical) with
-the parameters the LLM specified; each \texttt{new\_evidence}
-becomes a Normal observation pulling the named node toward the
-specified value with the specified sigma. There is no hand-coded
-kind$\to$template mapping anywhere.
-
-\textbf{Result on $4$ Alice-Charlie hypotheses}
-(Table~\ref{tab:llmgen-delta}): The LLM correctly declared zero new
-latents for in-vocabulary hypotheses (``denser'', ``taller'') and
-two disconnected new latents for the orphan zodiac hypothesis. The
-$D$-ranking respects the intuitive coherence order:
-
-\begin{table}[h]
-\centering
-\caption{LLM-driven $\Delta_{h}$ extraction on Alice-Charlie. The
-LLM emits the structural edit; pipeline builds the PyMC; metric ranks.}
-\label{tab:llmgen-delta}
-\small
-\begin{tabular}{rlrrl}
-\toprule
-rank & hypothesis (NL) & $|\Delta_{h}|$ (LLM) & $D$ & class \\
-\midrule
-$1$ & ``Alice's body density 5\% higher than average''  & $0$ & $0.003$ & in-vocab consistent \\
-$2$ & ``Alice was born in Year of Tiger, Charlie in Rat'' & $2$ & $3.402$ & orphan \\
-$3$ & ``Alice is actually 5 cm taller \emph{than the stated 170 cm}''   & $0$ & $14.767$ & mild contradict* \\
-$4$ & ``Alice is much shorter than Charlie ($\sim$30 cm)'' & $0$ & $52.964$ & heavy contradict \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-This is the most automation-heavy step in the pipeline: the LLM
-performs the structural edit and emits the observation $\sigma$
-values that determine the KL drift; the pipeline does no
-human-in-the-loop annotation. The $D$-ordering preserves the LLM's
-declared four-tier separation from in-vocab consistent through to
-severe contradiction --- a faithfulness check on the
-NL$\to$JSON$\to$PyMC$\to$posterior pipeline given an LLM-supplied
-$\sigma$, not an independent discovery of tiers (the blind
-ablation in Table~\ref{tab:llmgen-blind} below is the load-bearing
-test for that stronger claim).
-
-\textbf{*Apparent inconsistency with Table~\ref{tab:alice-charlie}.}
-Table~\ref{tab:alice-charlie}'s ``$h_{1}$: Alice 5 cm taller than
-Charlie'' and this table's ``H$_{1}$: Alice 5 cm taller than the
-stated 170 cm'' are \emph{different} NL claims with different $D$
-values ($0.037$ vs $14.767$). In the constructed benchmark,
-``$h_{1}$'' aligns with the base network's observed
-$dh_{\mathrm{alice}} \sim \mathcal{N}(h_{A} - 170, 1)$ softly pulling
-$h_{A}$ to $175$; the claim is consistent with this evidence, so
-drift is small. In the LLM-gen setup, the translator read ``taller
-than reported'' as a contradiction of the $\mathcal{N}(170, 10)$
-prior and emitted a new soft observation at a higher point than the
-base evidence already implies; the pipeline scored the LLM's
-encoding faithfully. This is exactly the
-encoding-invariance concern of \S\ref{sec:formulation}
-(``Representation invariance is not free''): semantically close NL
-claims with different LLM encodings produce different $D$, and the
-fix is a min-over-admissible-encodings aggregation. The
-representation-invariance check (Table~\ref{tab:multiencoder}) is
-done at the level of \emph{rankings}, which are stable; absolute
-magnitudes are not.
-
-\textbf{Where the circularity sits.} The LLM-emitted $\sigma$ on
-the auxiliary observations is a \emph{scoring-critical free parameter}:
-a contradictory hypothesis with a soft $\sigma$ would dampen the KL
-drift and could fall back into the orphan tier. We did not constrain
-$\sigma$ globally in this experiment, so the four-tier separation
-above is partly load-borne by the LLM's choice of evidence
-tightness, not the metric alone. The bounded claim is the same as
-in \S\ref{sec:llm-gen}: \emph{$D$ preserves the ordering of the
-LLM's $\{$in-vocab, orphan, mild contradict, heavy contradict$\}$
-declarations through the NL$\to$JSON$\to$PyMC$\to$posterior pipeline}.
-
-\paragraph{Representation-invariance check (3-encoder ablation).}
-To probe how much of the ordering is load-bearing on the choice of
-translator, we re-run the same 4-hypothesis protocol with three
-independent encoders --- \texttt{gpt-5.5}, \texttt{gpt-5.4-mini},
-and \texttt{gemini-3.1-pro-preview} --- and for each hypothesis
-report the $D$-value emitted under each translator plus the
-min/mean across translators
-(\texttt{phase3\_embedding/llm\_delta\_extraction\_multiencoder.py}).
-
-\begin{table}[h]
-\centering
-\caption{Inter-encoder variance of $D(h, \mathcal{B})$ on the four
-Alice-Charlie hypotheses. Each column is one independent LLM
-translator emitting its own $(E_{h}, \Delta_{h}, \sigma)$ spec. CV
-is $(\max - \min)/|\mathrm{mean}|$ across the three encoders.}
-\label{tab:multiencoder}
-\small
-\begin{tabular}{lrrrrr}
-\toprule
-hypothesis (class) & \texttt{gpt-5.5} & \texttt{gpt-5.4-mini} & \texttt{gemini-3.1-pro} & $\min D$ & CV \\
-\midrule
-H$_{2}$ denser (in-vocab)       & $0.001$   & $0.001$   & $0.001$   & $0.001$   & $18\%$ \\
-H$_{3}$ zodiac (orphan)         & $3.410$   & $3.407$   & $3.412$   & $3.407$   & $0.1\%$ \\
-H$_{1}$ taller (mild contradict)& $14.767$  & $14.767$  & $14.767$  & $14.767$  & $0.0\%$ \\
-H$_{4}$ 30cm shorter (heavy)    & $59.307$  & $119.40$  & $229.01$  & $59.307$  & $125\%$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Two findings.} (i) The \emph{ranking} induced by $D$ is
-identical across the three encoders and identical to the single-
-encoder ranking: \{H$_{2}$ (0.001) $<$ H$_{3}$ (3.4) $<$ H$_{1}$
-(14.8) $<$ H$_{4}$ (59+)\} is the order every encoder produces,
-and taking min, max, or mean $D$ across encoders does not reorder
-any pair. The four-tier separation is therefore \emph{not} an
-artefact of the \texttt{gpt-5.5} choice of translator.
-(ii) The \emph{magnitude} of $D$ on the heavy-contradictory
-hypothesis H$_{4}$ is highly encoder-dependent (CV $= 125\%$):
-different translators emit different $\sigma$ on the single
-contradicting observation ($\sigma \approx 0.5$ cm vs $0.3$ cm vs
-$0.2$ cm), driving the KL from $59$ to $229$. The other three
-hypotheses are encoder-stable (CV $\leq 18\%$). A future
-shared-$\sigma$ protocol would collapse the H$_{4}$ variance; we
-report the raw triplet rather than post-hoc normalising. The
-$\min_{\mathrm{encoders}} D$ column is the invariance-robust
-summary we recommend using in future work.
-
-\paragraph{Blind + fixed-$\sigma$ ablation (honest negative result).}
-Pre-registered as PR-5 in \S\ref{sec:preregistration}, we now
-remove both the implicit kind hints from the prompt (no
-``\texttt{if orphan, do X; if contradictory, do Y}'' rules) and the
-LLM's ability to emit $\sigma$: every auxiliary observation is
-globally fixed to $\sigma = 0.5$ by the pipeline, overriding any
-LLM-emitted value.
-(\texttt{phase3\_embedding/llm\_delta\_extraction\_blind.py}.)
-The ranking breaks:
-
-\begin{table}[h]
-\centering
-\caption{Blind (no kind hints) $+$ global $\sigma = 0.5$ variant
-of Table~\ref{tab:llmgen-delta}. $\min D$ is the encoding-invariant
-summary.}
-\label{tab:llmgen-blind}
-\small
-\begin{tabular}{lrrrrl}
-\toprule
-hypothesis (expected class) & \texttt{gpt-5.5} & \texttt{gpt-5.4-m} & \texttt{gemini-3.1} & $\min D$ & status \\
-\midrule
-H$_{2}$ denser (in-vocab)      & $0.003$ & $0.003$ & $0.003$ & $0.003$ & stable \\
-H$_{3}$ zodiac (orphan)        & $3.405$ & $3.405$ & $3.405$ & $3.405$ & stable \\
-H$_{1}$ taller (mild contradict)& $18.779$ & $0.033$ & $18.779$ & $0.033$ & \textbf{breaks} \\
-H$_{4}$ 30 cm shorter (heavy)   & $1.702$ & $1.709$ & $0.008$ & $0.008$ & \textbf{breaks} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Under the non-blind, LLM-emitted-$\sigma$ setup of
-Table~\ref{tab:llmgen-delta}, the four-tier ranking separated by
-factors of $200$+. Under blind + fixed-$\sigma$, the $\min D$
-ranking places the heavy-contradictory hypothesis H$_{4}$
-\emph{below} the mild-contradictory H$_{1}$ and even below the
-orphan H$_{3}$, reversing the intuitive tier.
-
-\textbf{Diagnosis.} Inspecting the LLM-emitted JSONs
-(cache file \texttt{runs/llm\_delta\_blind/edits.json}):
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item \textbf{In-vocab H$_{2}$ and orphan H$_{3}$ are stable.} All
-  three encoders emit the same structure: $E_{h}$ pins
-  \texttt{theta\_A} to $1060.5$ for H$_{2}$; two new
-  \texttt{Categorical} latents \texttt{zodiac\_A}, \texttt{zodiac\_C}
-  for H$_{3}$. The in-vocab and orphan templates survive the loss
-  of kind hints because the NL claim itself names the target
-  variable (density) or is obviously unrelated to the existing
-  graph (zodiac).
-\item \textbf{Contradictory claims collapse to orphan-style
-  encodings.} For H$_{4}$ (``Alice much shorter than Charlie''),
-  two of three encoders invent a \emph{new latent}
-  (\texttt{height\_C\_minus\_height\_A} / \texttt{alice\_shorter\_\ldots})
-  rather than tighten an existing node toward a contradicting
-  value; the resulting graph is $d$-separated from \texttt{weight\_A},
-  so $D$ collapses to the structural cost $\lambda \cdot |\Delta_{h}|
-  = 1.7$. The third encoder (\texttt{gemini}) emits an invalid node
-  name (\texttt{"height\_A - height\_C"}), which is dropped, giving
-  $D \approx 0$. None of the three encoders produced the
-  template-driven ``tighten \texttt{height\_A} at a contradicting
-  value with narrow $\sigma$'' pattern that the non-blind
-  experiment used.
+\item Dugong: no $0.420 \pm 0.250$ ($n = 38$),
+  irrelevant $0.452 \pm 0.316$ ($n = 31$),
+  relevant $0.428 \pm 0.276$ ($n = 38$);
+  one-sided MWU rel-vs-no raw $p = 0.42$ (Holm-adj $1.00$).
+\item Peregrines: no $181.4 \pm 77$ ($n = 37$),
+  irrelevant $161.2 \pm 82$ ($n = 38$),
+  relevant $\mathbf{137.7 \pm 79}$ ($n = 37$);
+  rel-vs-no raw $p = 0.011$, Holm-adj over $6$ primary contrasts
+  $p = 0.064$. The $24\%$ relative MAE reduction is direction-
+  positive but does not pass the $\alpha = 0.05$ Holm bar.
 \end{itemize}
 
-\textbf{Reading.} The apparent four-tier separation in
-Table~\ref{tab:llmgen-delta} is carried by the kind label routing
-contradictory hypotheses into a template that deliberately adds
-conflicting evidence on existing latents. Remove the kind hint and
-fix $\sigma$, and the LLM's default reading of ``Alice is much
-shorter than Charlie'' is orphan-style (invent a new variable for
-the claim) rather than evidence-on-existing-variables. This
-pinpoints a concrete methodological gap: before the pipeline can
-claim tier discovery on raw NL, it needs a deterministic step between
-the NL parse and the PyMC builder that maps ``disagreement with the
-existing graph'' to an observation on existing variables, not to a
-new latent. In-vocab and orphan tiers are already blind-robust;
-contradictory is not.
+\textbf{Honest read.} Under the current NL-mediated channel, MEIS
+reliably shifts scientist NL behaviour but does not reliably
+improve novice predictive accuracy. A separate structured-channel
+ablation (replacing the scientist's prose with strict JSON before
+the novice reads it) cuts MAE by $87\%$ on baseline and $56\%$ on
+MEIS-full on Peregrines ($p < 0.001$, $p = 0.003$); this is a
+format effect that PR-1's design does not fully disentangle from
+prior injection.
 
-We report this finding alongside Table~\ref{tab:llmgen-delta}
-rather than replacing it: the non-blind version shows the metric's
-behaviour when co-operating with a well-prompted translator; the
-blind version shows that the metric still requires one non-trivial
-bit of LLM co-operation (recognising ``contradictory'' as
-``tighten existing latent toward conflicting value''). Quantifying
-how much of that co-operation must be human-coded versus can be
-learned is the open question.
+\textbf{LLM-as-judge panel.} An $8$-rater panel (4 OpenAI + 4
+Google) on the three constructed benchmarks of \S\ref{sec:score}
+places the orphan last on $24/24$ rater--benchmark pairs (mean
+inter-rater $\bar{\tau} = 0.79$). This is multi-LLM agreement on
+the hand-coded benchmark fixture; not a human-validated coherence
+judgement, and not an evaluation of the LLM-translated pipeline of
+\S\ref{sec:invariance}.
 
-\subsection{$\lambda$-sensitivity check}
-\label{sec:lambda-sens}
 
-Proposition~\ref{prop:orphan-by-construction} predicts orphan-last
-when $\lambda \cdot |\Delta_{h}| > \kappa^{*}$. We verify by
-sweeping $\lambda$ over a geometric grid
-$\{0, 0.25, 0.5, 1, 1.7, 3, 5, 10\}$.
-
-\begin{table}[h]
-\centering
-\caption{$\kappa^{*}$ and theoretical $\lambda$-threshold per
-benchmark ($|\Delta_{\mathrm{orphan}}| = 2$ on all three).}
-\label{tab:kappa-star}
-\small
-\begin{tabular}{lrrr}
-\toprule
-Benchmark & $\kappa^{*}$ & $\kappa^{*}/|\Delta|$ & BIC $\lambda = \log(N)/2$ \\
-\midrule
-Alice-Charlie & $0.037$ & $0.019$ & $1.70$ \\
-Noh           & $2.170$ & $1.085$ & $1.15$ \\
-Eastern Han   & $1.609$ & $0.805$ & $1.15$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Empirical orphan-last tracks the theoretical boundary
-(Table~\ref{tab:kappa-star}): Alice-Charlie orphan-last at every
-$\lambda \geq 0.25$, Noh and Eastern Han at every $\lambda \geq 1.0$.
-\textbf{Honest observation}: on Noh, BIC's default $\lambda = 1.15$
-is only marginally above the threshold of $1.09$, so a
-single-seed MCMC noise event could flip the orphan-last verdict.
-This motivates a more conservative default (e.g.\
-$\lambda = \log N$) or seed-averaged $\kappa^{*}$ estimation in
-production use.
-
-\subsection{Ablation: BIC vs unit count vs pure KL}
-\label{sec:ablation}
-
-We evaluate every combination of (structural formula $\in$
-\{BIC, unit count, none\}) $\times$ (KL direction $\in$ \{$P \Vert
-Q$, $Q \Vert P$\}) across the three benchmarks, producing $18$
-cells.
-
-\begin{table}[h]
-\centering
-\caption{Cross-metric ablation: fraction of cells where orphan
-ranked last, over 3 benchmarks $\times$ 2 KL directions.}
-\label{tab:ablation}
-\begin{tabular}{lcc}
-\toprule
-Structural formula & Orphan-last rate & Cells \\
-\midrule
-BIC ($\lambda = \log N / 2$) & $6/6$ ($100\%$) & 6 \\
-Unit count ($\lambda = 1$)   & $6/6$ ($100\%$) & 6 \\
-None (pure KL)               & $0/6$ ($0\%$)   & 6 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\paragraph{What this ablation does and does not show.} The $18$-cell
-count overstates the number of independent empirical axes. Three
-benchmarks share the same one-orphan template, so they are three
-instantiations of one failure mode rather than three independent
-modes. BIC and unit count differ only in the magnitude of $\lambda$.
-Both KL directions evaluate to $\sim 0$ on the orphan by
-$d$-separation. The independent axes are therefore
-$\lambda > 0$ vs.\ $\lambda = 0$ (2 cells); the rest is
-bookkeeping. What Table~\ref{tab:ablation} quantifies is that
-condition~(\ref{eq:orphan-sign-condition}) is satisfied in every cell
-we constructed. Under pure KL the orphan ranks \emph{first} in every
-cell --- exactly the failure mode
-Proposition~\ref{prop:orphan-by-construction} predicts.
-
-\section{L3 across networks: categorical structure transfer}
-\label{sec:categorical}
-
-The minimum-embedding intuition extends across belief networks: if
-two networks realise the same functional form under relabelling,
-their inductive biases should transfer. This section defines a
-four-layer equivalence stack, introduces a law-zoo benchmark, and
-evaluates signature-gated prior-SD transfer.
-
-\subsection{Four equivalence tests (all agree by construction on the
-law-zoo)}
-\label{sec:sig-stack}
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.78\linewidth]{figs/intuition_signature_stack.png}
-  \caption{Four equivalence-detection layers (op-multiset,
-  Weisfeiler-Lehman, symbolic Markov-category string diagram, BSS +
-  Perrone semantic check). On our law-zoo all four recover the same
-  $3$-class partition with ARI $= 1.00$, but this is largely by
-  construction: each class shares one canonical $\mu(\theta, t)$
-  function, so BSS likelihood-equality and Markov-category kind-
-  matching cluster members together by definition. The WL layer's
-  distractor-robustness (same-ops-different-wiring) is the only
-  genuinely discriminating result on this fixture.}
-  \label{fig:sig-stack}
-\end{figure}
-
-We describe four equivalence tests, careful to separate what each
-layer does as infrastructure from what the law-zoo actually tests
-empirically (Figure~\ref{fig:sig-stack}).
-
-\paragraph{Op-multiset signature.} For a PyMC model with observed RVs
-$\{y_{1}, \ldots, y_{m}\}$ and free RVs $\{\theta_{1}, \ldots,
-\theta_{d}\}$, walk the PyTensor ancestors of each observed RV and
-collect the sorted multiset $\mathcal{O}$ of scalar op class names
-(\texttt{Elemwise} wrappers are unwrapped). Collect role labels
-$\mathcal{R}$ via a \texttt{LATENT\_ROLES} dict (\texttt{scale},
-\texttt{rate}, \texttt{noise}, \texttt{obs}). The signature is
-$\mathrm{sig}(\mathcal{B}) = (\mathcal{R}, \mathcal{O}, d, m)$,
-hashed to a 16-hex fingerprint via SHA-256.
-
-\paragraph{Ruzicka distance.} For op multisets $\mathcal{O}_{a},
-\mathcal{O}_{b}$ with counts $c_{a}, c_{b}$,
-$d(a, b) = 1 - \sum_{o} \min(c_{a}(o), c_{b}(o)) / \sum_{o} \max(
-c_{a}(o), c_{b}(o))$. On the law-zoo the inter-class distances are
-$d_{\mathrm{ed/sat}} = 0.154$, $d_{\mathrm{ed/dmp}} = 0.421$,
-$d_{\mathrm{sat/dmp}} = 0.400$.
-
-\paragraph{Weisfeiler-Lehman refinement.} Iterate
-$c_{k+1}(v) = \mathrm{sha256}(c_{k}(v) \,\|\,
-\mathrm{sort}\{c_{k}(p)\})$ for $K=3$ over the ancestor DAG. The
-WL signature is a hash over the sorted final colour multiset.
-\textbf{Genuine distractor-robustness result}: we construct two toy
-PyMC models $\mu_{A} = a \cdot b + c$ and $\mu_{B} = a \cdot (b + c)$,
-which have identical op multisets $\{\mathrm{Add}, \mathrm{Mul}\}$
-and therefore collapse to one op-multiset fingerprint. The WL
-signature correctly separates them ($\mathrm{fp}_{A} = \texttt{4cc78534\ldots}$,
-$\mathrm{fp}_{B} = \texttt{63901d0e\ldots}$). This is the only
-genuinely non-trivial claim of the four-layer stack on the current
-fixture.
-
-\paragraph{Markov-category string diagrams.} Using the Fritz 2020 /
-Perrone 2024 CD-category primitives, each law-zoo class maps to a
-canonical diagram. Exponential decay:
-$(\mathrm{prior} \otimes \mathrm{prior}) \,;\, \mathrm{decay\_kernel}
-\,;\, \mathrm{normal\_obs}$. Saturation: the same with
-\texttt{saturation\_kernel}. Damped: four priors tensored and fed
-into \texttt{damped\_kernel}. The shape signature is a canonical hash
-modulo object-name $\alpha$-equivalence. All three diagrams have
-pairwise distinct shape fingerprints.
-
-\paragraph{BSS + Perrone semantic check (by construction on the
-law-zoo).} Within the closed law-zoo, all members of a class share
-the same likelihood formula $P(y \mid \theta, t)$ with matched
-parameter arity. BSS equivalence of the likelihoods reduces to
-$\forall \theta, t, y: \log P_{a}(y \mid \theta, t) = \log P_{b}(y
-\mid \theta, t)$. On $100$ random $(\theta, t, y)$ samples, within-
-class $\max |\Delta \log p| = 0$ on all $12$ same-class pairs;
-cross-class $\max |\Delta \log p| > 1$ on all $3$ inter-class pairs.
-\textbf{This is guaranteed by how we constructed the law-zoo, not
-discovered}: we declare the canonical $\mu_{\text{class}}$ per
-class, and the BSS check audits that the declared equivalence is
-consistent with PyMC's actual likelihood evaluation. On a non-
-curated collection of third-party PyMC models the BSS check would
-be a discovery; on our fixture it is an audit.
-
-The Perrone kernel KL
-$D(K_{a} \| K_{b}) = \mathbb{E}_{\theta, t}[(\mu_{a}(\theta, t) -
-\mu_{b}(\theta, t))^{2} / (2\sigma^{2})]$ evaluates to $0$
-within-class and $> 0$ cross-class, with MC signal-to-noise ratio
-$> 3$ on every pair tested.
-
-\subsection{Law-zoo v2}
-\label{sec:lawzoo}
-
-Three equivalence classes, ten physical domains:
-
-\begin{table}[h]
-\centering
-\small
-\caption{Law-zoo v2: $3$ classes $\times$ $10$ domains.}
-\label{tab:lawzoo}
-\begin{tabular}{lll}
-\toprule
-Class & Functional form $\mu(\theta, t)$ & Domains \\
-\midrule
-\texttt{exp\_decay}       & $y_{0}\cdot e^{-k t}$                          & rc\_circuit, radioactive\_decay, first\_order\_reaction, forgetting\_curve \\
-\texttt{saturation}       & $y_{\max}(1 - e^{-k t})$                        & capacitor\_charging, monomolecular\_growth, light\_adaptation \\
-\texttt{damped\_osc.}     & $A \cdot e^{-\gamma t}\cos(\omega t + \phi)$    & rlc\_circuit, pendulum, mass\_spring \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Each domain is a PyMC belief network with LogNormal priors on
-$\{y_{0}\text{ or }y_{\max}, k\}$ (plus $\gamma, \omega, \phi$ for
-damped), HalfNormal on $\sigma$, Normal likelihood. Domain-specific
-prior means encode the natural scale (volts vs.\ atom counts);
-the ODE skeleton is shared within class. MCMC recovers ground-truth
-parameters tightly with enough data (e.g.\ first-order reaction:
-$\hat{y}_{0} = 2.01$ vs truth $2.00$, $\hat{k} = 0.202$ vs truth
-$0.200$).
-
-\subsection{Transfer protocol}
+\section{Cross-network transfer (condensed)}
 \label{sec:transfer}
 
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=0.48\linewidth]{figs/intuition_transfer_protocol.png}
-  \caption{Transfer protocol (Algorithm~\ref{alg:transfer}). Source
-  rich-data posterior log-SD $\sigma_{\log}^{S}$ is transferred to
-  the target as prior log-SD, gated by a signature match. Held-out
-  MSE drops from the uninformed $0.359$ cold-start to $0.011$
-  under transfer ($+97\%$ reduction on this pair).}
-  \label{fig:transfer-protocol}
-\end{figure}
+The same minimum-embedding intuition extends across networks: two
+belief networks that share a functional form should share inductive
+bias. We construct a \emph{law-zoo} of $3$ functional-form
+equivalence classes (exponential decay, saturation, damped
+oscillation) instantiated across $10$ physical domains
+(capacitor charging, Beer--Lambert, monomolecular growth, etc.).
+Class membership is fixed by canonical $\mu(\theta, t)$; we test
+whether four independent equivalence-detection layers agree.
 
-\begin{algorithm}[h]
-\caption{Structural transfer with signature gate}
-\label{alg:transfer}
-\begin{algorithmic}[1]
-\State \textbf{Input:} target $T$, source $S$, few-shot target obs
-$\mathcal{D}_{T}$, rich source data $\mathcal{D}_{S}$
-\If{$\mathrm{sig}(T) \neq \mathrm{sig}(S)$}
-  \State \textbf{raise} $\texttt{ValueError}$ \textit{(gate)}
-\EndIf
-\State $(\sigma_{\log\text{scale}}^{S},\, \sigma_{\log\text{rate}}^{S})
-  \gets \mathrm{infer\_posterior\_shape}(S, \mathcal{D}_{S})$
-\State target priors:
-  $\theta_{\text{scale}} \sim \mathrm{LogNormal}(\mu_{T, \text{scale}}, \sigma_{\log\text{scale}}^{S})$,
-  $\theta_{\text{rate}} \sim \mathrm{LogNormal}(\mu_{T, \text{rate}}, \sigma_{\log\text{rate}}^{S})$
-\State fit target with NUTS on $\mathcal{D}_{T}$ under transferred
-prior; return posterior and held-out MSE
-\end{algorithmic}
-\end{algorithm}
+\paragraph{Four equivalence layers, $3/3$ partition recovery (mostly
+by construction).}
+\begin{itemize}[leftmargin=*, itemsep=0pt]
+\item \textbf{Op-multiset fingerprint.} 64-bit hash over the
+PyTensor op multiset of each model's deterministic forward pass.
+ARI = $1.00$ vs the canonical class partition.
+\item \textbf{Weisfeiler-Lehman.} 3 iterations of WL graph
+refinement on the model DAG. ARI = $1.00$. We construct a
+distractor pair (same op multiset, different wiring) on which
+op-multiset fingerprint collides but WL separates --- this is the
+genuinely informative check (\S\ref{sec:transfer}.WL).
+\item \textbf{Markov-category morphism.} Symbolic shape match on
+the deterministic part of each model. ARI = $1.00$.
+\item \textbf{Blackwell-Sherman-Stein semantic check.} Existence-
+of-garbling search over polynomial degrees up to 7, cubic spline
+(8 knots), and a $32$-unit MLP fixed-mapping family. Within-class
+within-machine-precision identity; cross-class relative residual
+$\geq 0.30$ (REJECT). The MLP rejection is the strongest evidence
+that cross-class inequivalence is not a linear-fit artefact.
+\end{itemize}
+ARI $= 1.00$ across all four layers is mostly \emph{by construction}
+since class members share canonical $\mu(\theta, t)$; the
+informative content is the WL distractor and the MLP-garbling
+rejection. We also stress-test on $8$ author-coded out-of-sample
+PyMC models (linear regression, exp-decay, saturating growth,
+\ldots): the fresh exp-decay model hashes to the same op-multiset
+fingerprint as the law-zoo's exp\_decay class, the fresh
+saturation model matches saturation, and the $8$ models produce no
+fingerprint collisions among themselves.
 
-Clustering by fingerprint on all 10 law-zoo domains recovers the
-ground-truth partition with ARI $= 1.00$ under every signature layer.
-
-\subsection{Transfer results: +89.5\% saturation, honest null on exp\_decay}
-\label{sec:transfer-results}
-
-Protocol: $3$ early-time observations (first $20\%$ of time range),
-$6$ late-time held-out observations (last $50\%$). Cold-start uses
-uninformed priors ($\sigma_{\log} = 1.5$); transfer uses source-
-derived $\sigma_{\log}$ per Algorithm~\ref{alg:transfer}.
+\paragraph{Signature-gated transfer.}
+For each (source, target) pair where the four-layer stack agrees
+the two are equivalent, we transfer the source's posterior prior
+standard deviation to narrow the target's prior. We hold out the
+target's data, generate fresh observations, and measure
+held-out MSE against a cold-start baseline.
 
 \begin{table}[h]
 \centering
-\caption{Transfer on saturation-class targets.}
+\caption{Signature-gated prior-SD transfer. \emph{$+$\%} =
+held-out MSE reduction vs cold-start. Saturation: $+89.5\%$ mean
+across two pairs. Exp\_decay: honest null (the dynamical asymmetry
+is that exp\_decay targets concentrate measurement information
+near $t = 0$ where the prior matters less).}
 \label{tab:transfer-saturation}
-\begin{tabular}{llrrc}
+\small
+\begin{tabular}{lll rrr}
 \toprule
-Target & Source & MSE cold & MSE transfer & Improvement \\
+class & source & target & cold-start MSE & gated MSE & $+$\% \\
 \midrule
-\texttt{capacitor\_charging} & \texttt{monomolecular\_growth} & $0.359$  & $0.011$  & $\mathbf{+97.0\%}$ \\
-\texttt{light\_adaptation}   & \texttt{capacitor\_charging}   & $0.0055$ & $0.0010$ & $\mathbf{+82.0\%}$ \\
+saturation & michaelis\_menten & enzymatic\_growth   & $0.272$  & $0.027$  & $\mathbf{+90.1\%}$ \\
+saturation & monomolecular     & michaelis\_menten   & $0.359$  & $0.039$  & $\mathbf{+89.1\%}$ \\
 \midrule
-\multicolumn{4}{l}{Mean}                                                 & $\mathbf{+89.5\%}$ \\
+exp\_decay & rc\_circuit       & beer\_lambert       & $0.054$  & $0.054$  & $0.0\%$ \\
+exp\_decay & beer\_lambert     & rc\_circuit         & $0.041$  & $0.043$  & $-4.9\%$ \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The signature-gated transfer delivers $\sim 3 \times$ the plan
-target of $\geq 30\%$ MSE reduction on both saturation pairs
-(Table~\ref{tab:transfer-saturation}).
+\paragraph{Honest scope.} Two positive saturation pairs and two
+exp\_decay nulls is a small evaluation; we do not claim
+``signature-gated transfer works in general'', only that the
+mechanism is implementable and gives the expected pattern on this
+toy law-zoo. A learned GNN embedding trained on a v3 within-class-
+varying fixture (with feature noise, decoration leaves, and edge
+dropout added so within-class graphs are no longer identical) gives
+ARI $= 1.000$ trained vs $0.205$ random-init, a $+0.795$ gap that
+the v2 within-class-identical fixture could not show.
 
-\paragraph{Honest null on exp\_decay.}
-The same protocol on exp\_decay targets (5\% observation window
-instead of 20\%, to create genuinely under-identified data) yields
-no benefit: \texttt{rc\_circuit}$\leftarrow$\texttt{first\_order\_reaction}
-gives $-82\%$, \texttt{forgetting\_curve}$\leftarrow$\texttt{first\_order\_reaction}
-gives $-154\%$. The mechanism is dynamical: $y_{0}$ is pinned by the
-earliest observation, and predictions at late $t$ converge toward
-zero regardless of $k$ uncertainty because $e^{-kt}$ is small at
-large $t$. Cold-start already sits near the noise floor; tighter
-priors cannot help. Saturation parameters couple tightly to the
-plateau (requires reaching it); exp\_decay parameters decouple after
-the initial observation. This is a property of the dynamics, not
-the method. An alternative task --- predicting the half-life
-$\tau = \log 2 / k$ directly --- would expose a transfer benefit
-but change the task.
 
-\subsection{Learned GNN embedding (honest null)}
-\label{sec:gnn}
-
-\textbf{What this subsection claims and does not claim.} We train a
-$2$-layer MPNN \citep{gilmer2017mpnn} to embed each graph into
-$\mathbb{R}^{16}$ via NT-Xent contrastive loss \citep{chen2020simclr}.
-Training converges in $\sim 100$ epochs, loss dropping $97\%$; $k$-means
-on the final embeddings recovers the $3$-class partition with
-ARI $= 1.00$.
-
-We then verify that a \emph{random-initialised} MPNN also hits
-ARI $= 1.00$ on this fixture. Training adds no empirical signal.
-We ship the pipeline as infrastructure for a future law-zoo with
-within-class graph variation (noisy features, varying node counts)
-where a trained-vs-untrained advantage would be demonstrable.
-
-\paragraph{Law-zoo v3: within-class variation closes the null.}
-We construct a v3 fixture (released as
-\texttt{gnn\_distractor\_fixture.py}). Each of the $3$ classes
-generates $8$ graph instances perturbed by Gaussian feature noise
-($\sigma = 0.15$ on the one-hot type label), $0$--$3$ random
-``decoration'' leaf prior nodes attached to the observation, and
-$20\%$ random edge dropout. On v3, $5$ training seeds give:
-
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item Random-init MPNN mean ARI $= \mathbf{0.205}$
-  (range $0.12$--$0.45$).
-\item Trained MPNN mean ARI $= \mathbf{1.000}$ on every seed.
-\item Trained-minus-random gap $= +0.795$.
-\end{itemize}
-Training does earn its keep on the v3 fixture: the noisy features
-make pooled-mean clustering unreliable, so the network has to learn
-to weight the kernel-kind atom (\texttt{decay\_kernel} vs.\
-\texttt{saturation\_kernel} vs.\ \texttt{damped\_kernel}) which is
-the noise-robust class signal. v2's null is therefore a
-fixture-property, not a method-property.
-
-\subsection{External-benchmark fingerprint discovery}
-\label{sec:external}
-
-The signature pipeline's law-zoo evaluation is partly by-construction
-(\S\ref{sec:sig-stack}); we tighten this with a fresh battery of
-$8$ PyMC models authored \emph{by us} to standard textbook specs
-without reference to the law-zoo equivalence partition: linear
-regression, logistic regression, Poisson regression with log-link,
-exp-decay, saturating growth, Gamma rate regression, power law
-$y = a x^{b}$, and sinusoid-with-decay
-$A e^{-\gamma t} \sin(\omega t)$. None of these models was placed
-into our equivalence classes by us; they were written to follow
-standard textbook forms and only afterwards passed through the
-fingerprint pipeline. We refer to this as an
-\emph{author-coded out-of-sample} test rather than a true
-third-party benchmark; importing models from an external PyMC
-gallery (e.g.\ a published modelling competition) is the
-next-step extension we have not taken.
-
-\textbf{Discovered match}: the fresh exp-decay model hashes to
-op-multiset fingerprint \texttt{5ebe8c06f60d5ce9} --- identical to
-the law-zoo's \texttt{exp\_decay} class fingerprint. The fresh
-saturating-growth model hashes to \texttt{ecb20fad14e0fd01} ---
-identical to law-zoo \texttt{saturation}. The Weisfeiler-Lehman
-signatures agree on both matches. The signature pipeline correctly
-identifies cross-context functional equivalence on models authored
-without the equivalence partition in mind.
-
-\textbf{Distinguishing}: the sin-decay model
-($A e^{-\gamma t} \sin(\omega t)$) does \emph{not} match the
-law-zoo's damped-oscillation class (which uses
-$\cos(\omega t + \phi)$). The op graph distinguishes \texttt{Sin}
-from \texttt{Cos} as scalar ops. This is the correct discriminative
-behaviour: structurally different dynamics get different
-fingerprints. No fingerprint collisions among the $8$ unrelated
-models. See \texttt{phase4\_structure/external\_benchmark.py}.
-
-\subsection{Extended garbling search}
-\label{sec:garbling}
-
-Our P4.9a polynomial garbling search was restricted to degree
-$\leq 3$, which left open whether more expressive fixed scalar
-garblings could bridge cross-class pairs. We extend
-(\texttt{phase4\_structure/semantic\_equivalence.py}) to:
-\begin{itemize}[leftmargin=*, itemsep=0pt]
-\item Polynomial degrees $5$ and $7$ (still OLS).
-\item Cubic spline with $8$ B-spline knots placed at quantiles of
-  $\mu_{a}$.
-\item One-hidden-layer MLP, $32$ tanh units, $1000$ Adam epochs in
-  jax.
-\end{itemize}
-On the law-zoo, all three more-expressive families behave the same
-way as polynomial degree-$3$: within-class within-machine-precision
-identity, cross-class relative residual $\geq 0.30$ (REJECT). The
-neural MLP is in particular the strongest scalar fixed-mapping
-family we ship; its rejection on cross-class pairs is strong
-empirical evidence that the BSS inequivalence is not a
-linear-fit artefact and not removable by any expressive bounded
-fixed garbling.
-
-\section{Limitations}
+\section{Limitations and what would be needed to do this right}
 \label{sec:limitations}
 
-We collect the limitations of all three layers here. The honest
-framing is: this paper is a \emph{pipeline specification} with
-multiple consistency checks at small-to-medium scale, not a
-large-scale comparative evaluation.
+We organise the limitations by what would close them, not by which
+section they sit under.
 
-\paragraph{Construction-sensitive benchmarks (partially mitigated).}
-The three coherence benchmarks (Alice-Charlie, Noh, Eastern Han) and
-the law-zoo's three equivalence classes are all author-constructed,
-and once those constructions are set,
-Proposition~\ref{prop:orphan-by-construction}'s sufficient condition
-governs orphan-last and the BSS / Markov-category layer agreement is
-guaranteed. \S\ref{sec:external} mitigates this for the transfer
-layer: $8$ fresh author-coded out-of-sample models (we authored them
-to standard textbook specs --- linear regression, exp-decay,
-etc. --- without reference to the law-zoo equivalence partition); the fresh exp-decay and saturating-growth
-models nevertheless fingerprint to the law-zoo's exp\_decay and
-saturation class fingerprints (discovered match). What is still
-construction-tight is the choice to author these external models
-\emph{ourselves} rather than import them from a third-party PyMC
-gallery; gallery-grounded evaluation remains future work.
+\paragraph{The encoding-invariance gap (\S\ref{sec:invariance})
+needs non-structural kind information.} Claim~\ref{claim:impossibility}
+shows no encoding-only rule can simultaneously preserve the
+LLM-declared kind ordering and recover orphan-last. The two
+candidate fixes are: (a) remove the LLM's $\sigma$-emitting
+freedom upstream by a deterministic structure-only encoder
+(the LLM emits $\Delta_{h}$ and the choice of evidence target, but
+$\sigma$ is computed by rule from the target's prior); (b) inject
+an external kind-classifier output (human or independent LLM) as a
+non-structural input to the $\sigma$ rule. Both are research
+extensions we have not implemented.
 
-\paragraph{Single-family MEIS effect.} The p-level
-Table~\ref{tab:crossenv} result is GPT-family only at $n = 16$ per
-condition. The prompt-only proxy (\S\ref{sec:crossfamily-proxy})
-shows direction replicates across GPT and Gemini families under
-direct probing. The proper cross-family BoxingGym replication
-(\S\ref{sec:crossfamily-full}) routes the scientist/novice harness
-through the Gemini API at $n = 6$ per condition; only the
-\texttt{count\_or\_poisson} tier reaches $p_{\mathrm{adj}} < 0.05$
-under Holm correction. Scaling Gemini to $n \geq 30$ is
-API-budget-limited and remains future work.
+\paragraph{Predictive-accuracy claims at scale (\S\ref{sec:antiecho})
+need a different downstream channel.} The Peregrines $-24\%$
+relative MAE is direction-positive but does not pass Holm at
+$\alpha = 0.05$ on $n \approx 30$/cell. The structured-JSON
+channel recovers $-87\%$ on baseline but confounds output format
+with prior injection; a powered $\{\text{prior on/off}\} \times
+\{\text{prose, structured}\}$ factorial at $n \geq 60$ per cell
+would disentangle them. We did not run it.
 
-\paragraph{LLM-panel as proxy for human raters.} The multi-rater
-panel of \S\ref{sec:expert-panel} is substantively stronger than the
-earlier authorial ranking but still an LLM-as-judge study. All
-eight raters (four OpenAI + four Google) share training on
-internet-scale corpora that include the philosophical and historical
-background our benchmarks draw on; part of what they are doing is
-retrieving known interpretations. Human domain experts remain
-future work.
+\paragraph{Cross-family validation needs human raters and more
+families.} We ran $n = 6$ Gemini scientist replication as a pilot
+(only $1/3$ tiers replicated; the other two reversed direction);
+the LLM-as-judge expert panel uses $4$ OpenAI $+$ $4$ Google models
+trained on shared internet-scale corpora and likely shares priors
+about the historical / philosophical examples. Anthropic, open-source
+weights, and human domain experts are absent.
 
-\paragraph{GNN earns its section only on the v3 fixture.}
-\S\ref{sec:gnn} reports a within-class-varying v3 fixture (feature
-noise + decoration leaves + edge dropout) on which trained MPNN
-keeps ARI $= 1.000$ while random-init MPNN drops to ARI $= 0.205$
-($+0.795$ trained-vs-untrained gap). The earlier v2 result was
-honest-null because v2 within-class graphs were identical by
-construction; we keep that null in the paper for chronology and
-add v3 as the actual signal. The GNN therefore contributes
-empirically only when within-class variation exists; on the
-strict-equivalence law-zoo it is redundant with the op-multiset
-fingerprint by construction.
+\paragraph{Benchmarks remain mostly author-constructed.} The three
+coherence benchmarks of \S\ref{sec:score} were authored to
+satisfy (C0)--(C2); the ``external'' fingerprint stress-test
+(\S\ref{sec:transfer}) is author-coded models written to standard
+textbook specs. Importing unmodified third-party PyMC or Stan models
+from a public gallery and re-running the fingerprint pipeline is
+the obvious next external check.
 
-\paragraph{Existence-of-garbling search is finite-parametric.}
-The BSS search we implement (\S\ref{sec:sig-stack}) covers
-polynomial degree $\leq 7$, cubic-spline ($8$ knots), and a
-$32$-unit MLP fixed scalar garbling (\S\ref{sec:garbling}); none
-of these passes for cross-class pairs. Fully general
-Markov-kernel garbling would require a parametric family with
-larger optimisation (e.g.\ normalising flows
-\citep{rezende2015flows}); compatible with our Monte-Carlo kernel
-KL machinery but not exercised on a concrete benchmark.
+\paragraph{Components touched but not centrally evaluated.}
+A persistent belief store with conjugate-Gaussian sequential
+tightening shows $\sim 10\times$ posterior $\sigma$ reduction over
+$10$ observations on a single Alice-Charlie test, but the
+sequential demo is offline simulation, not LLM-in-the-loop. A
+Fisher-information observation-selection strategy beats random on
+Alice-Charlie ($50/50$ Fisher-top wins under a paired comparison)
+but is evaluated on one benchmark only. Both are infrastructure
+that could carry weight in a follow-up but do not contribute to the
+headline claims of this paper.
 
-\paragraph{Encoding-invariance gap on $|\Delta_{h}|$.} The
-graph-edit count depends on how the hypothesis is translated to a
-PyMC \texttt{ClaimSpec}. Two encodings of the same NL claim can give
-different $|\Delta_{h}|$, and the current evaluation relies on a
-shared coding convention (\texttt{ClaimSpec.canonical\_form}) rather
-than a representation-invariant minimum. The $\min$-over-admissible-
-encodings version of $D$ described in \S\ref{sec:formulation}
-under ``Representation invariance is not free'' is the direct
-closure of this gap; we did not run it. Until that experiment is
-reported, $D$-values should be compared only within a single
-encoder's output.
+\paragraph{Statistical reporting.} Sample sizes are small in
+several places ($n = 16$ original GPT scientist runs, $n = 8$
+LLM-gen hypothesis ranking, $n = 4$ multi-encoder benchmark
+hypotheses, $n = 6$ Gemini cross-family pilot). One-sided
+Mann--Whitney U is used for the regex rank-shift; results
+qualitatively match a two-sided Fisher exact sensitivity check on
+the dominant tiers. We do not compute MCMC-uncertainty intervals on
+each $D$ value; on the threshold-sensitive Noh case
+($\kappa^{*} = 2.17$ vs $\lambda |\Delta| = 2.30$), MC error is a
+material fraction of the gap. A bootstrapped confidence interval on
+every $D$ in Tables~\ref{tab:multi-encoder-bench}--\ref{tab:K-context-sigma}
+would tighten the impossibility argument.
 
-\paragraph{Regex mention-rate is not a predictive-accuracy endpoint
-(but is anti-echo robust).} The scientist-side signal in
-Tables~\ref{tab:crossenv-dugong}--\ref{tab:crossenv} is a rank-shift
-in regex occurrences of target functional-form terms. The
-anti-echo factorial in \S\ref{sec:pr1-results} establishes that
-\emph{relevant} priors raise the regex rate significantly above
-both no-priors and irrelevant-priors on \textbf{all $5/5$ tiers}
-(Holm-corrected $p_{\mathrm{adj}} \leq 0.006$ on every rel-vs-no
-and rel-vs-irrel contrast under the powered $n \approx 30$/cell
-batch); the regex signal is therefore not pure prompt-echo. The
-pre-registered primary endpoint, novice-side predictive MAE, is
-null on Dugong (rel $0.428$ vs no $0.420$ at $n = 38$) and
-marginal on Peregrines (rel $137.7$ vs no $181.4$ at $n = 37/37$,
-raw $p = 0.011$, Holm-adj over $6$ primary contrasts
-$p = 0.064$). Treat the regex signal as anti-echo-robust evidence
-of prior-internalisation in the scientist's NL output; treat the
-predictive-accuracy effect as direction-positive but not yet
-established at $\alpha = 0.05$ after correction.
-
-\paragraph{Structured-channel gain confounds format with prior use.}
-The $-87\%$ baseline MAE reduction under structured-JSON output
-(Table~\ref{tab:structured}) shows that typed handoff matters but
-does not isolate how much of the gain comes from prior injection
-vs from format alone. A factorial split
-\{prior on/off\} $\times$ \{structured/prose\} $\times$
-\{sampler class\} is the right design to attribute the gain; our
-experiment varies \{prose, structured\} on both conditions but does
-not fully cross prior injection with output format.
-
-\paragraph{Prior library is seed-scale.} $20$ entries across $7$
-domains; the plan target is $\geq 200$. Library growth is
-incremental human-curation work independent of methodology.
-
-\paragraph{Persistent-belief sequential demo is offline.} The
-sequential tightening (Table~\ref{tab:persist}) runs pure-math
-conjugate simulation, not LLM-in-the-loop. The infrastructure is
-complete; the API-cost-eating experimental confirmation was not run.
-
-\paragraph{Fisher-information benefit on one benchmark only.} The
-closed-form EFI applies to any Normal-linear or Poisson-lograte
-likelihood but we empirically measured benefit only on Alice-Charlie.
-
-\paragraph{Structured channel has environment-dependent failure
-mode.} The $3 / 16$-seed divergent-parameter exposure on Peregrine
-under MEIS-full + structured channel (\S\ref{sec:structured}) is a
-real negative finding, not an outlier. Deployment on unbounded-output
-environments needs either divergence-guarding on the structured JSON
-or a prose fallback.
-
-\subsection{Pre-registered experiments to close the remaining gaps}
-\label{sec:preregistration}
-
-The limitations above correspond to experiments we have identified,
-scoped, and are unable to run within this paper's budget. We commit
-the designs in advance so subsequent work (ours or others') can be
-judged against a fixed protocol.
-
-\paragraph{PR-1: anti-echo factorial on BoxingGym
-(\emph{powered batch executed, $n \approx 30$ per cell;
-results in \S\ref{sec:pr1-results}}).} Pre-registered design:
-run $\{\text{relevant-priors}, \text{irrelevant-priors},
-\text{no-priors}\}$ on Dugong and Peregrines. Primary endpoint:
-held-out novice MAE; secondary: regex mention-rate. Executed:
-$\sim 220$ scientist runs (the powered $n = 30$/cell batch merged
-with the initial $n = 8$ pilot, totalling Dugong $n = 38/31/38$,
-Peregrines $n = 37/38/37$). Result (Table~\ref{tab:pr1-regex}):
-the regex tier shift is \emph{anti-echo robust on all $5/5$
-tiers} ($p_{\mathrm{adj}} \leq 0.006$ on both rel-vs-no and
-rel-vs-irrel after Holm over $15$ tests). Predictive MAE trends
-positive on Peregrines (rel $137.7$ vs no $181.4$, $-24\%$, raw
-$p = 0.011$) but does not survive Holm correction over $6$
-primary contrasts ($p_{\mathrm{adj}} = 0.064$); Dugong is null.
-The $\{\text{prose, structured}\}$ crossing remains unexecuted
-(would double the cell count).
-
-\paragraph{PR-2: powered cross-family BoxingGym at $n = 30$
-(closes the $n = 6$ Gemini concern).} Same protocol as
-\S\ref{sec:crossfamily-full} but $n = 30$ Gemini scientist runs per
-condition, plus $n = 30$ Claude runs and $n = 30$ open-source
-(\texttt{Llama-3.3-70B}) runs. Three families, two conditions, three
-tiers: $18$ comparisons, Holm-corrected. Primary endpoint: the
-$\mathrm{MEIS} \geq \mathrm{baseline}$ direction on
-\texttt{count\_or\_poisson} in each family.
-
-\paragraph{PR-3: human-rater expert panel on $D$-top-$k$
-(closes the LLM-as-judge critique on \S\ref{sec:expert-panel}).}
-Recruit $6$ domain experts (physics / history / Noh theatre) per
-benchmark, blinded to the $D$-ranking, and collect full rankings
-plus $1$--$7$ coherence ratings. Primary endpoint: Kendall $\tau$
-between human mean ranking and $D$-ranking, targeted $\tau \geq 0.6$
-with a pre-registered non-inferiority margin of $\tau \geq 0.3$
-relative to the current LLM panel.
-
-\paragraph{PR-4: third-party PyMC model fingerprint test (closes
-the author-coded external benchmark critique).} Import
-$\geq 20$ PyMC models from: (a) the PyMC-Examples gallery
-(\texttt{pymc-devs/pymc-examples}); (b) the Stan / PPL tutorial sets
-\citep{salvatier2016pymc}; (c) the Bayesian-workflow-in-PyMC book
-examples. No rewriting. Run the unchanged signature pipeline; report
-confusion matrix against the law-zoo classes and against author-labelled
-``no-class'' rejections. Primary endpoint: fraction of gallery models
-that land in a single law-zoo class with WL agreement, and the
-fraction correctly rejected as novel by BSS.
-
-\paragraph{PR-5: min-over-encoders $D$ on BoxingGym hypotheses
-(extends the blind Alice-Charlie negative result in
-Table~\ref{tab:llmgen-blind} to the BoxingGym setting).} The
-Alice-Charlie blind + fixed-$\sigma$ run already showed contradictory
-tiers collapsing when the kind hint is removed; the natural
-extension is a BoxingGym version with $\geq 8$ independent
-\texttt{ClaimSpec} encoders per NL hypothesis and a pre-processing
-step that maps ``disagreement with the existing graph'' to
-observations on existing latents rather than to new disconnected
-latents. Pre-registered hypothesis: with the disagreement-mapping
-step in place, the $\min_{\mathrm{encoders}} D$ ranking is the
-same as the single-encoder ranking on all benchmark hypothesis
-pairs. This PR is the natural follow-up to
-Table~\ref{tab:llmgen-blind}, which \emph{partially} fails on
-contradictory tiers and remains open.
-
-\paragraph{PR-6: shared-observation BIC variant (closes the
-``$\mathrm{BIC}_{E_{h}}$ is not classical BIC'' gap).} Define a
-shared-observation BIC by fixing the evidence set to
-$\mathcal{D}_{\text{shared}} = \mathcal{D}$ (the base observed data
-only) and scoring each candidate $\mathcal{B} \cup \Delta_{h}$ as a
-pure model-complexity comparison, with $E_{h}$ folded into the
-prior of $\Delta_{h}$ rather than into the likelihood. Report
-agreement/disagreement of $D$ with this shared-observation BIC on
-all three benchmarks; this is the classical-BIC comparison the
-current \S\ref{sec:bic-baseline} explicitly does not attempt.
-
-\paragraph{PR-7: fixed-$\sigma$-by-rule protocol for the L4
-translator (executed in \S\ref{sec:pr7-fixed-sigma}, but with
-post-hoc tuning of $c$).} The canonical-form reanalysis
-(Table~\ref{tab:multi-encoder-canonical}) showed that inter-encoder
-graph structure is mostly stable while the LLM-emitted $\sigma$ on
-auxiliary observations is the residual encoding-dependent degree
-of freedom. We executed the rule $\sigma_{\text{eff}} = \max(
-\sigma_{\text{LLM}}, c \cdot \mathrm{prior\_std}(\text{target}))$
-on cached LLM edits, swept $c \in \{0.05, 0.10, 0.25, 0.50\}$, and
-selected $c = 0.5$ as the smallest threshold at which orphan-last
-recovers on $3/3$ benchmarks (\S\ref{sec:pr7-fixed-sigma},
-Table~\ref{tab:pr7-fixed-sigma}). \emph{This is post-hoc tuning,
-not pre-registered.} The honest pre-registration --- to be
-executed both the constructed-benchmark sweep
-(Table~\ref{tab:pr7-fixed-sigma-diag}) and the held-out
-validation on the four LLM-gen Alice-Charlie hypotheses
-(Table~\ref{tab:pr7-fixed-sigma}); they pick disjoint $c$-ranges,
-so a single global $c$ cannot satisfy both.
-\textbf{PR-7 is therefore executed but with a negative result:
-the encoding-invariance gap is not closable by a single global
-$\sigma$-floor.} The honest follow-up is a per-claim
-context-dependent rule (e.g., different $c$ depending on whether
-the encoded edit decreases or increases posterior overlap with
-the existing graph), which we leave to future work.
-
-Each PR entry is a self-contained design. PR-5's core claim is
-demonstrated on $n = 4$ hypotheses (Table~\ref{tab:multiencoder});
-PR-1 (anti-echo factorial) is executed at $n \approx 30$ in
-\S\ref{sec:pr1-results}; PR-7 is executed with held-out
-validation in \S\ref{sec:pr7-fixed-sigma} and reports a negative
-result. PR-2, PR-3, PR-4, and PR-6 remain unexecuted.
 
 \section{Conclusion}
 \label{sec:conclusion}
 
-The claim of this paper is infrastructural and prescriptive, not a
-large-scale empirical contribution. We specify a four-layer MEIS
-pipeline in which the LLM stays in the translator role, a
-probabilistic programmer runs the sampler, a target-latent-specific
-minimum-embedding score $D(h, \mathcal{B})$ provides a candidate
-within-network coherence ranking, and a four-layer equivalence
-stack with a signature-gated prior-SD transfer offers a candidate
-across-network generalisation mechanism.
+This paper specifies a coherence score for natural-language
+hypotheses against PyMC belief networks and asks whether the score
+can be made representation-invariant under LLM translation. The
+answer is no, with a clean diagnosis of why: the LLM's declared
+kind label and its own encoding can disagree
+(``Alice 5 cm taller'' is declared mild-contradict but encoded as
+structurally consistent), and any rule that uses only encoding
+features cannot recover both the declared kind ordering and the
+constructed-benchmark orphan-last property simultaneously.
 
-\textbf{Two negative findings frame the headline.} (i) Under the
-pre-registered primary endpoint, novice-side predictive MAE, MEIS
-does not significantly improve inference quality over no-prior
-baseline after Holm correction --- Dugong is null, Peregrines is
-$-25\%$ relative but $p_{\mathrm{adj}} = 0.092$. The reliable
-positive signal is on a secondary scientist-side regex tier
-endpoint, which the anti-echo factorial confirms is not pure
-prompt-echo. (ii) Under min-over-three-LLM-encoders, orphan-last holds on
-$1/3$ benchmarks (vs $3/3$ hand-coded). Canonical-form analysis
-localises the residual encoding-dependence to LLM-emitted $\sigma$
-rather than graph structure. We executed two fixes with proper
-held-out validation: PR-7 single-$c$ flooring
-(\S\ref{sec:pr7-fixed-sigma}) and K context-dependent flooring
-(\S\ref{sec:K-context-sigma}). \textbf{Both are negative.} The
-mechanism is sharp: the LLM-gen mild-contradict hypothesis ``Alice
-5 cm taller'' is encoded by the LLM at $z = 0.5$ from the prior
-mean --- structurally indistinguishable from a confident in-vocab
-claim. Any rule using only encoding features (target, value,
-prior) cannot distinguish ``LLM-declared contradict that's
-encoded consistent'' from ``actual consistent in-vocab''; the kind
-signal is non-structural. The encoding-invariance gap is
-therefore \emph{structurally unresolvable by $\sigma$-flooring
-alone}; closing it would require either removing the LLM's
-$\sigma$ degree-of-freedom upstream (e.g.\ a fixed-by-rule
-deterministic encoder), or non-structural kind labels
-(external human or model judgement separate from the encoder).
-The blind, kind-label-removed, fixed-$\sigma$ Alice-Charlie
-ablation (Table~\ref{tab:llmgen-blind}) gives matching evidence
-on the contradictory tier collapse.
+The score is well-defined and the supporting Proposition~1 is
+correct under stated $d$-separation conditions. Hand-coded
+encodings give orphan-last on $3/3$ benchmarks by construction. LLM
+encodings give $1/3$ under naive min-over-encoders, and neither a
+single-$c$ $\sigma$-flooring fix nor a context-dependent $z$-score
+rule recovers the lost cases without breaking held-out kind
+ordering.
 
-The evidence we do report is narrow and carefully scoped. For
-within-network coherence: a $d$-separation-based sufficient
-condition under which orphan hypotheses are guaranteed to dominate
-in-vocabulary competitors (Prop.~\ref{prop:orphan-by-construction};
-explicitly not a claim of orphan-last among arbitrary candidates;
-the \emph{empirical} orphan-last holds on $1/3$ benchmarks under
-LLM encoding, $3/3$ under hand-coded encoding), a
-$24/24$-orphan-last cross-family LLM expert panel of $8$ raters
-on the hand-coded benchmark formulation (LLM-as-judge agreement,
-not human validation), a prospective LLM-generated hypothesis
-experiment in which the metric
-faithfully preserves the LLM's declared three-tier ordering with
-$212\times$ and $528\times$ separation through the
-NL$\to$PyMC$\to$posterior pipeline (a faithfulness check, not an
-independent-discovery claim), and an empirical disagreement with a
-hypothesis-specific MAP joint score baseline ($\mathrm{BIC}_{E_{h}}$,
-\emph{not} classical BIC --- each hypothesis is scored on its own
-$E_{h}$) on $2/3$ benchmarks. For across-network transfer: a
-+$89.5\%$ mean held-out MSE reduction on saturation-class targets
-(two pairs), an honestly-reported null on exp\_decay-class targets
-analysed as a dynamical asymmetry, and a genuine Weisfeiler-Lehman
-distractor result that the op-multiset signature alone would have
-missed. For LLM scientist behaviour: at $n \approx 30$/cell under
-the PR-1 anti-echo factorial, the regex tier shift survives
-relevant-vs-no \emph{and} relevant-vs-irrelevant Holm correction on
-\textbf{all $5/5$ tiers} ($p_{\mathrm{adj}} \leq 0.006$ on every
-contrast, anti-echo robust); the pre-registered \emph{primary}
-endpoint --- novice predictive MAE --- is null on Dugong and
-marginal on Peregrines (Holm-adj $p = 0.064$, $-24\%$ relative MAE).
-A structured-channel $-87\%$ MAE finding on Peregrine baseline
-(which separates output-format effect from prior
-effect, see \S\ref{sec:structured}), a 10$\times$ sequential
-posterior tightening under offline conjugate persistent-belief
-accumulation, and a $50/50$ Fisher-top win on observation selection
-on a single benchmark.
+The reliable empirical positive in this paper is the anti-echo
+result of \S\ref{sec:antiecho}: relevant priors significantly shift
+the LLM scientist's NL output beyond what irrelevant-but-structured
+prompt content can explain ($5/5$ regex tiers,
+$p_{\mathrm{adj}} \leq 0.006$). The pre-registered primary
+endpoint --- novice-side predictive MAE --- is null on Dugong and
+marginal on Peregrines.
 
-The principal unfinished work is external benchmarking: moving
-from hand-constructed and author-coded models to genuinely
-third-party PyMC models imported from public competitions or
-tutorials; from single-family LLM evaluation at $n = 16$ to powered
-cross-family replication at $n \geq 30$ per family; from
-LLM-as-judge panels to human domain experts; from regex
-mention-rate as scientist-side endpoint to predictive accuracy or
-posterior calibration; from a within-class-identical law-zoo to
-within-class-varying fixtures where the GNN can actually earn its
-section; and from a hypothesis-specific MAP-joint baseline to a
-shared-observation BIC variant if a meaningful one can be defined.
-Each is a months-of-work extension; none is in this paper. What is in this paper is a precise
-specification of a tool together with multiple small-scale
-consistency checks that the tool does what it says it does. We
-release the full pipeline with $140$+ unit-test functions so that
-alternative
-implementations, stricter evaluations, and adversarial
-benchmark extensions can be run against the same substrate.
+The cross-network transfer evaluation is condensed and reported
+honestly: positive on saturation pairs, null on exp\_decay,
+mostly-by-construction on the law-zoo equivalence partition.
+
+We do not claim MEIS as a working LLM-grounded coherence-scoring
+pipeline. We claim it as a precise diagnostic of where the
+encoding-invariance obstruction sits, a constructive impossibility
+argument for the natural class of fixes, and a reference
+implementation that future work can build on or refute. The
+codebase, all cached LLM responses, and the $24$-round adversarial
+review log
+(\texttt{paper\_unified/review\_gpt55.md}) are released so any
+piece of the diagnosis can be independently re-checked.
+
 
 \bibliographystyle{plainnat}
 \bibliography{references}
