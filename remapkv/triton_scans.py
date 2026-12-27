@@ -566,6 +566,8 @@ if triton is not None:
             dv = drhs * b[:, None]
             tl.store(DV + tile, dv, t[:, None] < C)
             pred = tl.dot(k, tl.trans(s), allow_tf32=False) * p[:, None]
+            # DB is dL/dbeta even at beta=0. Autograd through gdn_write_gate
+            # applies the A2-DZ mask and scale only to the write-logit path.
             db = tl.sum(drhs * (v - pred), axis=1) + tl.sum(dl * coeff, axis=1)
             tl.store(DB + row, db, t < C)
             dk = dk_end + tl.dot(tl.trans(dz * r), q, allow_tf32=False)
@@ -624,7 +626,12 @@ class _GDN(torch.autograd.Function):
 
 
 def gdn_chunk_scan(state, q, k, v, decay, beta, *, C=16, swap_heads=0):
-    """Return the outgoing state, post-write reads and optional donor diagnostics."""
+    """Return the outgoing state, post-write reads and optional donor diagnostics.
+
+    Both host and donor use the caller's differentiable beta (sigmoid or
+    A2-DZ). Keep the transform outside _GDN to share its exact FP32 forward
+    and subgradient with eager decode. Even a fully closed chunk must decay.
+    """
     return _dispatch("gdn", _GDN, (state, q, k, v, decay, beta), C, swap_heads)
 
 

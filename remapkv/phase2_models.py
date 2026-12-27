@@ -18,8 +18,8 @@ from torch.utils.checkpoint import checkpoint
 
 from . import triton_scans
 from .core import (
-    deadzone_gate, frobenius_project, gram_support_cholesky, guarded_directional_innovation,
-    mode_w_chunk_wy, signed_norm,
+    deadzone_gate, frobenius_project, gdn_write_gate, gram_support_cholesky,
+    guarded_directional_innovation, mode_w_chunk_wy, signed_norm,
 )
 from .phase2_benchmark import (
     ALIAS_START, BYTE_START, FILLER_START, ID_START, PAD, PAGE_SIZE, REC_OPEN, REC_SEP,
@@ -80,8 +80,11 @@ class RecurrentMixer(nn.Module):
     """All three memory types see the same causal seven-token receptive field."""
 
     def __init__(self, arm, width, heads, chunk_size, *, full_admission: bool = True,
-                 use_read_norm: bool = True):
+                 use_read_norm: bool = True, gdn_deadzone: bool = False):
         super().__init__()
+        if gdn_deadzone and arm != "A2":
+            raise ValueError("GDN deadzone requires A2")
+        self.gdn_deadzone = gdn_deadzone
         self.heads, self.dim, self.chunk = heads, width // heads, chunk_size
         self.full_admission, self.use_read_norm = full_admission, use_read_norm
         self.register_buffer("_eye", torch.eye(self.dim), persistent=False)
@@ -249,7 +252,7 @@ class RecurrentMixer(nn.Module):
                 )
             else:
                 logit, a = gates[0][..., sl], gates[1][..., sl]
-                args = ki, vi, a, logit.sigmoid()
+                args = ki, vi, a, gdn_write_gate(logit, gdn_deadzone=self.gdn_deadzone)
                 if swap:
                     # Query the donor trajectory with the *host* probes.
                     last, r, replay, states = gdn_chunk_wy(state[0], qi, *args, extra_probe=_donor(qi))
@@ -305,8 +308,9 @@ class RecurrentMixer(nn.Module):
                 sk, sv, read, donor, distance2 = result
                 updated = (torch.cat((sk, sv), -1),)
             else:
+                beta = gdn_write_gate(logits, gdn_deadzone=self.gdn_deadzone)
                 result = triton_scans.gdn_chunk_scan(
-                    initial[0], q, k, v, control, logits.sigmoid(), C=self.chunk, swap_heads=heads)
+                    initial[0], q, k, v, control, beta, C=self.chunk, swap_heads=heads)
                 if result is None:
                     return None
                 last, read, donor, distance2 = result
@@ -625,7 +629,7 @@ class Phase2Output(NamedTuple):
     local_output: Tensor
     intervention_input_l2_diff: Tensor  # [batch, query], zero for the host
     oracle_attention_logits: Tensor | None = None
-    query_context: Tensor | None = None  # Detached residual-arm input to first_ffn at query rows
+    query_context: Tensor | None = None  # Detached x + delta at query rows, or x for CVA-clean
 
 
 @dataclass
@@ -780,11 +784,16 @@ class Phase2Model(_SharedReader):
     def __init__(self, arm, *, d_model=128, n_heads=4, ffn_hidden=256,
                  local_window=128, page_size=16, chunk_size=16,
                  num_local_prefix_blocks=0, local_probe=False, full_admission: bool = True,
-                 use_read_norm: bool = True, isolate_local_qkv: bool = False):
+                 use_read_norm: bool = True, isolate_local_qkv: bool = False,
+                 gdn_deadzone: bool = False, clean_context_va_loss: bool = False):
         if arm not in ARMS:
             raise ValueError(f"Unknown arm {arm!r}")
         if isolate_local_qkv and arm != "A3":
             raise ValueError("Local QKV isolation requires A3")
+        if gdn_deadzone and arm != "A2":
+            raise ValueError("GDN deadzone requires A2")
+        if clean_context_va_loss and arm not in ("A2", "A3", "A7"):
+            raise ValueError("Clean-context VA requires a residual arm")
         if min(d_model, n_heads, ffn_hidden, local_window, page_size, chunk_size) < 1:
             raise ValueError("All model dimensions must be positive")
         if d_model % (2*n_heads) or num_local_prefix_blocks < 0:
@@ -792,6 +801,7 @@ class Phase2Model(_SharedReader):
         super().__init__(d_model, n_heads, ffn_hidden, local_window, page_size)
         self.arm, self.chunk = arm, chunk_size
         self.isolate_local_qkv = isolate_local_qkv
+        self.clean_context_va_loss = clean_context_va_loss
         self.full_admission, self.use_read_norm = full_admission, use_read_norm
         self.serial = arm not in ("A0", "A1")
         self.blocks = nn.ModuleList(
@@ -802,13 +812,14 @@ class Phase2Model(_SharedReader):
             self.first_norm = nn.RMSNorm(d_model)
             self.first_ffn = FeedForward(d_model, ffn_hidden)
         self.memory = None if arm == "A0" else RecurrentMixer(
-            arm, d_model, n_heads, chunk_size, full_admission=full_admission, use_read_norm=use_read_norm
+            arm, d_model, n_heads, chunk_size, full_admission=full_admission,
+            use_read_norm=use_read_norm, gdn_deadzone=gdn_deadzone,
         )
         # The optional probe must never advance the RNG for an arm's shared layers.
         self.local_head = nn.Linear(d_model, 64) if local_probe else None
 
     def _run(self, tokens, positions=None, *, fork=None, cache=None, num_pages=None, prefill=False,
-             oracle_pages=None, soft_routing=False):
+             oracle_pages=None, soft_routing=False, include_no_correction=False):
         b, length = tokens.shape
         offset = cache.length if cache else 0
         all_pos = torch.arange(offset, offset + length, device=tokens.device)
@@ -845,9 +856,12 @@ class Phase2Model(_SharedReader):
             delta, event, other, recurrent = self.memory(source, swap, cache.recurrent if cache else None)
         query_context = None
         if self.serial:
+            if self.clean_context_va_loss and not (prefill or cache):
+                # Capture the actual clean stream, including any local prefix blocks.
+                query_context = select(x.detach())
             first_input = x if self.arm == "A4" else x + delta
             first = self.first_ffn(first_input)
-            if self.arm != "A4" and not (prefill or cache):
+            if self.arm != "A4" and not self.clean_context_va_loss and not (prefill or cache):
                 query_context = select(first_input.detach())
         else:
             first = x
@@ -874,7 +888,8 @@ class Phase2Model(_SharedReader):
             if change_residual:
                 changed = select(x) + shift
                 residual = self.first_ffn(changed)
-                context = changed.detach()
+                if not self.clean_context_va_loss:
+                    context = changed.detach()
                 query = self.second_norm(residual)
             else:
                 residual, query = select(first), select(z)
@@ -897,6 +912,13 @@ class Phase2Model(_SharedReader):
         shift = select(delta)
         results = {"base": finish(shift, kv)}
         if swap:
+            if include_no_correction:
+                # A zero state reads as zero on all serial arms. Remove the
+                # query shift at the same site as a transplant, retaining host KV.
+                if not self.serial:
+                    raise ValueError("Correction removal requires a serial arm")
+                results["no_correction"] = finish(
+                    torch.zeros_like(shift), kv, change_residual=self.arm != "A4")
             # Report exactly the visible history that changed. An edit
             # outside the window is a null intervention even when its KV
             # remains present in the uncached training sequence.
@@ -925,9 +947,9 @@ class Phase2Model(_SharedReader):
         return self._run(tokens, positions, num_pages=num_pages, oracle_pages=oracle_pages,
                          soft_routing=soft_routing)[0]["base"]
 
-    def interventions(self, tokens, fork, positions=None):
+    def interventions(self, tokens, fork, positions=None, *, include_no_correction=False):
         """Do each intervention independently on a shared host computation."""
-        return self._run(tokens, positions, fork=fork)[0]
+        return self._run(tokens, positions, fork=fork, include_no_correction=include_no_correction)[0]
 
     def forward_with_intervention(self, tokens, intervention, fork, positions=None):
         results = self.interventions(tokens, fork, positions)

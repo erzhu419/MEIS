@@ -19,7 +19,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from . import triton_scans
-from .core import deadzone_gate, signed_norm
+from .core import deadzone_gate, gdn_write_gate, signed_norm
 from .phase2_benchmark import (
     ALIAS_START, BIND_OPEN, BYTE_START, ID_START, LAGS, LOCAL_TAG_OPEN, LOCAL_WINDOW, MOD_A0,
     MOD_B0, PAGE_SIZE, QUERY_CLOSE, QUERY_OPEN, REGIMES, REL_START, RULE_OPEN, SHORT_CLAUSES,
@@ -65,6 +65,7 @@ def _write_report(path, report):
 # The checkpoint separately pins the numerical runtime and device model.
 _IO_FIELDS = {"shard_out", "reader_cache_dir", "ckpt_dir", "ckpt_every", "resume_from",
               "merge_shards", "merged_out", "expected_seeds", "expected_arms"}
+_PATH_A_DEFAULTS = {"gdn_deadzone": False, "clean_context_va_loss": False}
 
 
 def _local_lr_scale(arguments):
@@ -76,7 +77,7 @@ def _local_lr_scale(arguments):
 
 def _protocol(arguments):
     exclude = _IO_FIELDS | {"device", "arms", "seeds", "prior_4k", "regime"}
-    protocol = {key: value for key, value in arguments.items() if key not in exclude}
+    protocol = _PATH_A_DEFAULTS | {key: value for key, value in arguments.items() if key not in exclude}
     protocol["local_lr_scale"] = _local_lr_scale(arguments)
     return protocol
 
@@ -141,7 +142,19 @@ def lexical_alignment_losses(model, batch, out, projections, *, centered_va=Fals
         def remote_query(x):
             return model.reader.remote_q(model.second_norm(model.first_ffn(x)))
 
-        if centered_va:
+        if model.clean_context_va_loss:
+            if centered_va:
+                raise ValueError("Choose either clean-context or centered VA")
+            # Hold x fixed as in centered VA. Both F_Q calls and the candidate
+            # projection remain differentiable. Keep every [example, query,
+            # clause] combination through the nonlinearity and cross entropy.
+            context = out.query_context
+            if context.size(1) == tokens.size(1):
+                context = context.index_select(1, positions)
+            context = context.unsqueeze(2)
+            direction = remote_query(context + direction[:, None]) - remote_query(context)
+            direction = direction.flatten(1, 2)
+        elif centered_va:
             # Hold the observed query context fixed across all candidate clauses.
             # Both evaluations of F_Q still train the same query transformation.
             context = out.query_context.detach()
@@ -153,8 +166,12 @@ def lexical_alignment_losses(model, batch, out, projections, *, centered_va=Fals
             direction = remote_query(direction)
     scores = (direction @ out.addresses.mT) / math.sqrt(model.width)
     page = matches.long().argmax(-1)
+    va_valid = valid & matches.any(-1)
+    if model.clean_context_va_loss:
+        page = page.repeat(1, positions.numel())
+        va_valid = va_valid.repeat(1, positions.numel())
     ce = F.cross_entropy(scores.transpose(1, 2), page, reduction="none")
-    losses["va"] = _group_mean(ce, valid & matches.any(-1))
+    losses["va"] = _group_mean(ce, va_valid)
     return losses
 
 
@@ -280,6 +297,9 @@ class _TrainingProgress:
             if not source.exists():
                 return
         saved = torch.load(source, map_location="cpu", weights_only=True)
+        if isinstance(saved.get("protocol"), dict):
+            # Pre-Path A checkpoints have neither diagnostic enabled.
+            saved["protocol"] = _PATH_A_DEFAULTS | saved["protocol"]
         if any(k not in saved or saved[k] != v for k, v in self.identity.items()):
             raise ValueError(f"Checkpoint does not match this run or shared reader: {source}")
         step = saved["step"]
@@ -964,6 +984,8 @@ def _gate_protocol_error(runs, arguments, contention, *, rate_only=False):
     for config in [*configs, *runs]:
         if config.get("isolate_local_qkv") or config.get("centered_va_loss"):
             return "Isolated local QKV and centered VA runs are diagnostic only"
+        if config.get("gdn_deadzone") or config.get("clean_context_va_loss"):
+            return "GDN deadzone and clean-context VA runs are diagnostic only"
         if config.get("local_loss_weight", 1.) != 1.:
             return "Gate 2 requires local_loss_weight=1.0, other weights are diagnostic only"
     if contention:
@@ -1163,8 +1185,12 @@ def _final_evaluation(model, args, regime, seed):
     def writes(out, batch):
         if out.event_logits is None:
             return {}
-        gate = (deadzone_gate(out.event_logits, tau=.4, valid_k=valid_k, valid_v=valid_v)
-                if editable else out.event_logits.sigmoid())
+        if editable:
+            gate = deadzone_gate(out.event_logits, tau=.4, valid_k=valid_k, valid_v=valid_v)
+        elif model.arm == "A2":
+            gate = gdn_write_gate(out.event_logits, gdn_deadzone=model.memory.gdn_deadzone)
+        else:
+            gate = out.event_logits.sigmoid()
         mass = gate.mean(-1)
         # Archive headers include the masked archive. Candidate write positions
         # are the second ID components of the raw binding and rule clauses.
@@ -1198,6 +1224,8 @@ def run_arm(args, regime, arm, seed, shared_state=None):
     model = Phase2Model(arm, local_probe=(regime == "residual_contention"),
                         full_admission=args.full_admission, use_read_norm=args.use_read_norm,
                         isolate_local_qkv=getattr(args, "isolate_local_qkv", False),
+                        gdn_deadzone=getattr(args, "gdn_deadzone", False),
+                        clean_context_va_loss=getattr(args, "clean_context_va_loss", False),
                         num_local_prefix_blocks=args.num_local_prefix_blocks).to(args.device)
     if args.reader_warmup != (shared_state is not None):
         raise ValueError("The reader initialization must match the run configuration")
@@ -1238,6 +1266,7 @@ def run_arm(args, regime, arm, seed, shared_state=None):
         "local_lr_scale": _local_lr_scale(vars(args)), "local_loss_weight": args.local_loss_weight,
         "reader_warmup": args.reader_warmup, "calibrate_local": args.calibrate_local,
         "isolate_local_qkv": model.isolate_local_qkv, "centered_va_loss": getattr(args, "centered_va_loss", False),
+        "gdn_deadzone": getattr(args, "gdn_deadzone", False), "clean_context_va_loss": model.clean_context_va_loss,
         "eval_pairs": args.eval_pairs, "seq_len": args.seq_len,
         "data_seeds": seeds,
         "step0_untrained": {"primary": initial}, "training": history,
@@ -1797,8 +1826,13 @@ def parse_args(argv=None):
     parser.add_argument("--local-loss-weight", type=float, default=1.0)
     parser.add_argument("--isolate-local-qkv", action="store_true",
                         help="A3 diagnostic using the clean stream for local Q/K/V only")
-    parser.add_argument("--centered-va-loss", action="store_true",
-                        help="Use query displacement for residual-arm lexical alignment")
+    parser.add_argument("--gdn-deadzone", action="store_true",
+                        help="A2 diagnostic with matched deadzone writes and unchanged GDN decay")
+    va = parser.add_mutually_exclusive_group()
+    va.add_argument("--centered-va-loss", action="store_true",
+                    help="Use query displacement for residual-arm lexical alignment")
+    va.add_argument("--clean-context-va-loss", action="store_true",
+                    help="Use per-query displacement from the pre-residual context")
     parser.add_argument("--lexical-align", action="store_true")
     parser.add_argument("--stratified-event", action="store_true")
     parser.add_argument("--soft-fraction", type=float, help="Fraction of training with soft routing")
@@ -1824,6 +1858,8 @@ def parse_args(argv=None):
     parser.add_argument("--stress-pairs", type=int)
     parser.add_argument("--sweep-pairs", type=int, help="Pairs per offset and lag cell")
     args = parser.parse_args(argv)
+    if (args.gdn_deadzone or args.clean_context_va_loss) and not (args.smoke or args.pilot):
+        parser.error("Path A diagnostics require --smoke or --pilot and cannot be used with --confirm")
     if bool(args.merge_shards) != bool(args.merged_out):
         parser.error("Use --merge-shards together with --merged-out")
     if args.ckpt_every <= 0:
@@ -1877,7 +1913,7 @@ def parse_args(argv=None):
     if args.aux_supervision is None:
         args.aux_supervision = "short_binding" if args.short_learning_check else "route_only"
     path_c = args.aux_supervision == "path_c"
-    args.lexical_align |= path_c or args.centered_va_loss
+    args.lexical_align |= path_c or args.centered_va_loss or args.clean_context_va_loss
     args.stratified_event |= path_c
     args.reader_warmup |= standalone or args.short_learning_check
     if args.soft_fraction is None:
@@ -1899,6 +1935,10 @@ def parse_args(argv=None):
         parser.error("--isolate-local-qkv requires --arms A3")
     if args.centered_va_loss and not set(args.arms).issubset(COMPETITORS):
         parser.error("--centered-va-loss requires residual arms A2, A3 or A7")
+    if args.gdn_deadzone and args.arms != ["A2"]:
+        parser.error("--gdn-deadzone requires --arms A2")
+    if args.clean_context_va_loss and not set(args.arms).issubset(COMPETITORS):
+        parser.error("--clean-context-va-loss requires residual arms A2, A3 or A7")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA requested but unavailable")
     default_seeds = ("0" if args.smoke or control or standalone
@@ -2026,6 +2066,7 @@ def load_prior(args, hardware, *, current=None):
     defaults = {"full_admission": True, "use_read_norm": True, "reader_warmup": False,
                 "local_loss_weight": 1.0, "calibrate_local": False,
                 "isolate_local_qkv": False, "centered_va_loss": False,
+                **_PATH_A_DEFAULTS,
                 "reader_lr_scale": 1.0, "lambda_a": 1., "lexical_align": False,
                 "soft_fraction": 0., "stratified_event": False}
     if (prior["run_type"] != "confirmation" or config["seq_len"] != 4096
@@ -2233,6 +2274,10 @@ def main(argv=None):
             name += "_isolate_local_qkv"
         if args.centered_va_loss:
             name += "_centered_va_loss"
+        if args.gdn_deadzone:
+            name += "_gdn_deadzone"
+        if args.clean_context_va_loss:
+            name += "_clean_context_va_loss"
         if args.stratified_event and args.aux_supervision != "path_c":
             name += "_stratified"
         if args.lexical_align:

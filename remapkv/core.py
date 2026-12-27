@@ -196,6 +196,15 @@ def deadzone_gate(
     return alpha
 
 
+def gdn_write_gate(logits: Tensor, *, gdn_deadzone: bool = False) -> Tensor:
+    """GDN write strength, leaving the raw logits for event supervision.
+
+    A2-DZ matches ReMapKV's threshold and closed-gate subgradient. At beta=0,
+    GDN still decays S_t = a_t S_{t-1}, unlike ReMapKV's bitwise no-op.
+    """
+    return deadzone_gate(logits, tau=0.4) if gdn_deadzone else logits.sigmoid()
+
+
 def _prediction_signals(prediction: Tensor, v: Tensor, eps: float) -> tuple[Tensor, Tensor]:
     return prediction.norm(dim=-1), guarded_directional_innovation(prediction, v, eps)
 

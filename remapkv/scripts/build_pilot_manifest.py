@@ -23,6 +23,7 @@ REGIMES = ("standard_revision", "residual_contention")
 ARMS = ("A0", "A1", "A2", "A3", "A4", "A7")
 DEV_CHECKPOINTS = (500, 1000, 1500, 2000, 2500, 2750, 3000)
 READER_LR_SCALE = .15
+DIAGNOSTICS = ("isolate_local_qkv", "centered_va_loss", "gdn_deadzone", "clean_context_va_loss")
 
 
 def _csv(value):
@@ -72,7 +73,11 @@ def parse_args(argv=None):
     parser.add_argument("--calibrate-local", action=argparse.BooleanOptionalAction, default=None,
                         help="Use C1B (default only for residual_contention)")
     parser.add_argument("--isolate-local-qkv", action="store_true")
-    parser.add_argument("--centered-va-loss", action="store_true")
+    parser.add_argument("--gdn-deadzone", action="store_true", help="Pilot A2 with a deadzone write gate")
+    va = parser.add_mutually_exclusive_group()
+    va.add_argument("--centered-va-loss", action="store_true")
+    va.add_argument("--clean-context-va-loss", action="store_true",
+                    help="Pilot residual arms with per-example clean-context lexical alignment")
     parser.add_argument("--ckpt-every", type=int, default=500)
     parser.add_argument("--ckpt-dir", type=_directory, default=RUNS / "checkpoints")
     parser.add_argument("--result-dir", type=_directory, default=RUNS / "shards")
@@ -112,19 +117,23 @@ def parse_args(argv=None):
         parser.error("Use a positive finite local LR scale")
     if args.calibrate_local and "standard_revision" in args.regimes:
         parser.error("--calibrate-local requires --regime residual_contention")
-    if args.confirm and (args.isolate_local_qkv or args.centered_va_loss):
+    if args.confirm and any(getattr(args, name) for name in DIAGNOSTICS):
         parser.error("Diagnostic controls cannot be used with --confirm")
     if args.confirm and args.placement == "pool":
         parser.error("--confirm requires per-seed placement (cannot use --placement pool)")
     if args.isolate_local_qkv and args.arms != ["A3"]:
         parser.error("--isolate-local-qkv requires --arms A3")
-    if args.centered_va_loss and not set(args.arms) <= {"A2", "A3", "A7"}:
-        parser.error("--centered-va-loss requires residual arms A2, A3 or A7")
+    if args.gdn_deadzone and args.arms != ["A2"]:
+        parser.error("--gdn-deadzone requires --arms A2")
+    if (args.centered_va_loss or args.clean_context_va_loss) and not set(args.arms) <= {"A2", "A3", "A7"}:
+        flag = "--clean-context-va-loss" if args.clean_context_va_loss else "--centered-va-loss"
+        parser.error(f"{flag} requires residual arms A2, A3 or A7")
     return args
 
 
 def jobs(args):
     mode = "confirm" if args.confirm else "pilot"
+    diagnostics = [name for name in DIAGNOSTICS if getattr(args, name)]
     run = f"{mode}_{args.seq_len}_b{args.batch_size}_s{args.steps}_e{args.eval_pairs}"
     schedule = hashlib.sha256(args.dev_checkpoints.encode()).hexdigest()[:12]
     run += f"_stress{args.stress_pairs}_dev{args.dev_pairs}_{schedule}"
@@ -143,10 +152,7 @@ def jobs(args):
             scale = args.local_lr_scale if args.local_lr_scale is not None else (
                 READER_LR_SCALE if joint else 1.)
             condition += f"_{'c1b' if joint else 'c1'}_local_lr{scale!r}"
-        if args.isolate_local_qkv:
-            condition += "_isolate_local_qkv"
-        if args.centered_va_loss:
-            condition += "_centered_va_loss"
+        condition += "".join(f"_{name}" for name in diagnostics)
         for seed in args.seeds:
             for arm in args.arms:
                 key = PurePosixPath(run, condition, f"seed{seed}_{arm}")
@@ -171,13 +177,9 @@ def jobs(args):
                     command.append("--calibrate-local")
                 if args.local_lr_scale is not None:
                     command.extend(["--local-lr-scale", args.local_lr_scale])
-                if args.isolate_local_qkv:
-                    command.append("--isolate-local-qkv")
-                if args.centered_va_loss:
-                    command.append("--centered-va-loss")
+                command.extend("--" + name.replace("_", "-") for name in diagnostics)
                 is_ablation = (
-                    args.isolate_local_qkv
-                    or args.centered_va_loss
+                    bool(diagnostics)
                     or args.local_lr_scale is not None
                     or args.calibrate_local is not None
                     or (contention and args.local_loss_weight != 1.)
