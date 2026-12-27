@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Build Stage 4B Path C jobs for scheduler.py submit-jsonl --trusted --file pilot.jsonl.
+
+Write with --out pilot.jsonl, or pipe stdout to submit-jsonl --trusted --stdin.
+Keep --nodes in the same order for both confirmation lengths. Each seed's
+arms share one node, a verified reader file and matching decode hardware.
+Merge one condition at a time using --merge-shards '.../<condition>/*/shard.json'.
+Supply --prior-4k to the 16K merge.
+"""
+
+import argparse
+import json
+import math
+import shlex
+import sys
+from pathlib import Path, PurePosixPath
+
+
+PACKAGE = PurePosixPath("/home/erzhu419/mine_code/MEIS/remapkv")
+RUNS = PACKAGE / "runs" / "phase2_gate2" / "cluster"
+REGIMES = ("standard_revision", "residual_contention")
+ARMS = ("A0", "A1", "A2", "A3", "A4", "A7")
+
+
+def _csv(value):
+    parts = [v.strip() for v in value.split(",")]
+    if not all(parts) or len(set(parts)) != len(parts):
+        raise argparse.ArgumentTypeError("Provide distinct comma-separated values")
+    return parts
+
+
+def _directory(value):
+    path = PurePosixPath(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise argparse.ArgumentTypeError("Use absolute POSIX paths without '..'")
+    return path
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pilot", action="store_true", help="Three seeds by default")
+    mode.add_argument("--confirm", action="store_true", help="Five seeds by default")
+    parser.add_argument("--out", "--output", type=Path, help="JSONL path (default stdout)")
+    parser.add_argument("--regimes", "--regime", type=_csv, default=REGIMES)
+    parser.add_argument("--arms", type=_csv, default="A0,A2,A3,A4,A7")
+    parser.add_argument("--seeds", type=_csv)
+    parser.add_argument("--nodes", type=_csv, default="jtl110gpu2,jtl110gpu,jtl311linux,local",
+                        help="Assign each seed by seed %% node count")
+    parser.add_argument("--seq-len", type=int, choices=(4096, 16384), default=4096)
+    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--vram", type=int, default=6400, help=(
+        "Per-job MiB reservation. The default exceeds half of a 12 GiB card "
+        "to discourage concurrent latency measurements on the same GPU."))
+    parser.add_argument("--batch-size", type=int,
+                        help="4 for the 4K pilot, 1 for both lengths of paired confirmation")
+    parser.add_argument("--eval-pairs", type=int, default=2048)
+    parser.add_argument("--local-loss-weight", type=float, default=1.)
+    parser.add_argument("--ckpt-every", type=int, default=500)
+    parser.add_argument("--ckpt-dir", type=_directory, default=RUNS / "checkpoints")
+    parser.add_argument("--result-dir", type=_directory, default=RUNS / "shards")
+    parser.add_argument("--local-result-dir", type=_directory, help="Defaults to --result-dir")
+    parser.add_argument("--reader-cache-dir", type=_directory, default=RUNS / "readers")
+    parser.add_argument("--signature", default="MEIS/remapkv", help="Scheduler signature prefix")
+    args = parser.parse_args(argv)
+    if not set(args.arms) <= set(ARMS) or not set(args.regimes) <= set(REGIMES):
+        parser.error(f"Choose arms from {ARMS} and regimes from {REGIMES}")
+    try:
+        args.seeds = list(map(int, args.seeds or range(5 if args.confirm else 3)))
+    except ValueError:
+        parser.error("Seeds must be integers")
+    if min(args.seeds) < 0 or len(set(args.seeds)) != len(args.seeds):
+        parser.error("Choose distinct nonnegative seeds")
+    if args.batch_size is None:
+        args.batch_size = 1 if args.confirm or args.seq_len == 16384 else 4
+    if min(args.batch_size, args.steps, args.ckpt_every, args.vram) < 1:
+        parser.error("Batch size, steps, checkpoint interval and VRAM must be positive")
+    if args.eval_pairs < (2048 if args.confirm else 512):
+        parser.error("Use at least 512 pilot or 2048 confirmation evaluation pairs")
+    if args.local_loss_weight < 0 or not math.isfinite(args.local_loss_weight):
+        parser.error("Use a nonnegative finite local loss weight")
+    return args
+
+
+def jobs(args):
+    mode = "confirm" if args.confirm else "pilot"
+    run = f"{mode}_{args.seq_len}_b{args.batch_size}_s{args.steps}_e{args.eval_pairs}"
+    # Stage just the Python package. Keep rsync --delete away from live runs.
+    excludes = ["runs"]
+    if (args.reader_cache_dir.is_relative_to(PACKAGE)
+            and not args.reader_cache_dir.is_relative_to(PACKAGE / "runs")):
+        cache = args.reader_cache_dir.relative_to(PACKAGE)
+        excludes.extend(str(cache / pattern) for pattern in ("reader_*_seed*", "*.tmp", "*.lock"))
+    weight = repr(args.local_loss_weight).removesuffix(".0")
+    for regime in args.regimes:
+        joint = regime == "residual_contention"
+        condition = f"{regime}_eta{weight}" if joint else regime
+        for seed in args.seeds:
+            for arm in args.arms:
+                key = PurePosixPath(run, condition, f"seed{seed}_{arm}")
+                ckpt = args.ckpt_dir / key
+                result = args.result_dir / key
+                command = [
+                    PACKAGE / "scripts" / "cluster_env.sh", "-m", "remapkv.phase2_experiment",
+                    f"--{mode}", "--device", "cuda", "--regime", regime, "--seeds", seed,
+                    "--arms", arm, "--seq-len", args.seq_len, "--steps", args.steps,
+                    "--batch-size", args.batch_size, "--eval-pairs", args.eval_pairs,
+                    "--aux-supervision", "path_c", "--soft-fraction", 0, "--no-read-norm",
+                    "--lr", .003, "--reader-lr-scale", .15, "--lambda-e", 2,
+                    "--reader-warmup", "--reader-cache-dir", args.reader_cache_dir,
+                    "--ckpt-dir", ckpt, "--ckpt-every", args.ckpt_every,
+                    "--shard-out", result / "shard.json",
+                ]
+                if joint:
+                    command.extend(["--calibrate-local", "--local-loss-weight", args.local_loss_weight])
+                yield {
+                    "project": "MEIS", "description": f"ReMapKV {key}",
+                    "cwd": str(PACKAGE), "cmd": shlex.join(map(str, command)),
+                    "stage_excludes": excludes,
+                    "signature": f"{args.signature}/{run}/{condition}/{arm}",
+                    "require_node": args.nodes[seed % len(args.nodes)],
+                    "ckpt_dir": str(ckpt), "ckpt_glob": "ckpt_*.pt",
+                    "resume_flag": "--resume-from",
+                    "result_dir": str(result),
+                    "local_result_dir": str((args.local_result_dir or args.result_dir) / key),
+                    "progress_total": args.steps, "vram": args.vram,
+                }
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    data = "".join(json.dumps(job) + "\n" for job in jobs(args))
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(data, encoding="utf-8")
+    else:
+        sys.stdout.write(data)
+
+
+if __name__ == "__main__":
+    main()

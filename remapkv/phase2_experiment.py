@@ -1,11 +1,15 @@
 """Paired raw-token Gate 2 experiments. Smoke runs only exercise the protocol."""
 
 import argparse
+import glob
 import json
 import math
+import os
 import statistics
+import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
@@ -14,6 +18,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from . import triton_scans
 from .core import signed_norm
 from .phase2_benchmark import (
     ALIAS_START, BIND_OPEN, BYTE_START, ID_START, LAGS, LOCAL_TAG_OPEN, LOCAL_WINDOW, MOD_A0,
@@ -28,11 +33,41 @@ from .phase2_models import (
 
 PRIMARY = "single_alias_flip"
 COMPETITORS = ("A2", "A3", "A7")
+SERIAL = ("A2", "A3", "A4", "A7")
 TRAIN_MIX = (
     PRIMARY, "quoted_hypothetical_rejected", PRIMARY, "lexical_distractor",
     PRIMARY, "intra_chunk_double_flip", PRIMARY, "global_rule_compatible",
     "object_only", "modality_only_counterfactual",
 )
+
+
+@contextmanager
+def _atomic_file(path):
+    """Publish only complete files, even when multiple workers share a directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+        temp = Path(stream.name)
+    try:
+        yield temp
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _write_report(path, report):
+    with _atomic_file(path) as temp:
+        temp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+
+
+# Host paths and the other scheduled arms can change across a restart.
+# The checkpoint separately pins the numerical runtime and device model.
+_IO_FIELDS = {"shard_out", "reader_cache_dir", "ckpt_dir", "ckpt_every", "resume_from",
+              "merge_shards", "merged_out", "expected_seeds", "expected_arms"}
+
+
+def _protocol(arguments):
+    exclude = _IO_FIELDS | {"device", "arms", "seeds", "prior_4k", "regime"}
+    return {key: value for key, value in arguments.items() if key not in exclude}
 
 
 def _group_mean(loss, *masks):
@@ -183,10 +218,114 @@ _WARM_READER_PREFIXES = (
 _WARM_LOCAL_PREFIXES = ("reader.local.", "local_head.")
 
 
-def train(model, args, regime, seed, *, on_step=None):
-    model.train()
-    reader_lr_scale = getattr(args, "reader_lr_scale", 1.0)
+class _TrainingProgress:
+    """Checkpoint after the optimizer and scheduler have completed the same step."""
+
+    def __init__(self, args, regime, arm, seed, data_seed, reader_hash=None, *, start=None):
+        self.start = time.perf_counter() if start is None else start
+        self.seed = seed
+        self.args = args
+        self.initial_metrics = None
+        self.peak_mb = 0.
+        self.checkpoint = None
+        device_type = torch.device(args.device).type
+        self.identity = dict(regime=regime, arm=arm, seed=seed, training_seed=data_seed,
+                             shared_reader_sha256=reader_hash, protocol=_protocol(vars(args)),
+                             slice_schedule=TRAIN_MIX, device_type=device_type,
+                             hardware=torch.cuda.get_device_name(args.device) if device_type == "cuda" else "cpu",
+                             torch_version=str(torch.__version__),
+                             triton_version=getattr(triton_scans.triton, "__version__", None),
+                             triton_disabled=os.environ.get("REMAPKV_DISABLE_TRITON") == "1")
+        name = f"ckpt_{regime}_{arm}_seed{seed}.pt"
+        self.path = Path(args.ckpt_dir) / name if getattr(args, "ckpt_dir", None) else None
+        if not getattr(args, "resume_from", None):
+            return
+        source = Path(args.resume_from)
+        if source.is_dir() or (self.path and source == self.path.parent):
+            source = source / name
+            # A directory may cover many arms, some of which have not started.
+            if not source.exists():
+                return
+        saved = torch.load(source, map_location="cpu", weights_only=True)
+        if any(k not in saved or saved[k] != v for k, v in self.identity.items()):
+            raise ValueError(f"Checkpoint does not match this run or shared reader: {source}")
+        step = saved["step"]
+        if (not 0 < step <= args.steps or step != len(saved["history"])
+                or saved["history"][-1]["step"] != step
+                or saved["scheduler_state"]["last_epoch"] != step):
+            raise ValueError(f"Inconsistent checkpoint step: {source}")
+        self.checkpoint = saved
+        self.initial_metrics = saved["initial_metrics"]
+        self.peak_mb = saved["peak_vram_mb"]
+        self.start -= saved["elapsed_seconds"]
+
+    def restore(self, model, optimizer, schedule):
+        saved, self.checkpoint = self.checkpoint, None
+        if saved is None:
+            return []
+        model.load_state_dict(saved["model_state"])
+        optimizer.load_state_dict(saved["optimizer_state"])
+        schedule.load_state_dict(saved["scheduler_state"])
+        # In graph mode AdamW distinguishes an existing zero gradient from
+        # None. Recreate the warm gradient buffers before recapturing.
+        if _use_cuda_graph(self.args):
+            buffers = set(saved["grad_buffers"])
+            for name, param in model.named_parameters():
+                param.grad = torch.zeros_like(param) if name in buffers else None
+        torch.set_rng_state(saved["torch_rng_state"])
+        if self.args.device.startswith("cuda"):
+            torch.cuda.set_rng_state(saved["cuda_rng_state"], self.args.device)
+        return saved["history"]
+
+    def save(self, model, optimizer, schedule, history):
+        step = len(history)
+        if self.path is None or (step % self.args.ckpt_every and step != self.args.steps):
+            return
+        device = self.args.device
+        if device.startswith("cuda"):
+            self.peak_mb = max(self.peak_mb, torch.cuda.max_memory_allocated(device) / 2**20)
+        state = {
+            **self.identity, "step": step, "history": history, "initial_metrics": self.initial_metrics,
+            "model_state": model.state_dict(), "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": schedule.state_dict(), "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state(device) if device.startswith("cuda") else None,
+            "grad_buffers": [name for name, p in model.named_parameters() if p.grad is not None],
+            "elapsed_seconds": time.perf_counter() - self.start,
+            "peak_vram_mb": self.peak_mb,
+        }
+        with _atomic_file(self.path) as temp:
+            torch.save(state, temp)
+
+
+def _train_backward(model, args, optimizer, batch, *, capture, soft, diagnostics=None):
     local_loss_weight = getattr(args, "local_loss_weight", 1.0)
+    lexical = args.lexical_align and model.memory is not None
+    # Both query counts and eager diagnostics share the grad addresses
+    # populated by warmup. Capture the in-place zeros as part of each graph.
+    optimizer.zero_grad(set_to_none=not capture)
+    observed = []
+    hook = (model.memory.qkv.register_forward_hook(
+        lambda module, inputs, output: observed.append(output)
+    ) if lexical else nullcontext())
+    with hook:
+        prediction = model(batch.tokens, positions=batch.query_positions, soft_routing=soft)
+    terms = loss_terms(prediction, batch, args.aux_supervision,
+                       stratified_event=args.stratified_event, local_loss_weight=local_loss_weight)
+    total = terms["task"] + args.lambda_r * terms["route"]
+    if "event" in terms:
+        total = total + args.lambda_e * terms["event"]
+    if lexical:
+        alignment = lexical_alignment_losses(model, batch, prediction, observed[0])
+        terms.update(alignment)
+        total = total + args.lambda_a * sum(alignment.values())
+    if diagnostics is not None:
+        diagnostics["gradient_cosines"] = _gradient_cosines(model, terms)
+    total.backward()
+    return total.detach(), {k: v.detach() for k, v in terms.items()}
+
+
+def _train_optimizer(model, args):
+    reader_lr_scale = getattr(args, "reader_lr_scale", 1.0)
     if reader_lr_scale != 1.0:
         protected = _WARM_READER_PREFIXES
         if getattr(args, "calibrate_local", False):
@@ -201,6 +340,15 @@ def train(model, args, regime, seed, *, on_step=None):
     else:
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01,
                                       fused=args.device.startswith("cuda"))
+    return optimizer
+
+
+def train(model, args, regime, seed, *, on_step=None, progress=None):
+    if progress is None:
+        run_seed = args.seeds[0] if len(getattr(args, "seeds", ())) == 1 else getattr(args, "seed", seed)
+        progress = _TrainingProgress(args, regime, model.arm, run_seed, seed)
+    model.train()
+    optimizer = _train_optimizer(model, args)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.steps)
     capture = _use_cuda_graph(args) and args.batch_size <= 4 and args.steps >= 10
     graphs = {}
@@ -213,35 +361,14 @@ def train(model, args, regime, seed, *, on_step=None):
         labels.append("local_values")
     if args.aux_supervision in ("route_plus_event", "path_c") and model.memory is not None:
         labels.append("event_labels")
-    lexical = args.lexical_align and model.memory is not None
     soft_steps = int(args.steps * args.soft_fraction)
 
     def backward(batch, diagnostics=None):
-        # Both query counts and eager diagnostics share the grad addresses
-        # populated by warmup. Capture the in-place zeros as part of each graph.
-        optimizer.zero_grad(set_to_none=not capture)
-        observed = []
-        hook = (model.memory.qkv.register_forward_hook(
-            lambda module, inputs, output: observed.append(output)
-        ) if lexical else nullcontext())
-        with hook:
-            prediction = model(batch.tokens, positions=batch.query_positions, soft_routing=soft)
-        terms = loss_terms(prediction, batch, args.aux_supervision,
-                           stratified_event=args.stratified_event, local_loss_weight=local_loss_weight)
-        total = terms["task"] + args.lambda_r * terms["route"]
-        if "event" in terms:
-            total = total + args.lambda_e * terms["event"]
-        if lexical:
-            alignment = lexical_alignment_losses(model, batch, prediction, observed[0])
-            terms.update(alignment)
-            total = total + args.lambda_a * sum(alignment.values())
-        if diagnostics is not None:
-            diagnostics["gradient_cosines"] = _gradient_cosines(model, terms)
-        total.backward()
-        return total.detach(), {k: v.detach() for k, v in terms.items()}
+        return _train_backward(model, args, optimizer, batch, capture=capture, soft=soft,
+                               diagnostics=diagnostics)
 
-    history = []
-    for step in range(args.steps):
+    history = progress.restore(model, optimizer, schedule)
+    for step in range(len(history), args.steps):
         condition = TRAIN_MIX[step % len(TRAIN_MIX)]
         alternate = ("ABA", "ABC")[(step // len(TRAIN_MIX)) % 2]
         batch = generate_batch(args.batch_size, seq_len=args.seq_len, regime=regime,
@@ -269,6 +396,14 @@ def train(model, args, regime, seed, *, on_step=None):
         history.append({**record, "loss": total.item(), "gradient_norm": norm.item(),
                         "terms": {key: v.item() for key, v in terms.items()}})
         del total, terms
+        if (step + 1) % 50 == 0 or step + 1 == args.steps:
+            # The scheduler's structured reader uses step/total. Its text
+            # parser also needs a literal "step N/M" within the same line.
+            row = dict(step=step + 1, total=args.steps, fraction=(step + 1) / args.steps,
+                       progress=f"step {step + 1}/{args.steps}", arm=model.arm, seed=progress.seed,
+                       loss=history[-1]["loss"], elapsed_seconds=time.perf_counter() - progress.start)
+            print("SCHEDULEURM_PROGRESS", json.dumps(row, allow_nan=False), flush=True)
+        progress.save(model, optimizer, schedule, history)
         if on_step is not None:
             on_step(step + 1, model)
             if not model.training:
@@ -424,6 +559,26 @@ def _aggregate(rows, *, retain_pairs=False, stage4b=False):
     return result
 
 
+_EVAL_CACHE_SIZE = 32
+
+
+@lru_cache(maxsize=_EVAL_CACHE_SIZE)
+def _cached_eval_batch(size, options):
+    return generate_batch(size, device="cpu", **dict(options))
+
+
+def _eval_batch(size, *, device, cache=True, **options):
+    if not cache or os.environ.get("REMAPKV_EVAL_CACHE") == "0":
+        return generate_batch(size, device=device, **options)
+    batch = _cached_eval_batch(size, tuple(sorted(options.items())))
+    # _BatchGraph overwrites its static batch on replay. Never alias that
+    # storage to a cached tensor, including during CPU-only evaluations.
+    return replace(batch, **{
+        name: value.to(device, non_blocking=True, copy=True)
+        for name, value in vars(batch).items() if isinstance(value, Tensor)
+    })
+
+
 @torch.inference_mode()
 def evaluate(model, args, regime, seed, pairs, condition=PRIMARY, *, swaps=False,
              oracle=False, retain_pairs=False, _sweep_graph=None, stage4b=False, extra_metrics=None,
@@ -454,8 +609,11 @@ def evaluate(model, args, regime, seed, pairs, condition=PRIMARY, *, swaps=False
 
     for start in range(0, pairs, args.eval_batch_size):
         size = min(args.eval_batch_size, pairs - start)
-        batch = generate_batch(size, seq_len=args.seq_len, regime=regime, seed=seed + start,
-                               slice_name=condition, device=args.device, **episode_options)
+        # Bypass admission for long sequential tails. Otherwise a second
+        # pass over a panel larger than the LRU evicts every potential hit.
+        batch = _eval_batch(size, seq_len=args.seq_len, regime=regime, seed=seed + start,
+                            slice_name=condition, device=args.device, **episode_options,
+                            cache=start < _EVAL_CACHE_SIZE * args.eval_batch_size)
         if graph is not None and size == args.eval_batch_size:
             outputs, observed = graph.run(forward, batch)
         else:
@@ -596,6 +754,57 @@ def _summary(values):
     return {"mean": mean, "ci95": interval}
 
 
+def _rate_only(run):
+    """Historical statistical summaries have neither trial records nor training history."""
+    trial_fields = {"pair_count", "paired_outcomes", "paired_page_hits", "paired_copy_hits",
+                    "conditional_copy_given_paired_pages"}
+    return ("training" not in run and "seq_len" not in run
+            and trial_fields.isdisjoint(run["trained"]["primary"]))
+
+
+def _validate_primary(run, eval_pairs, *, check_marginals=False):
+    """Reconstruct each primary count and rate from 2 * page_hit + exact_copy."""
+    primary = run.get("trained", {}).get("primary", {})
+    n = primary.get("pair_count")
+    outcomes = primary.get("paired_outcomes")
+    if (type(n) is not int or n <= 0 or (eval_pairs is not None and n != eval_pairs)
+            or n != run.get("eval_pairs", n)
+            or not isinstance(outcomes, str) or len(outcomes) != n or not set(outcomes) <= set("0123")):
+        raise ValueError("Invalid primary pair_count or paired_outcomes")
+    joint = outcomes.count("3")
+    hits = joint + outcomes.count("2")
+    copies = joint + outcomes.count("1")
+    # paired_copy_hits counts joint successes. A correct copy without a
+    # page hit (digit 1) still contributes to marginal copy accuracy.
+    counts = {"paired_page_hits": hits, "paired_copy_hits": joint}
+    for key, expected in counts.items():
+        if type(primary.get(key)) is not int or primary[key] != expected:
+            raise ValueError(f"Inconsistent primary {key}")
+    rates = {"paired_both_correct": copies / n, "paired_pages_both_correct": hits / n,
+             "conditional_copy_given_paired_pages": joint / hits if hits else None}
+    for key, expected in rates.items():
+        value = primary.get(key)
+        if expected is None:
+            valid = key in primary and value is None
+        else:
+            valid = type(value) in (int, float) and math.isclose(value, expected, rel_tol=0., abs_tol=1e-12)
+        if not valid:
+            raise ValueError(f"Inconsistent primary {key}")
+    if check_marginals:
+        if "unrelated_control_accuracy" in primary and "unrelated_revision_accuracy" in primary:
+            expected_deg = 100. * (primary["unrelated_control_accuracy"] - primary["unrelated_revision_accuracy"])
+            deg = primary.get("unrelated_degradation_pp")
+            if type(deg) not in (int, float) or not math.isclose(deg, expected_deg, rel_tol=0., abs_tol=1e-9):
+                raise ValueError("Inconsistent primary unrelated_degradation_pp")
+        for pair_key, marginals in (("paired_both_correct", ("control_payload_accuracy", "payload_exact_accuracy")),
+                                    ("paired_pages_both_correct", ("control_page_accuracy", "target_page_accuracy"))):
+            for mkey in marginals:
+                if mkey in primary:
+                    mval = primary[mkey]
+                    if type(mval) not in (int, float) or not (0. <= mval <= 1.) or primary[pair_key] > mval + 1e-12:
+                        raise ValueError(f"Inconsistent primary {pair_key} vs {mkey}")
+
+
 def _copy_metrics(groups, seeds):
     """Pool paired counts across seeds and intersect hits on identical primary trials."""
     primary = {arm: [rows[s]["trained"]["primary"] for s in seeds]
@@ -647,8 +856,12 @@ def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
     Each route must beat all three baselines. The highest mean accuracy is
     identified for reporting only, never used for post-hoc baseline selection.
     """
+    runs = list(runs)
+    rate_only = all(_rate_only(run) for run in runs)
     groups = {arm: {} for arm in (*COMPETITORS, "A4")}
     for run in runs:
+        if not rate_only:
+            _validate_primary(run, eval_pairs)
         if run["arm"] in groups:
             group = groups[run["arm"]]
             if run["seed"] in group:
@@ -774,6 +987,15 @@ def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
     return report
 
 
+def _data_seeds(seed, seq_len, confirm):
+    """Use identical trials across arms and disjoint primary panels by protocol."""
+    base = (seed + 1) * 100_000_000
+    validation = base + 10_000_000
+    if confirm:
+        validation = base + (50_000_000 if seq_len == 4096 else 60_000_000)
+    return {"training": base, "primary": validation, "stress": base + 20_000_000}
+
+
 def run_arm(args, regime, arm, seed, shared_state=None):
     torch.manual_seed(seed)
     start = time.perf_counter()
@@ -787,16 +1009,15 @@ def run_arm(args, regime, arm, seed, shared_state=None):
         raise ValueError("The reader initialization must match the run configuration")
     digest = load_shared_reader_state_dict(model, shared_state) if shared_state is not None else None
     profile = model.resource_profile(args.seq_len, args.seq_len // 32)
-    # Training, validation and stress use disjoint ranges and identical schedules
-    # across arms. Regenerate the same validation set at both checkpoints.
-    base = (seed + 1) * 100_000_000
-    validation, stress = base + 10_000_000, base + 20_000_000
-    if args.confirm:
-        validation = base + (50_000_000 if args.seq_len == 4096 else 60_000_000)
-    initial, _ = evaluate(model, args, regime, validation, args.eval_pairs)
-    history = train(model, args, regime, base)
+    seeds = _data_seeds(seed, args.seq_len, args.confirm)
+    base, validation, stress = seeds["training"], seeds["primary"], seeds["stress"]
+    progress = _TrainingProgress(args, regime, arm, seed, base, digest, start=start)
+    if progress.initial_metrics is None:
+        progress.initial_metrics, _ = evaluate(model, args, regime, validation, args.eval_pairs)
+    initial = progress.initial_metrics
+    history = train(model, args, regime, base, progress=progress)
     final, swaps = evaluate(model, args, regime, validation, args.eval_pairs, swaps=True,
-                            retain_pairs=model.serial)
+                            retain_pairs=True)
     controls = intervention_controls(model, args, regime, base + 40_000_000)
     suites = stress_suite(model, args, regime, stress)
     if args.eval_mode_s and arm in ("A3", "A4"):
@@ -812,17 +1033,17 @@ def run_arm(args, regime, arm, seed, shared_state=None):
                            condition, double_flip=path)[0] for path in ("ABA", "ABC")
         }
         del sequential
-    peak = torch.cuda.max_memory_allocated(args.device) / 2**20 if gpu else None
+    peak = max(progress.peak_mb, torch.cuda.max_memory_allocated(args.device) / 2**20) if gpu else None
     decode = profile_decode(model, args, regime)
     result = {
         "arm": arm, "seed": seed, "regime": regime, "resource_profile": profile,
         "shared_reader_sha256": digest,
         "eval_pairs": args.eval_pairs, "seq_len": args.seq_len,
-        "data_seeds": {"training": base, "primary": validation, "stress": stress},
+        "data_seeds": seeds,
         "step0_untrained": {"primary": initial}, "training": history,
         "trained": {"primary": final, "interventions": swaps, "stress": suites,
                     "intervention_controls": controls},
-        "decode": decode, "train_eval_peak_vram_mb": peak, "seconds": time.perf_counter() - start,
+        "decode": decode, "train_eval_peak_vram_mb": peak, "seconds": time.perf_counter() - progress.start,
     }
     print(f"{regime} {arm} seed={seed} {result['seconds']:.2f}s "
           f"page={initial['target_page_accuracy']:.2%}->{final['target_page_accuracy']:.2%} "
@@ -908,6 +1129,7 @@ def standalone_reader_warmup(device, seed, *, steps=240, archives_per_batch=16,
 
 
 _JOINT_STEPS = 2400
+_TRANSFER_ARMS = ("A0", *SERIAL)
 
 
 def _local_examples(count, seed, device):
@@ -933,7 +1155,7 @@ def _transfer_checks(state, batch, copy_tokens, labels, seed, perturbation_scale
     def perturb(module, args, q):
         return q + StandaloneCopyReader._perturbation(q, perturbation_scale)
 
-    for arm in ("A0", "A2", "A3", "A4", "A7"):
+    for arm in _TRANSFER_ARMS:
         torch.manual_seed(seed)
         model = Phase2Model(arm, local_probe=True, use_read_norm=False).to(device).eval()
         digest = load_shared_reader_state_dict(model, state)
@@ -1066,6 +1288,63 @@ def _checked_reader(device, seed, *, calibrate_local=False, **options):
             raise SystemExit("Stage C1B requires 99.5% remote and 90% local in both worlds. HOLD.")
         raise SystemExit("Stage C1 held-out exact copying below 99.5%. Gate 2 remains on hold.")
     return state, report
+
+
+def _valid_reader_check(check, joint, *, steps=None, archives_per_batch=16,
+                        held_out_examples=256, lr=.004, perturbation_scale=1.):
+    """Use the same C1/C1B requirements for caches, shards and prior ledgers."""
+    steps = steps if steps is not None else (_JOINT_STEPS if joint else 240)
+    if joint:
+        transfer = check.get("step0_transfer")
+        if not isinstance(transfer, dict):
+            return False
+        for arm in _TRANSFER_ARMS:
+            row = transfer.get(arm)
+            if not isinstance(row, dict) or row.get("shared_reader_sha256") != check.get("shared_reader_sha256"):
+                return False
+            exact = row.get("remote_copy_exact")
+            if type(exact) not in (int, float) or not .995 <= exact <= 1.:
+                return False
+    return (check.get("passed") is True and check.get("payload_exact_accuracy", 0) >= .995
+            and check.get("held_out_examples") == held_out_examples
+            and check.get("perturbation_scale") == perturbation_scale
+            and check.get("steps") == steps and check.get("lr", .004) == lr
+            and check.get("archives_per_batch") == archives_per_batch
+            and bool(check.get("shared_reader_sha256"))
+            and (not joint or (type(check.get("remote_copy_exact")) in (int, float)
+                               and math.isclose(check["remote_copy_exact"], check["payload_exact_accuracy"],
+                                                rel_tol=0., abs_tol=1e-12)
+                               and check.get("local_control_accuracy", 0) >= .90
+                               and check.get("local_revision_accuracy", 0) >= .90
+                               and check.get("local_eval_pairs") == held_out_examples
+                               and check.get("local_eval_seq_len") == 4096)))
+
+
+def _cached_reader(device, seed, cache_dir, *, calibrate_local=False, **options):
+    if not cache_dir:
+        return _checked_reader(device, seed, calibrate_local=calibrate_local, **options)
+    import fcntl
+
+    kind = "joint" if calibrate_local else "copy"
+    path = Path(cache_dir) / f"reader_{kind}_seed{seed}.pt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock on a stable inode, separate from the atomically replaced file.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cached = path.exists()
+        if cached:
+            state, check = torch.load(path, map_location="cpu", weights_only=True)
+        else:
+            state, check = _checked_reader(device, seed, calibrate_local=calibrate_local, **options)
+        if (check.get("seed") != seed or not _valid_reader_check(check, calibrate_local, **options)
+                or shared_reader_sha256(state) != check["shared_reader_sha256"]):
+            raise ValueError(f"Reader checkpoint failed protocol or SHA-256 verification: {path}")
+        if cached:
+            print(json.dumps(check, allow_nan=False), flush=True)
+        else:
+            with _atomic_file(path) as temp:
+                torch.save((state, check), temp)
+        return state, check
 
 
 def oracle_copy_check(args, arm, seed, *, steps, archives):
@@ -1243,7 +1522,7 @@ def learning_controls(args, directory, hardware):
     oracle = args.oracle_copy_check
     kind = "oracle_copy_check" if oracle else "short_learning_check"
     path = directory / f"{kind}_{args.seq_len}_{'-'.join(args.arms)}.json"
-    report = {"run_type": kind, "arguments": vars(args), "hardware": hardware,
+    report = {"run_type": kind, "arguments": _ledger_arguments(args), "hardware": hardware,
               "torch_version": torch.__version__, "gate2": {"status": "HOLD"},
               "oracle_copy": [], "reader_warmups": [], "runs": [], "complete": False}
     if not oracle:
@@ -1263,7 +1542,7 @@ def learning_controls(args, directory, hardware):
                 print(f"{arm} held-out oracle {check['evaluation']['payload_exact_accuracy']:.2%}",
                       flush=True)
         else:
-            common, check = _checked_reader(args.device, seed)
+            common, check = _cached_reader(args.device, seed, args.reader_cache_dir)
             report["reader_warmups"].append(check)
             for arm in args.arms:
                 result = short_learning_check(args, arm, seed, common)
@@ -1291,6 +1570,15 @@ def parse_args(argv=None):
                       help="Check Stage C1 copying on fresh perturbed queries and print JSON")
     mode.add_argument("--standalone-joint-check", action="store_true",
                       help="Check Stage C1B copying, local accuracy and step-zero transfer")
+    mode.add_argument("--merge-shards", help="Quoted glob, directory or path of completed shard JSONs")
+    parser.add_argument("--merged-out", help="Output path for the reconstructed Gate 2 ledger")
+    parser.add_argument("--expected-seeds", help="Exact comma-separated training seeds for a complete merge")
+    parser.add_argument("--expected-arms", help="Exact comma-separated arm names for a complete merge")
+    parser.add_argument("--shard-out", help="Write one regime's selected seeds and arms here")
+    parser.add_argument("--reader-cache-dir", help="Share verified C1/C1B weights by seed")
+    parser.add_argument("--ckpt-dir", help="Save training checkpoints by regime, arm and seed")
+    parser.add_argument("--ckpt-every", type=int, default=500, help="Steps between saves (default 500)")
+    parser.add_argument("--resume-from", help="Checkpoint file, or directory of per-run checkpoints")
     parser.add_argument("--prior-4k", help="Completed matching 4K confirmation JSON for a 16K decision")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--no-cuda-graph", action="store_true",
@@ -1328,6 +1616,29 @@ def parse_args(argv=None):
     parser.add_argument("--stress-pairs", type=int)
     parser.add_argument("--sweep-pairs", type=int, help="Pairs per offset and lag cell")
     args = parser.parse_args(argv)
+    if bool(args.merge_shards) != bool(args.merged_out):
+        parser.error("Use --merge-shards together with --merged-out")
+    if args.ckpt_every <= 0:
+        parser.error("--ckpt-every must be positive")
+    if (args.shard_out or args.ckpt_dir or args.resume_from) and not (
+            args.smoke or args.pilot or args.confirm):
+        parser.error("Sharding and training checkpoints require --smoke, --pilot or --confirm")
+    if args.merge_shards:
+        if args.expected_seeds is not None:
+            try:
+                args.expected_seeds = [int(s) for s in args.expected_seeds.split(",")]
+            except ValueError:
+                parser.error("Expected seeds must be integers")
+            if min(args.expected_seeds) < 0 or len(args.expected_seeds) != len(set(args.expected_seeds)):
+                parser.error("Use distinct nonnegative expected seeds")
+        if args.expected_arms is not None:
+            args.expected_arms = [a.strip() for a in args.expected_arms.split(",")]
+            if (len(set(args.expected_arms)) != len(args.expected_arms)
+                    or not set(args.expected_arms).issubset(ARMS)):
+                parser.error(f"Choose distinct expected arms from {','.join(ARMS)}")
+        return args
+    if args.expected_seeds is not None or args.expected_arms is not None:
+        parser.error("Use --expected-seeds and --expected-arms with --merge-shards")
     control = args.oracle_copy_check or args.short_learning_check
     standalone = args.standalone_reader_check or args.standalone_joint_check
     if standalone:
@@ -1348,6 +1659,10 @@ def parse_args(argv=None):
         if args.regime == "standard_revision":
             parser.error("Stage C1B requires a local probe")
         args.regime = "residual_contention"
+    if args.shard_out and not args.regime:
+        if not args.smoke:
+            parser.error("Choose one --regime for --shard-out")
+        args.regime = REGIMES[0]
     if args.aux_supervision is None:
         args.aux_supervision = "short_binding" if args.short_learning_check else "route_only"
     path_c = args.aux_supervision == "path_c"
@@ -1362,9 +1677,8 @@ def parse_args(argv=None):
         parser.error("Lexical weight must be finite and nonnegative")
     if (args.aux_supervision == "short_binding") != args.short_learning_check:
         parser.error("short_binding supervision is exclusive to --short-learning-check")
-    serial = ("A2", "A3", "A4", "A7")
     if args.arms is None:
-        args.arms = "A4" if args.oracle_copy_check else ",".join(serial if control else ARMS)
+        args.arms = "A4" if args.oracle_copy_check else ",".join(SERIAL if control else ARMS)
     args.arms = [a.strip() for a in args.arms.split(",")]
     if len(set(args.arms)) != len(args.arms) or not set(args.arms).issubset(ARMS):
         parser.error(f"Choose distinct arms from {','.join(ARMS)}")
@@ -1394,25 +1708,94 @@ def parse_args(argv=None):
            args.sweep_pairs, args.lr, args.reader_lr_scale, args.lambda_r, args.lambda_e) <= 0:
         parser.error("Counts, rates and loss weights must be positive")
     if args.pilot and (args.seq_len not in (4096, 16384) or args.eval_pairs < 512
-                       or len(args.seeds) < 3):
+                       or (not args.shard_out and len(args.seeds) < 3)):
         parser.error("Pilot needs 4K or 16K, at least 512 evaluation pairs and three seeds")
     if args.confirm and (args.seq_len not in (4096, 16384) or args.eval_pairs < 2048
-                         or len(args.seeds) < 5 or not set(serial).issubset(args.arms)):
+                         or (not args.shard_out and
+                             (len(args.seeds) < 5 or not set(SERIAL).issubset(args.arms)))):
         parser.error("Confirmation requires 4K or 16K, 2048+ pairs, five seeds and all serial arms")
     if args.prior_4k and (not args.confirm or args.seq_len != 16384 or not args.regime):
         parser.error("Use --prior-4k with --confirm --seq-len 16384 and the matching --regime")
     if control and (args.seq_len not in range(512, 1025, 32) or args.num_local_prefix_blocks
                     or args.regime == REGIMES[1] or args.aux_supervision in ("route_plus_event", "path_c")
-                    or not set(args.arms).issubset(serial)):
+                    or not set(args.arms).issubset(SERIAL)):
         parser.error("Use 512–1024 tokens, serial arms and two blocks for standard learning controls")
     return args
 
 
-def load_prior(args, hardware):
-    """Recompute the 4K result from its individual runs, ignoring any saved verdict."""
+def _reader_hashes(report):
+    checks = report.get("reader_warmups", [])
+    seeds = {run["seed"] for run in report["runs"]}
+    args = report["arguments"]
+    if args.get("calibrate_local") and (not args.get("reader_warmup")
+                                        or report.get("regime") != "residual_contention"):
+        raise ValueError("Stage C1B calibration requires reader_warmup and residual_contention")
+    hashes = {check["seed"]: check["shared_reader_sha256"] for check in checks}
+    if (len(checks) != len(hashes)
+            or set(hashes) != (seeds if args.get("reader_warmup") else set())
+            or any(not _valid_reader_check(check, args.get("calibrate_local")) for check in checks)
+            or any(run.get("shared_reader_sha256") != hashes.get(run["seed"])
+                   for run in report["runs"])):
+        raise ValueError("Ledger lacks matching Stage C1 checkpoints or reader hashes")
+    return hashes
+
+
+def _per_seed(value, seed):
+    # Legacy ledgers identify one machine. Heterogeneous clusters can use
+    # different accelerators across seeds, but must pair arms on the same one.
+    if isinstance(value, dict):
+        value = value.get(str(seed))
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Missing placement for seed {seed}")
+    return value
+
+
+def _ledger_metadata(seq_len):
+    return {
+        "torch_version": torch.__version__, "dtype": "float32",
+        "architecture": {"d_model": 128, "n_heads": 4, "ffn_hidden": 256,
+                         "page_size": 16, "chunk_size": 16, "local_window": 128,
+                         "remote_pages": 1, "num_pages": seq_len // 32},
+        "optimizer": {"name": "AdamW", "weight_decay": 0.01, "schedule": "cosine",
+                      "gradient_clip": 1.0, "slice_schedule": list(TRAIN_MIX)},
+        "conventions": {
+            "accuracy": "Gate 2 requires exact 32-bit matches in both worlds on the same pair",
+            "paired_outcomes": "One digit per primary pair, 2 times paired page hit plus paired exact copy",
+            "conditional_copy_given_paired_pages": "Pooled joint successes divided by paired page hits, null without hits",
+            "common_hit_copy_accuracy": "Paired exact copy on the intersection of A2, A3, A4 and A7 page hits",
+            "KL": "control || revision and host || intervention, in nats",
+            "stale": "Only changed targets count. Null when no stale page exists.",
+            "key_geometry": "Per-head eigenspectrum entropy rank and pairwise cosine >= 0.9 among eight initial writes",
+            "intervention_input_l2_diff": "Mean per-host target L2 over the actual replaced state, visible historical KV or correction",
+            "offset_and_lag_sweep": "Offset of second record component, lag in tokens between BIND_CLOSE and QUERY_OPEN. Smoke samples two cells.",
+            "reads": "Logical FP32 model and cache reads averaged over one chunk, excluding temporary activations and hardware rereads",
+            "memory": "Peak PyTorch allocated bytes divided by 2**20",
+        },
+    }
+
+
+def load_prior(args, hardware, *, current=None):
+    """Recompute 4K evidence against the 16K protocol, ignoring any saved verdict."""
     if not args.prior_4k:
         return None
     prior = json.loads(Path(args.prior_4k).read_text())
+    # Older analysis callers can inspect rate-only summaries. They cannot
+    # supply confirmation evidence. Both CLI paths always pass current.
+    summary_only = (current is None and bool(prior.get("runs"))
+                    and prior.keys() <= {"run_type", "regime", "hardware", "arguments", "runs", "reader_warmups"}
+                    and all(_rate_only(run) for run in prior["runs"]))
+    if not summary_only:
+        if prior.get("complete") is not True:
+            raise ValueError("Prior ledger lacks a true completion marker")
+        _validate_shard(prior)
+        if current is None:
+            current = _ledger_metadata(args.seq_len)
+        # Both ledgers validate their length-dependent page counts.
+        if (prior["architecture"] != {**current["architecture"], "num_pages": 4096 // 32}
+                or any(prior[key] != current[key] for key in ("optimizer", "dtype", "conventions"))
+                or any(_per_seed(prior["torch_version"], s) != _per_seed(current["torch_version"], s)
+                       for s in args.seeds)):
+            raise ValueError("Prior 4K ledger has incompatible metadata or torch_version")
     config = prior["arguments"]
     fields = ("steps", "aux_supervision", "batch_size", "num_local_prefix_blocks",
               "lr", "lambda_r", "lambda_e")
@@ -1421,36 +1804,153 @@ def load_prior(args, hardware):
                 "reader_lr_scale": 1.0, "lambda_a": 1., "lexical_align": False,
                 "soft_fraction": 0., "stratified_event": False}
     if (prior["run_type"] != "confirmation" or config["seq_len"] != 4096
-            or prior["hardware"] != hardware or prior["regime"] != args.regime
+            or prior["regime"] != args.regime or set(config["seeds"]) != set(args.seeds)
+            or {run["seed"] for run in prior["runs"]} != set(args.seeds)
+            or any(_per_seed(prior["hardware"], s) != _per_seed(hardware, s) for s in args.seeds)
             or any(config[k] != getattr(args, k) for k in fields)
             or any(config.get(k, default) != getattr(args, k, default)
                    for k, default in defaults.items())):
         raise ValueError("Prior ledger is not a matching 4K confirmation")
     report = gate2(prior["runs"], seq_len=4096, eval_pairs=config["eval_pairs"])
+    if summary_only:
+        report.update(status="HOLD", eligible_at_length=False, reason="Unverified legacy rates only")
+    elif not report.get("eligible_at_length"):
+        raise ValueError("Prior 4K confirmation lacks eligible paired evidence")
     if config.get("reader_warmup"):
-        checks = prior.get("reader_warmups", [])
-        hashes = {check["seed"]: check["shared_reader_sha256"] for check in checks}
-        joint = config.get("calibrate_local", False)
-        if (len(checks) != len(hashes) or set(hashes) != set(args.seeds)
-                or any(not check["passed"] or check["payload_exact_accuracy"] < .995
-                       or check["held_out_examples"] != 256 or check["perturbation_scale"] != 1.
-                       or check["steps"] != (_JOINT_STEPS if joint else 240)
-                       or check["archives_per_batch"] != 16
-                       or (joint and (check.get("local_control_accuracy", 0) < .90
-                                      or check.get("local_revision_accuracy", 0) < .90
-                                      or check.get("local_eval_pairs") != 256
-                                      or check.get("local_eval_seq_len") != 4096))
-                       for check in checks)
-                or any(not run.get("shared_reader_sha256")
-                       or run["shared_reader_sha256"] != hashes.get(run["seed"])
-                       for run in prior["runs"])):
+        hashes = _reader_hashes(prior)
+        if set(args.seeds) != set(hashes):
             raise ValueError("Prior ledger lacks matching Stage C1 checkpoints")
         report["reader_hashes"] = hashes
     return report
 
 
-def main():
-    args = parse_args()
+def _validate_shard(shard, *, partial=False):
+    """Validate provenance before using a shard for resume or recomputing Gate 2."""
+    if not {"run_type", "regime", "arguments", "hardware", "torch_version",
+            "architecture", "optimizer", "dtype", "conventions",
+            "reader_warmups", "runs", "complete"}.issubset(shard):
+        raise ValueError("Missing required fields in shard")
+    args = shard["arguments"]
+    mode = shard["run_type"]
+    modes = {"pilot": "pilot", "confirmation": "confirm", "smoke": "smoke"}
+    if ([key for key, flag in modes.items() if args.get(flag)] != [mode]
+            or shard["regime"] not in REGIMES
+            or args["regime"] != shard["regime"]):
+        raise ValueError("Shard regime or run type conflicts with its arguments")
+    if not partial and shard.get("complete") is not True:
+        raise ValueError("Cannot merge an incomplete shard")
+    if (len(set(args["seeds"])) != len(args["seeds"]) or len(set(args["arms"])) != len(args["arms"])
+            or not isinstance(shard["architecture"], dict)
+            or shard["architecture"].get("num_pages") != args["seq_len"] // 32):
+        raise ValueError("Inconsistent shard seeds, arms or page count")
+    expected = {(seed, arm) for seed in args["seeds"] for arm in args["arms"]}
+    observed = set()
+    for run in shard["runs"]:
+        key = (run["seed"], run["arm"])
+        if key in observed:
+            raise ValueError(f"Duplicate seed and arm {key}")
+        if (key not in expected or run["arm"] not in ARMS or run.get("regime") != shard["regime"]
+                or run.get("seq_len") != args["seq_len"] or run.get("eval_pairs") != args["eval_pairs"]
+                or len(run.get("training", ())) != args["steps"]):
+            raise ValueError(f"Run {key} conflicts with shard arguments")
+        if run.get("data_seeds") != _data_seeds(run["seed"], args["seq_len"], args["confirm"]):
+            raise ValueError(f"Inconsistent data seeds in run {key}")
+        _validate_primary(run, args["eval_pairs"], check_marginals=True)
+        observed.add(key)
+    if not observed or (expected == observed) != shard["complete"]:
+        raise ValueError("Incomplete set of shard runs")
+    _reader_hashes(shard)
+    return observed
+
+
+def _compact(values):
+    return next(iter(values.values())) if len(set(values.values())) == 1 else values
+
+
+def merge_shards(pattern, merged_out, *, prior_4k=None, expected_seeds=None, expected_arms=None):
+    """Assemble independent runs in seed/arm order. Never trust saved verdicts."""
+    output = Path(merged_out)
+    paths = (Path(pattern).glob("*.json") if Path(pattern).is_dir() else
+             map(Path, glob.glob(str(pattern), recursive=True)))
+    shards = sorted(path for path in paths if path.resolve() != output.resolve())
+    if not shards:
+        raise ValueError(f"No shard JSONs matched {pattern}")
+    readers, hardware, versions, runs = {}, {}, {}, {}
+    fields = ("run_type", "regime", "architecture", "optimizer", "dtype", "conventions")
+    report = None
+    seconds = 0.
+    for path in shards:
+        current = json.loads(path.read_text())
+        _validate_shard(current)
+        if report is None:
+            report = current
+        if (any(current.get(k) != report.get(k) for k in fields)
+                or _protocol(current["arguments"]) != _protocol(report["arguments"])):
+            raise ValueError(f"Inconsistent shard protocol or arguments in {path}")
+        for check in current.get("reader_warmups", []):
+            previous = readers.setdefault(check["seed"], check)
+            if previous["shared_reader_sha256"] != check["shared_reader_sha256"]:
+                raise ValueError(f"Inconsistent reader hashes in {path}")
+        for run in current["runs"]:
+            seed, arm = run["seed"], run["arm"]
+            if (seed, arm) in runs:
+                raise ValueError(f"Duplicate seed and arm {(seed, arm)} in {path}")
+            runs[seed, arm] = run
+            for mapping, key in ((hardware, "hardware"), (versions, "torch_version")):
+                value = _per_seed(current[key], seed)
+                if mapping.setdefault(str(seed), value) != value:
+                    raise ValueError(f"Inconsistent {key} for seed {seed}")
+        seconds += current.get("seconds", 0.)
+
+    seeds = sorted({s for s, _ in runs})
+    arms = [arm for arm in ARMS if any(a == arm for _, a in runs)]
+    config = {k: v for k, v in report["arguments"].items() if k not in _IO_FIELDS}
+    config.update(seeds=seeds, arms=arms, prior_4k=str(prior_4k) if prior_4k else None)
+    args = argparse.Namespace(**config)
+    if prior_4k and (not args.confirm or args.seq_len != 16384):
+        raise ValueError("--prior-4k requires 16K confirmation shards")
+    complete = (len(runs) == len(seeds) * len(arms)
+                and (expected_seeds is None or set(seeds) == set(expected_seeds))
+                and (expected_arms is None or set(arms) == set(expected_arms))
+                and (not args.confirm or (len(seeds) >= 5 and set(SERIAL).issubset(arms)))
+                and (not args.pilot or len(seeds) >= 3))
+    report.update(arguments=config, seconds=seconds, hardware=_compact(hardware),
+                  torch_version=_compact(versions), reader_warmups=[readers[s] for s in sorted(readers)],
+                  runs=[runs[s, a] for s in seeds for a in arms if (s, a) in runs], complete=complete)
+    prior = load_prior(args, report["hardware"], current=report)
+    if prior and prior.get("reader_hashes", {}) != _reader_hashes(report):
+        raise ValueError("Prior 4K confirmation lacks matching evidence or reader hashes")
+    report["gate2"] = gate2(report["runs"], smoke=args.smoke or not complete,
+                            seq_len=args.seq_len, eval_pairs=args.eval_pairs, prior_4k=prior)
+    if not complete:
+        report["gate2"].update(eligible_at_length=False, reason="Incomplete merge of required seeds and arms")
+    _write_report(output, report)
+    return report
+
+
+def _ledger_arguments(args):
+    return {k: v for k, v in vars(args).items() if k not in _IO_FIELDS}
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.merge_shards:
+        report = merge_shards(args.merge_shards, args.merged_out, prior_4k=args.prior_4k,
+                              expected_seeds=args.expected_seeds, expected_arms=args.expected_arms)
+        print(f"Saved {args.merged_out}, Gate 2 {report['gate2']['status']}")
+        return
+    previous = None
+    completed = set()
+    if args.resume_from and args.shard_out and Path(args.shard_out).exists():
+        previous = json.loads(Path(args.shard_out).read_text())
+        saved = previous["arguments"]
+        if (_protocol(saved) != _protocol(vars(args)) or previous["regime"] != args.regime
+                or saved["seeds"] != args.seeds or saved["arms"] != args.arms):
+            raise ValueError("Existing shard does not match requested protocol, seeds and arms")
+        completed = _validate_shard(previous, partial=previous.get("complete") is False)
+        if previous["complete"]:
+            print(f"Already complete: {args.shard_out}")
+            return
     torch.set_num_threads(1)
     if args.device.startswith("cuda"):
         if torch.device(args.device).index is not None:
@@ -1458,44 +1958,31 @@ def main():
         hardware = torch.cuda.get_device_name(args.device)
     else:
         hardware = args.device
+    if previous and (previous["hardware"] != hardware or previous["torch_version"] != torch.__version__):
+        raise ValueError("Cannot mix placements within a partially completed shard")
     if args.standalone_reader_check or args.standalone_joint_check:
         for seed in args.seeds:
-            _checked_reader(args.device, seed, calibrate_local=args.calibrate_local,
-                            steps=args.steps, archives_per_batch=args.batch_size,
-                            held_out_examples=args.eval_pairs, lr=args.lr)
+            _cached_reader(args.device, seed, args.reader_cache_dir, calibrate_local=args.calibrate_local,
+                           steps=args.steps, archives_per_batch=args.batch_size,
+                           held_out_examples=args.eval_pairs, lr=args.lr)
         return
     directory = Path(__file__).parent / "runs" / "phase2_gate2"
     directory.mkdir(parents=True, exist_ok=True)
     if args.oracle_copy_check or args.short_learning_check:
         return learning_controls(args, directory, hardware)
     mode = "smoke" if args.smoke else ("confirmation" if args.confirm else "pilot")
-    prior = load_prior(args, hardware)
+    metadata = _ledger_metadata(args.seq_len)
+    prior = load_prior(args, hardware, current=metadata)
     regimes = [args.regime] if args.regime else ([REGIMES[0]] if args.smoke else REGIMES)
     warmups = {}
     for regime in regimes:
         start = time.perf_counter()
-        runs = []
+        runs = previous["runs"] if previous else []
+        if previous:
+            start -= previous["seconds"]
         report = {
-            "run_type": mode, "regime": regime, "arguments": vars(args),
-            "hardware": hardware, "torch_version": torch.__version__, "dtype": "float32",
-            "architecture": {"d_model": 128, "n_heads": 4, "ffn_hidden": 256,
-                             "page_size": 16, "chunk_size": 16, "local_window": 128,
-                             "remote_pages": 1, "num_pages": args.seq_len // 32},
-            "optimizer": {"name": "AdamW", "weight_decay": 0.01, "schedule": "cosine",
-                          "gradient_clip": 1.0, "slice_schedule": TRAIN_MIX},
-            "conventions": {
-                "accuracy": "Gate 2 requires exact 32-bit matches in both worlds on the same pair",
-                "paired_outcomes": "One digit per primary pair, 2 times paired page hit plus paired exact copy",
-                "conditional_copy_given_paired_pages": "Pooled joint successes divided by paired page hits, null without hits",
-                "common_hit_copy_accuracy": "Paired exact copy on the intersection of A2, A3, A4 and A7 page hits",
-                "KL": "control || revision and host || intervention, in nats",
-                "stale": "Only changed targets count. Null when no stale page exists.",
-                "key_geometry": "Per-head eigenspectrum entropy rank and pairwise cosine >= 0.9 among eight initial writes",
-                "intervention_input_l2_diff": "Mean per-host target L2 over the actual replaced state, visible historical KV or correction",
-                "offset_and_lag_sweep": "Offset of second record component, lag in tokens between BIND_CLOSE and QUERY_OPEN. Smoke samples two cells.",
-                "reads": "Logical FP32 model and cache reads averaged over one chunk, excluding temporary activations and hardware rereads",
-                "memory": "Peak PyTorch allocated bytes divided by 2**20",
-            },
+            "run_type": mode, "regime": regime, "arguments": {**_ledger_arguments(args), "regime": regime},
+            "hardware": hardware, **metadata,
             "reader_warmups": [], "runs": runs,
         }
         name = f"{mode}_{regime}_{args.aux_supervision}_{args.seq_len}"
@@ -1506,7 +1993,7 @@ def main():
         if args.reader_warmup:
             name += "_joint" if args.calibrate_local else "_warm"
         if args.local_loss_weight != 1.:
-            name += f"_eta{args.local_loss_weight:g}"
+            name += "_eta" + repr(args.local_loss_weight).removesuffix(".0")
         if args.stratified_event and args.aux_supervision != "path_c":
             name += "_stratified"
         if args.lexical_align:
@@ -1519,23 +2006,35 @@ def main():
             name += "_mode_s"
         if set(args.arms) != set(ARMS):
             name += "_" + "-".join(args.arms)
-        path = directory / f"{name}.json"
+        path = Path(args.shard_out) if args.shard_out else directory / f"{name}.json"
         for seed in args.seeds:
             shared = None
             if args.reader_warmup:
                 if seed not in warmups:
-                    warmups[seed] = _checked_reader(args.device, seed, calibrate_local=args.calibrate_local)
+                    warmups[seed] = _cached_reader(args.device, seed, args.reader_cache_dir,
+                                                    calibrate_local=args.calibrate_local)
                 shared, check = warmups[seed]
                 if prior and prior["reader_hashes"][seed] != check["shared_reader_sha256"]:
                     raise ValueError("Stage C1 checkpoint differs from the paired 4K seed")
+                if any(r["seed"] == seed and r["shared_reader_sha256"] != check["shared_reader_sha256"]
+                       for r in runs):
+                    raise ValueError("Stage C1 checkpoint differs from the resumed shard")
                 report["reader_warmups"].append(check)
             for arm in args.arms:
+                if (seed, arm) in completed:
+                    continue
+                arm_start = time.perf_counter()
                 runs.append(run_arm(args, regime, arm, seed, shared))
-                report["gate2"] = gate2(runs, smoke=args.smoke, seq_len=args.seq_len,
-                                        eval_pairs=args.eval_pairs, prior_4k=prior)
+                if args.resume_from:
+                    # Include work completed before a mid-arm interruption.
+                    elapsed = time.perf_counter() - arm_start
+                    start -= max(0., runs[-1]["seconds"] - elapsed)
+                report["complete"] = len(runs) == len(args.seeds) * len(args.arms)
+                report["gate2"] = gate2(runs, smoke=args.smoke or not report["complete"],
+                                        seq_len=args.seq_len, eval_pairs=args.eval_pairs, prior_4k=prior)
                 report["seconds"] = time.perf_counter() - start
                 # Preserve completed results during long multi-seed runs.
-                path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+                _write_report(path, report)
         print(f"Saved {path} in {report['seconds']:.2f}s, Gate 2 {report['gate2']['status']}")
 
 

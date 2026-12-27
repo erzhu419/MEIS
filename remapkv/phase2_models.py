@@ -16,8 +16,9 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from . import triton_scans
 from .core import (
-    deadzone_gate, gram_support_cholesky, guarded_directional_innovation,
+    deadzone_gate, frobenius_project, gram_support_cholesky, guarded_directional_innovation,
     mode_w_chunk_wy, signed_norm,
 )
 from .phase2_benchmark import (
@@ -84,6 +85,7 @@ class RecurrentMixer(nn.Module):
         self.heads, self.dim, self.chunk = heads, width // heads, chunk_size
         self.full_admission, self.use_read_norm = full_admission, use_read_norm
         self.register_buffer("_eye", torch.eye(self.dim), persistent=False)
+        self.register_buffer("_chunk_eye", torch.eye(self.chunk), persistent=False)
         self.editable = arm in ("A3", "A4")
         self.slots = arm == "A7"
         self.conv = nn.Conv1d(width, width, kernel_size=4, groups=width)
@@ -144,12 +146,26 @@ class RecurrentMixer(nn.Module):
         saved = torch.cat((lagged, y), dim=1)
         return y + self.lag * saved[:, :-3], (padded[:, -3:].clone(), saved[:, -3:].clone())
 
-    def _editable_chunk(self, state, q, k, v, x, swap, pending):
+    def _commit(self, M, G, k, v, alpha):
+        """Mode W at zero decay and rho=1, with a reusable triangular identity."""
+        upper = (k @ k.mT).triu(1)
+        lower = self._chunk_eye.to(k) + alpha.unsqueeze(-1) * upper.mT
+        rhs = (v.mT - M @ k.mT) * alpha.unsqueeze(-2)
+        e = torch.linalg.solve_triangular(lower, rhs.mT, upper=False, unitriangular=True)
+        noop = (alpha == 0).all(-1)[..., None, None]
+        M = torch.where(noop, M, M + e.mT @ k)
+        G = torch.where(noop, G, G + (k.mT * alpha.unsqueeze(-2)) @ k)
+        return frobenius_project(M, 16.), G
+
+    def _editable_chunk(self, state, q, k, v, x, swap, pending, *, eligibility=None):
         # Read-before-write with gates fixed by the incoming state. C=1 is
         # Mode S. Never use the mean of future gates in a current read.
         M, G = state
-        k, good_k = signed_norm(k)
-        v, good_v = signed_norm(v)
+        if eligibility is None:
+            k, good_k = signed_norm(k)
+            v, good_v = signed_norm(v)
+        else:
+            good_k, good_v = eligibility
         read = q @ M.mT
         # G controls writes but the query consumes M alone.
         other = None
@@ -184,7 +200,10 @@ class RecurrentMixer(nn.Module):
             v = torch.cat((pending[1], v), -2)
             alpha = torch.cat((pending[2], alpha), -1)
         if k.size(-2) == self.chunk:
-            state = mode_w_chunk_wy(M, G, k.mT, v.mT, alpha, max_frob_norm=16.0)
+            if q.size(-2) == 1:
+                state = mode_w_chunk_wy(M, G, k.mT, v.mT, alpha, max_frob_norm=16.0)
+            else:
+                state = self._commit(M, G, k, v, alpha)
             pending = ()
         else:
             pending = (k, v, alpha, factor)
@@ -213,12 +232,16 @@ class RecurrentMixer(nn.Module):
     def _scan(self, state, features, swap=False, pending=()):
         q, k, v, context, *gates = features
         reads, events, transplants, distances = [], [], [], []
-        for start in range(0, q.size(-2), self.chunk):
-            sl = slice(start, start + self.chunk)
+        start = 0
+        while start < q.size(-2):
+            room = self.chunk - (pending[0].size(-2) if pending else 0)
+            sl = slice(start, start + room)
+            start += room
             qi, ki, vi = (t[..., sl, :] for t in (q, k, v))
             if self.editable:
                 state, r, logit, donor, pending = self._editable_chunk(
-                    state, qi, ki, vi, context[..., sl, :], swap, pending
+                    state, qi, ki, vi, context[..., sl, :], swap, pending,
+                    eligibility=tuple(t[..., sl] for t in gates) if gates else None,
                 )
             elif self.slots:
                 state, r, logit, donor, pending = self._slots_chunk(
@@ -243,6 +266,56 @@ class RecurrentMixer(nn.Module):
         return (state, torch.cat(reads, -2), torch.cat(events, -1),
                 transfer, pending)
 
+    def _fused_scan(self, state, features, swap):
+        """One full sequence per head. Return None to use the chunk reference."""
+        b, h, length, d = features[0].shape
+        q, k, v = (t.flatten(0, 1) for t in features[:3])
+        initial = tuple(t.flatten(0, 1) for t in state)
+        transfer = None
+        if self.editable:
+            if not self.full_admission:
+                return None
+            context, good_k, good_v = features[3:]
+            valid = (good_k & good_v).flatten(0, 1)
+            result = triton_scans.editable_chunk_scan(
+                *initial, q, k, v, valid, context.flatten(0, 1), self.admission_stats.weight,
+                self.admission_out.weight, self.admission_out.bias, C=self.chunk,
+                return_M_history=swap)
+            if result is None:
+                return None
+            m, g, read, logits, history = result
+            updated = m, g
+            if swap:
+                boundaries = history.unflatten(0, (b, h))
+                probes = q.view(b, h, -1, self.chunk, d)
+                donor = (probes @ _donor(boundaries).mT).flatten(2, 3)
+                distance = self._state_diff(boundaries).repeat_interleave(self.chunk, dim=1)
+                # Preserve exact null interventions across different matmul reductions.
+                same = distance[:, None, :, None] == 0
+                transfer = torch.where(same, read.view_as(donor), donor), distance
+        else:
+            logits, control = (t.flatten(0, 1) for t in features[4:])
+            heads = h if swap else 0
+            if self.slots:
+                weights = logits.sigmoid().unsqueeze(-1) * control.softmax(-1)
+                result = triton_scans.slots_chunk_scan(
+                    *initial[0].chunk(2, -1), q, k, v, weights, C=self.chunk, swap_heads=heads)
+                if result is None:
+                    return None
+                sk, sv, read, donor, distance2 = result
+                updated = (torch.cat((sk, sv), -1),)
+            else:
+                result = triton_scans.gdn_chunk_scan(
+                    initial[0], q, k, v, control, logits.sigmoid(), C=self.chunk, swap_heads=heads)
+                if result is None:
+                    return None
+                last, read, donor, distance2 = result
+                updated = (last,)
+            if swap:
+                transfer = donor.view(b, h, length, d), distance2.view(b, h, length).sum(1).sqrt()
+        return (tuple(t.unflatten(0, (b, h)) for t in updated),
+                read.view(b, h, length, d), logits.view(b, h, length), transfer, ())
+
     def forward(self, x, swap=False, cache=None):
         b, length, width = x.shape
         context, history = self._context(x, None if cache is None else cache.conv_history)
@@ -254,7 +327,11 @@ class RecurrentMixer(nn.Module):
         # Project the full context once for all tokens, outside the chunk scan.
         admission = self.admission_ctx(context) if self.editable and self.full_admission else context
         features = [q, k.float(), v.float(), heads(admission.float())]
-        if not self.editable:
+        if self.editable and length > 1:
+            features[1], good_k = signed_norm(features[1])
+            features[2], good_v = signed_norm(features[2])
+            features.extend((good_k, good_v))
+        elif not self.editable:
             features[1] = signed_norm(features[1])[0]
             features.append(self.write(context).float().transpose(1, 2))
             if self.slots:
@@ -274,31 +351,43 @@ class RecurrentMixer(nn.Module):
             pending = ()
         else:
             state, _, pending = cache
-        pieces, events, transfers, distances = [], [], [], []
-        # Bound the live autograd graph even with 1024 chunks at 16K.
-        span = 16 * self.chunk
         with torch.autocast(device_type=x.device.type, enabled=False):
-            for start in range(0, length, span):
-                block = tuple(t[:, :, start:start+span] for t in features)
-                if torch.is_grad_enabled() and (length > 4096 or b > 8) and not swap:
-                    result = checkpoint(self._scan, state, block, use_reentrant=False,
-                                        preserve_rng_state=False)
-                else:
-                    result = self._scan(state, block, swap, pending)
-                state, r, logits, other, pending = result
-                pieces.append(r)
-                events.append(logits)
-                if swap:
-                    transfers.append(other[0])
-                    distances.append(other[1])
+            result = None
+            if (length > 1 and not pending and x.dtype == k.dtype == torch.float32
+                    and not (swap and torch.is_grad_enabled()) and triton_scans.supported(q, self.chunk)):
+                result = self._fused_scan(state, features, swap)
+            if result is None:
+                result = self._reference_scan(state, features, swap, pending)
+            state, reads, events, other, pending = result
         gamma = self.gamma(context).sigmoid()
 
         def project(reads):
-            return self.project_read(torch.cat(reads, -2).transpose(1, 2), gamma)
+            return self.project_read(reads.transpose(1, 2), gamma)
 
-        transfer = (project(transfers), torch.cat(distances, -1)) if swap else None
-        return (project(pieces), torch.cat(events, -1).transpose(1, 2),
+        transfer = (project(other[0]), other[1]) if swap else None
+        return (project(reads), events.transpose(1, 2),
                 transfer, RecurrentCache(state, history, pending))
+
+    def _reference_scan(self, state, features, swap, pending):
+        b, _, length, _ = features[0].shape
+        # Only the eager reference needs checkpointing at 16K.
+        span = 16 * self.chunk
+        pieces, events, transfers, distances = [], [], [], []
+        for start in range(0, length, span):
+            block = tuple(t[:, :, start:start+span] for t in features)
+            if torch.is_grad_enabled() and (length > 4096 or b > 8) and not swap and not pending:
+                result = checkpoint(self._scan, state, block, use_reentrant=False,
+                                    preserve_rng_state=False)
+            else:
+                result = self._scan(state, block, swap, pending)
+            state, r, logits, other, pending = result
+            pieces.append(r)
+            events.append(logits)
+            if swap:
+                transfers.append(other[0])
+                distances.append(other[1])
+        transfer = (torch.cat(transfers, -2), torch.cat(distances, -1)) if swap else None
+        return state, torch.cat(pieces, -2), torch.cat(events, -1), transfer, pending
 
 
 class FeedForward(nn.Module):
