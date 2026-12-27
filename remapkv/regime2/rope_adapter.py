@@ -1,0 +1,399 @@
+"""Frozen prefix and online Qwen2 readers. All positions and layers are zero-based.
+
+The sixth model (ReMapKV) also supports two interventions on its trained state.
+The seventh arm is a verification-only sparse reader with forced evidence.
+"""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
+
+from remapkv import core
+
+
+TRAINABLE_ARMS = ("attuner_qlora", "residual_recurrent", "gdn_residual", "remapkv")
+ARM_NAMES = ("dense_frozen", "sparse_frozen", *TRAINABLE_ARMS, "oracle_evidence")
+DEFAULT_LAYERS = (12, 16, 20, 24)
+WIDTH = BLOCK = 32
+KV = tuple[tuple[Tensor, Tensor], ...]
+
+
+class State(NamedTuple):
+    M: Tensor
+    G: Tensor | None
+
+
+@dataclass(frozen=True)
+class Prefix:
+    prefix_kv: KV
+    writer_hidden: Tensor
+    next_position: Tensor
+
+
+@dataclass
+class OnlineOutput:
+    logits: Tensor
+    state: State | None
+    page_scores: dict[int, Tensor]
+    online_kv: KV
+
+
+def cache_tensors(cache) -> KV:
+    """Read either public DynamicCache representation or legacy layer pairs."""
+    if hasattr(cache, "layers"):
+        return tuple((layer.keys, layer.values) for layer in cache.layers)
+    if hasattr(cache, "key_cache"):
+        return tuple(zip(cache.key_cache, cache.value_cache, strict=True))
+    return tuple((k, v) for k, v in cache)
+
+
+def hash_prefix_kv(prefix_kv, prefix_len: int | None = None) -> str:
+    """SHA-256 in layer, K/V, batch, head, token, channel order, including BF16."""
+    digest = hashlib.sha256()
+    for layer in cache_tensors(prefix_kv):
+        for tensor in layer:
+            if prefix_len is not None and not 0 <= prefix_len <= tensor.size(2):
+                raise ValueError("prefix length outside cache")
+            raw = tensor.detach()[:, :, :prefix_len, :].contiguous().view(torch.uint8)
+            digest.update(raw.cpu().numpy())
+    return digest.hexdigest()
+
+
+def project_qkv(attn, normed_hidden, cos, sin, delta_q=None):
+    """Use the native, biased Q/K/V projections and native split-half rotary map."""
+    shape = (*normed_hidden.shape[:2], -1, attn.head_dim)
+    q = attn.q_proj(normed_hidden)
+    if delta_q is not None:
+        q = q + delta_q.to(q.dtype)
+    q = q.view(shape)
+    k = attn.k_proj(normed_hidden).view(shape)
+    v = attn.v_proj(normed_hidden).view(shape)
+    if getattr(attn, "q_norm", None) is not None:
+        q = attn.q_norm(q)
+    if getattr(attn, "k_norm", None) is not None:
+        k = attn.k_norm(k)
+    q, k = apply_rotary_pos_emb(q.transpose(1, 2), k.transpose(1, 2), cos, sin)
+    return q, k, v.transpose(1, 2)
+
+
+def _causal_mask(q, k):
+    # Queries are the uncached tail. All earlier online keys remain visible.
+    pos = torch.arange(k.size(2), device=q.device)
+    return pos <= pos[-q.size(2):, None]
+
+
+def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, oracle_pages=None):
+    """Exact diagnostic scan in native rotary space, without duplicating GQA keys.
+
+    Rank pages with any remote tokens. The boundary page competes by its full
+    score. A Boolean union counts its intersection with the local window once.
+    """
+    batch, heads, time, dim = q.shape
+    groups = k.size(1)
+    per_group = heads // groups
+    grouped = q.reshape(batch, groups, per_group * time, dim)
+    scores = (grouped.float() @ k.float().mT).view(batch, groups, per_group, time, -1)
+    scores = scores * dim**-0.5
+    padded = F.pad(scores[..., :prefix_len], (0, -prefix_len % page_size), value=-torch.inf)
+    pages = padded.unflatten(-1, (-1, page_size)).amax(dim=(2, 5))
+
+    remote_end = max(0, prefix_len - local_window)
+    n_remote = (remote_end + page_size - 1) // page_size
+    ranking = pages[..., :n_remote].detach()
+    if oracle_pages is not None:
+        if oracle_pages.shape != (batch,) or not top_k:
+            raise ValueError("oracle needs one gold page per example and a positive page budget")
+        if ((oracle_pages < 0) | (oracle_pages >= pages.size(-1))).any():
+            raise ValueError("oracle page outside prefix")
+        # A fully local page is already visible. Otherwise reserve one of K.
+        force = torch.arange(n_remote, device=q.device) == oracle_pages[:, None, None, None]
+        ranking = ranking.masked_fill(force, torch.inf)
+    chosen = ranking.topk(min(top_k, n_remote), dim=-1).indices
+    selected = torch.zeros_like(pages, dtype=torch.bool).scatter_(-1, chosen, True)
+    keep = selected.repeat_interleave(page_size, dim=-1)[..., :prefix_len]
+    keep[..., remote_end:] = True
+    online = _causal_mask(q, k)[:, prefix_len:].expand(batch, groups, -1, -1)
+    union = torch.cat((keep, online), dim=-1)
+    weights = scores.masked_fill(~union.unsqueeze(2), -torch.inf).softmax(-1)
+    context = weights.flatten(2, 3).to(v.dtype) @ v
+    return context.reshape_as(q), pages
+
+
+def _dense_attention(q, k, v, per_group):
+    # Group query rows instead of expanding the long prefix by num_key_value_groups.
+    grouped = q.reshape(q.size(0), k.size(1), -1, q.size(-1))
+    mask = _causal_mask(q, k).repeat(per_group, 1) if q.size(2) > 1 else None
+    return F.scaled_dot_product_attention(grouped, k, v, attn_mask=mask).reshape_as(q)
+
+
+def _support(G, key):
+    if not (G.is_cuda and torch.is_grad_enabled()):
+        return core.gram_support_cholesky(G, key.unsqueeze(-1)).squeeze(-1)
+    # Same full support with lambda=1. Avoid the synchronous CUDA
+    # cholesky_solve in the per-block training loop, as in phase2_models.
+    eye = torch.eye(WIDTH, device=G.device, dtype=G.dtype)
+    L = torch.linalg.cholesky_ex((G + G.mT) * .5 + eye).L
+    y = torch.linalg.solve_triangular(L, key.unsqueeze(-1), upper=False)
+    y = torch.linalg.solve_triangular(L.mT, y, upper=True).squeeze(-1)
+    norm = key.square().sum(-1)
+    return (norm - (key * y).sum(-1)).clamp_min(0).minimum(norm)
+
+
+class PrefixWriter(nn.Module):
+    """One learned candidate per completed block, including the partial tail."""
+
+    def __init__(self, hidden, bottleneck, gdn):
+        super().__init__()
+        self.gdn = gdn
+        self.features = nn.Linear(hidden, bottleneck, bias=False)
+        self.project = nn.Linear(bottleneck, 2 * WIDTH + (2 if gdn else 1), bias=False)
+        if not gdn:
+            self.stats = nn.Linear(3, 1, bias=False)
+
+    def _admit(self, logit, support, response, innovation):
+        statistics = torch.stack((support, response, innovation), dim=-1)
+        return logit + self.stats(statistics).squeeze(-1)
+
+    def forward(self, hidden):
+        with torch.autocast(device_type=hidden.device.type, enabled=False):
+            # Avoid padding the final partial candidate into a smaller magnitude.
+            full, tail = divmod(hidden.size(1), BLOCK)
+            pooled = hidden[:, :full * BLOCK].unflatten(1, (full, BLOCK)).mean(2, dtype=torch.float32)
+            if tail:
+                last = hidden[:, -tail:].mean(1, keepdim=True, dtype=torch.float32)
+                pooled = torch.cat((pooled, last), dim=1)
+            projected = self.project(F.silu(self.features(pooled)))
+            k, valid_k = core.signed_norm(projected[..., :WIDTH])
+            v, valid_v = core.signed_norm(projected[..., WIDTH:2 * WIDTH])
+            gates = projected[..., 2 * WIDTH:]
+            M = projected.new_zeros(hidden.size(0), WIDTH, WIDTH)
+            G = None if self.gdn else torch.zeros_like(M)
+            for t in range(pooled.size(1)):
+                key, value, logit = k[:, t], v[:, t], gates[:, t, 0]
+                if self.gdn:
+                    damped = gates[:, t, 1].sigmoid()[:, None, None] * M
+                    error = value - (damped @ key.unsqueeze(-1)).squeeze(-1)
+                    M = damped + (logit.sigmoid()[:, None] * error).unsqueeze(-1) * key[:, None]
+                else:
+                    support = _support(G, key)
+                    M, G, *_ = core.mode_s_transition(
+                        M, G, key, value, logit, valid_k[:, t] & valid_v[:, t],
+                        support, self._admit, tau=0.4,
+                    )
+                    M = core.frobenius_project(M, 16.0)
+            return State(M, G)
+
+
+class _Read(nn.Module):
+    def __init__(self, hidden, output, rank, recurrent):
+        super().__init__()
+        self.probe = nn.Linear(hidden, rank, bias=False)
+        self.out = nn.Linear(rank, output, bias=False)
+        nn.init.zeros_(self.out.weight)
+        self.gamma = nn.Linear(hidden, 1, bias=False) if recurrent else None
+
+    def forward(self, x, state):
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            q = self.probe(x)
+            if self.gamma is None:
+                return self.out(q)
+            probe, _ = core.signed_norm(q)
+            return self.gamma(x).sigmoid() * self.out(probe @ state.M.mT)
+
+
+def _dimensions(config, count):
+    hidden = config.hidden_size
+    head_dim = getattr(config, "head_dim", None) or hidden // config.num_attention_heads
+    output = config.num_attention_heads * head_dim
+    # Match the recurrent matvec and amortized block work with useful writer
+    # parameters. A modest lower bound keeps the production writer expressive.
+    bottleneck = max(4 * count, round((count * WIDTH**2 + 320) / (hidden + 2 * WIDTH + 1)))
+    read = count * (WIDTH * (hidden + output) + hidden)
+    write = bottleneck * (hidden + 2 * WIDTH + 1) + 3
+    macs = read + count * WIDTH**2 + (write + 4 * WIDTH**2 + WIDTH**3 / 6) / BLOCK
+    rank = round(((read + write + macs) / 2) / (count * (hidden + output)))
+    return hidden, output, bottleneck, rank
+
+
+class _Adapters(nn.Module):
+    def __init__(self, config, arm, layers):
+        super().__init__()
+        self.reads = nn.ModuleDict()
+        self.writer = None
+        if arm not in ARM_NAMES:
+            raise ValueError(f"unknown arm {arm}")
+        if arm not in TRAINABLE_ARMS:
+            return
+        hidden, output, bottleneck, rank = _dimensions(config, len(layers))
+        if arm in ("gdn_residual", "residual_recurrent"):
+            output = hidden
+        if arm != "attuner_qlora":
+            self.writer = PrefixWriter(hidden, bottleneck, arm == "gdn_residual")
+            rank = WIDTH
+        for i in layers:
+            self.reads[str(i)] = _Read(hidden, output, rank, self.writer is not None)
+
+    def profile(self):
+        """MAC-based forward estimate, with a separate prefix and online ledger.
+
+        Charge each linear weight once per use, one Mq per recurrent read and
+        one update per 32 prefix tokens. Editable updates include Cholesky,
+        two triangular solves, prediction and two outer products. GDN uses a
+        prediction and one outer product. Excludes elementwise operations,
+        pooling, routing and frozen backbone work shared by the comparisons.
+        The combined rate sums one online token and one amortized prefix token.
+        """
+        n = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        read = sum(p.numel() for p in self.reads.parameters())
+        write = 0
+        if self.writer is not None:
+            write = n - read
+            write += 2 * WIDTH**2 if self.writer.gdn else 4 * WIDTH**2 + WIDTH**3 / 6
+            read += len(self.reads) * WIDTH**2
+        return dict(trainable_params=n, estimated_adapter_flops_per_token=round(2 * (read + write / BLOCK)),
+                    online_flops_per_token=2 * read, prefix_flops_per_block=round(2 * write))
+
+
+def adapter_resource_profile(config, arm, adapted_layers=DEFAULT_LAYERS):
+    """Count the actual modules without allocating backbone weights or consuming RNG."""
+    with torch.device("meta"):
+        return _Adapters(config, arm, adapted_layers).profile()
+
+
+class RopeAdapter(nn.Module):
+    """Two-phase Qwen2. Only the small adapter modules have trainable parameters."""
+
+    def __init__(self, backbone, arm, *, writer_layer=12, adapted_layers=DEFAULT_LAYERS,
+                 page_size=64, top_k=4, local_window=512, verify=False, gradient_checkpointing=False,
+                 dense_reference=False):
+        super().__init__()
+        depth = len(backbone.model.layers)
+        if not adapted_layers or len(set(adapted_layers)) != len(adapted_layers) or any(
+            i < 0 or i >= depth for i in (*adapted_layers, writer_layer)
+        ):
+            raise ValueError("choose unique adapted layers and a writer layer within the backbone")
+        if page_size < 1 or top_k < 0 or local_window < 0:
+            raise ValueError("invalid sparse budget")
+        self.backbone = backbone.requires_grad_(False).eval()
+        self.arm, self.writer_layer, self.adapted_layers = arm, writer_layer, tuple(adapted_layers)
+        self.page_size, self.top_k, self.local_window = page_size, top_k, local_window
+        self.verify, self.gradient_checkpointing = verify, gradient_checkpointing
+        self.sparse = arm != "dense_frozen" and not dense_reference
+        if arm == "oracle_evidence" and not self.sparse:
+            raise ValueError("oracle pages require the sparse reader")
+        self.adapters = _Adapters(backbone.config, arm, self.adapted_layers).to(
+            device=backbone.model.embed_tokens.weight.device, dtype=torch.float32,
+        )
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.backbone.eval()
+        return self
+
+    def adapter_resource_profile(self):
+        return self.adapters.profile()
+
+    @torch.no_grad()
+    def prefill(self, prefix_ids, position_ids=None):
+        """Capture just one decoder output, never the full vocabulary or layer stack."""
+        model = self.backbone.model
+        if position_ids is None:
+            position_ids = torch.arange(prefix_ids.size(1), device=prefix_ids.device)[None]
+        captured = []
+
+        def capture(module, args, output):
+            captured.append(output[0] if isinstance(output, tuple) else output)
+
+        hook = model.layers[self.writer_layer].register_forward_hook(capture)
+        try:
+            result = model(input_ids=prefix_ids, position_ids=position_ids, use_cache=True,
+                           output_hidden_states=False, return_dict=True)
+        finally:
+            hook.remove()
+        kv = cache_tensors(result.past_key_values)
+        if len(kv) != len(model.layers) or any(k.size(2) != prefix_ids.size(1) for k, v in kv):
+            raise ValueError("Stage 0A requires a complete, non-sliding Qwen2 prefix cache")
+        return Prefix(kv, captured[0].detach(), position_ids[:, -1:] + 1)
+
+    def build_state(self, prefix):
+        return self.adapters.writer(prefix.writer_hidden) if self.adapters.writer is not None else None
+
+    def _layer(self, i, x, prefix_kv, previous, cos, sin, state, oracle_pages):
+        layer = self.backbone.model.layers[i]
+        adapted = i in self.adapted_layers
+        residual = self.arm in ("residual_recurrent", "gdn_residual")
+        if adapted and residual:
+            x = x + self.adapters.reads[str(i)](x, state).to(x.dtype)
+        normed = layer.input_layernorm(x)
+        delta = None
+        if adapted and self.arm in ("attuner_qlora", "remapkv"):
+            delta = self.adapters.reads[str(i)](normed, state)
+        attn = layer.self_attn
+        q, k, v = project_qkv(attn, normed, cos, sin, delta)
+        if previous is not None:
+            k = torch.cat((previous[0], k), dim=2)
+            v = torch.cat((previous[1], v), dim=2)
+        online = (k, v)
+        k = torch.cat((prefix_kv[0], k), dim=2)
+        v = torch.cat((prefix_kv[1], v), dim=2)
+        pages = None
+        if adapted and self.sparse:
+            context, pages = sparse_attention(
+                q, k, v, prefix_kv[0].size(2), page_size=self.page_size,
+                top_k=self.top_k, local_window=self.local_window, oracle_pages=oracle_pages,
+            )
+        else:
+            context = _dense_attention(q, k, v, attn.num_key_value_groups)
+        x = x + attn.o_proj(context.transpose(1, 2).reshape(*x.shape[:2], -1))
+        return x + layer.mlp(layer.post_attention_layernorm(x)), pages, online
+
+    def forward(self, prefix, online_ids, *, state=None, state_override=None,
+                oracle_pages=None, online_kv=None, logits_to_keep=0):
+        """Run uncached tokens only. Pass online_kv and state back for greedy decoding."""
+        if (self.arm == "oracle_evidence") != (oracle_pages is not None):
+            raise ValueError("only the verification reader requires and accepts oracle_pages")
+        if self.arm == "oracle_evidence" and torch.is_grad_enabled() and self.training:
+            raise ValueError("oracle evidence is evaluation-only")
+        if self.verify:
+            before = hash_prefix_kv(prefix.prefix_kv)
+        if state is None:
+            state = self.build_state(prefix)
+        if state_override is not None:
+            if self.arm != "remapkv":
+                raise ValueError("state intervention requires remapkv")
+            if isinstance(state_override, State):
+                state = state_override
+            elif state_override == "zero":
+                state = State(torch.zeros_like(state.M), torch.zeros_like(state.G))
+            else:
+                raise ValueError("expected a donor State or 'zero'")
+        model = self.backbone.model
+        x = model.embed_tokens(online_ids)
+        past = 0 if online_kv is None else online_kv[0][0].size(2)
+        positions = prefix.next_position + past + torch.arange(x.size(1), device=x.device)
+        cos, sin = model.rotary_emb(x, positions)
+        pages, updated = {}, []
+        for i, cached in enumerate(prefix.prefix_kv):
+            previous = None if online_kv is None else online_kv[i]
+            args = (i, x, cached, previous, cos, sin, state, oracle_pages)
+            if self.gradient_checkpointing and torch.is_grad_enabled() and (
+                x.requires_grad or i in self.adapted_layers
+            ):
+                x, scores, kv = checkpoint(self._layer, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                x, scores, kv = self._layer(*args)
+            if scores is not None:
+                pages[i] = scores
+            updated.append(kv)
+        logits = self.backbone.lm_head(model.norm(x[:, -logits_to_keep:]))
+        if self.verify and hash_prefix_kv(prefix.prefix_kv) != before:
+            raise AssertionError("historical prefix KV mutated")
+        return OnlineOutput(logits, state, pages, tuple(updated))
