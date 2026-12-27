@@ -1,10 +1,10 @@
 # ReMapKV (MEIS v2.1): Selective Address Revision over Immutable Long-Context Evidence
 
-**Status**: Revised Pre-Implementation Design & Falsification Plan (v2.1 — Post-Audit Redesign)  
+**Status**: Locked Implementation Plan (v2.1.1 — GPT-6.3 Astra Pro Turn-2 `CONDITIONAL GO` Amendments Incorporated)  
 **Date**: 2026-12-27  
 **Repository**: `https://github.com/erzhu419/MEIS`  
 **Branch**: `meis-v2-concentric-kv`  
-**Supersedes**: `md/MEIS_v2_concentric_kv_plan.md` (v2.0, `e817bdf`), incorporating every P0/M0 fix from the Round-1 GPT `6.3 Astra Pro` adversarial audit (`reviews/20261227_0959_meis_v2_plan_gpt63_astra_pro_review.md`).
+**Supersedes**: `md/MEIS_v2_concentric_kv_plan.md` (v2.0, `e817bdf`), incorporating Round-1 audit (`reviews/20261227_0959_meis_v2_plan_gpt63_astra_pro_review.md`) and Round-2 `CONDITIONAL GO` sign-off (`reviews/20261227_1020_meis_v2_1_gpt63_astra_pro_review.md`).
 
 ---
 
@@ -61,10 +61,14 @@ $$\Delta M = \alpha (v - M k) k^\top, \qquad \|k\|_2 = 1.$$
 For a fixed query $q$ with normalized address probe $\hat{q}$ and transport $\tilde{q} = q + \gamma P_Q M \hat{q}$, the query shift induced by $\Delta M$ is $\Delta q = \gamma \alpha (k^\top \hat{q}) P_Q (v - M k)$. Given immutable archive addresses $a_+$ (new target page) and $a_-$ (obsolete page), the exact linear routing-margin change $m(q) = \tilde{q}^\top (a_+ - a_-) / \sqrt{d_h}$ satisfies:
 $$\Delta m(q) = \frac{\gamma \alpha}{\sqrt{d_h}} \underbrace{(k^\top \hat{q})}_{\text{address selectivity}} \underbrace{(a_+ - a_-)^\top P_Q (v - M k)}_{\text{correction alignment}}.$$
 Simultaneously, for any unrelated query $q'$ (whose intended target vs. runner-up archive addresses are $a'_+, a'_-$), the collateral routing perturbation obeys:
-$$|\Delta m(q')| \le \frac{\gamma \alpha\, |k^\top \hat{q}'|\, \|a'_+ - a'_-\|_2\, \|P_Q\|_2\, \|v - M k\|_2}{\sqrt{d_h}}.$$
+$$|\Delta m(q')| \le \frac{|\gamma| \alpha\, |k^\top \hat{q}'|\, \|a'_+ - a'_-\|_2\, \|P_Q\|_2\, \|v - M k\|_2}{\sqrt{d_h}}.$$
+*(Scope note: this identity isolates one elementary write with fixed query, transport parameters, and archive addresses, excluding simultaneous damping or norm projection.)*
+
 **Two operational corollaries directly govern our experiments:**
 1. **Overwrite Sufficiency Margin**: For unit targets $v_{\text{old}} \ne v_{\text{new}}$, $M' k = (1-\alpha)v_{\text{old}} + \alpha v_{\text{new}}$ assigns higher similarity to $v_{\text{new}}$ than $v_{\text{old}}$ if and only if **$\alpha > 0.5$** (gate spikes alone do not prove revision; we measure post-update retrieval margins directly).
-2. **One-to-Many Leverage**: A single rule-key write $k_{\text{rule}}$ achieves leverage $N_{\text{affected}} \gg 1$ whenever $N_{\text{affected}}$ dependent queries share high alignment $|k_{\text{rule}}^\top \hat{q}_j|$, while unrelated queries stay near-orthogonal ($|k_{\text{rule}}^\top \hat{q}'| \approx 0$).
+2. **Signed Margin-Crossing & Rank-1 Boundary of One-to-Many Leverage (Amendment R2-02)**: Across multiple queries $j$ and archive pages $b$, one elementary write yields $\Delta s_{j,b} = c_j u_b$ where $c_j = \frac{\gamma_j \alpha}{\sqrt{d_h}} k^\top \hat{q}_j$ and $u_b = a_b^\top P_Q (v - Mk)$, so $\Delta S = c u^\top$ satisfies **$\operatorname{rank}(\Delta S) \le 1$**. Successful revision of query $j$ toward target $b_j^*$ requires the signed margin-crossing condition:
+   $$s_{j, b_j^*} - s_{j, b} + c_j (u_{b_j^*} - u_b) > 0 \qquad \forall b \ne b_j^*.$$
+   Hence high address alignment creates *potential* leverage, while signed correction alignment and rank-1 geometry determine feasibility: two positively aligned queries cannot simultaneously swap in opposite directions between the same two pages (`A→B` vs. `B→A`). Our benchmark therefore explicitly separates **(a) Compatible Global Rule Revisions** (rank-1 solvable) from **(b) Incompatible Permutation Revisions** (theoretical negative control characterizing the exact rank-1 single-head boundary).
 
 ### 2.2 Conditional Residual-Interference Separation (Formalizing Q1 vs. Interleaved `GDN → NSA`)
 For an unconstrained linear path where Layer $L$ writes $x'_t = x_t + B r_t$ into the residual stream and Layer $L+1$ computes $q_{\text{res}} = W_Q x'_t$, choosing $B = W_Q^\dagger \gamma P_Q$ (when $W_Q$ has full row rank) yields exact linear equivalence $q_{\text{res}} = q_{\text{explicit}} = W_Q x_t + \gamma P_Q r_t$. We explicitly build this **Exact Residual Simulator** in Gate 0 to verify numerical equivalence!
@@ -97,23 +101,28 @@ Start with **ONE editable associative address state $M \in \mathbb{R}^{d_v \time
    Use exact signed normalization $\operatorname{Norm}(z) = z / \max(\|z\|_2, \epsilon)$ (explicitly dropping v2.0's inaccurate SiLU/RMSNorm wording):
    - *Phase I (explicit binding factorization)*: $k_t = \operatorname{Norm}(W_a [h_t^{\text{entity}}; h_t^{\text{relation}}])$, $v_t = \operatorname{Norm}(W_b h_t^{\text{object}})$.
    - *Phase II (end-to-end contextual)*: causal ShortConv ($k=4$) + learned address/target projections trained with intervention pairs that change only the bound object while holding `(entity, relation)` fixed, monitoring same-binding cosine, different-binding separation, key Gram effective rank, and collision rate.
-2. **Separated Support & Innovation Signals (Closing P0-05)**:
+2. **Separated Support & Innovation Signals (Closing P0-05 & Amendment R2-01)**:
    Do **not** equate $\|Mk\|_2$ with Bayesian precision! Track four distinct scalars fed to the admission head $h_\phi$:
-   - Response strength: $s_t^{\text{resp}} = \|M_{c-1} k_t\|_2$.
-   - Directional key support (PSD Gram sketch $G_c = \rho G_{c-1} + \sum_{i \in \mathcal{T}_c} a_i k_i k_i^\top$, plus diagonal approximation & Kalman Delta uncertainty baseline):
-     $$f_t^{\text{sup}} = 1 - \lambda_g k_t^\top (G_{c-1} + \lambda_g I)^{-1} k_t \in [0, 1].$$
-   - Directional innovation: $\delta_t = \frac{1 - \cos(\hat{v}_t, v_t)}{2} \in [0, 1]$ (with $\cos(\hat{v}_t, v_t) = \frac{\langle \hat{v}_t, v_t \rangle}{\max(\|\hat{v}_t\|_2, \epsilon)}$).
-   - Hard-zero deadzone write gate (closing P0-03 — exact zero writes on distractors, NO positive minimum activity budget!):
+   - Response strength: $s_t^{\text{resp}} = \|M_{\text{prev}} k_t\|_2$.
+   - Directional key support via **Full Gram + Cholesky solve** (no explicit matrix inverse; Woodbury deferred; diagonal support included only as an explicit ablation since diagonal loses non-axis-aligned orthogonality!):
+     $$G_0 = 0, \qquad G_c = \rho G_{c-1} + \sum_{i \in \mathcal{T}_c} \alpha_i k_i k_i^\top \quad (\rho = 1 \text{ initially}, \lambda_g > 0),$$
+     $$(G_{\text{prev}} + \lambda_g I) Y = K, \qquad f_t^{\text{sup}} = \|k_t\|_2^2 - \lambda_g k_t^\top Y_t = k_t^\top G_{\text{prev}} (G_{\text{prev}} + \lambda_g I)^{-1} k_t \in [0, \|k_t\|_2^2].$$
+     *(Strictly equals $0$ at $k_t = 0$, closing the subunit/zero-key loophole! Computed in FP64 for Gate 0 reference and FP32 during mixed-precision training. Full $G$ state adds $O(d_k^2)$ persistent memory and $O(d_k^3/C + d_k^2)$ amortized compute, explicitly charged in resource matching!)*
+   - Guarded directional innovation ($\hat{v}_t = M_{\text{prev}} k_t$; mask invalid keys/values from admission):
+     $$\delta_t = \begin{cases} 0, & \min(\|\hat{v}_t\|_2, \|v_t\|_2) < \epsilon, \\ \frac{1}{2}\!\left(1 - \frac{\hat{v}_t^\top v_t}{\|\hat{v}_t\|_2 \|v_t\|_2}\right), & \text{otherwise.} \end{cases}$$
+   - Hard-zero deadzone write gate ($0 \le \tau < 1$, $0 \le \eta_t \le 1$; NO positive minimum activity budget; exact zero on distractors is tested empirically, never assumed!):
      $$p_t = \sigma\!\big(h_\phi(x_t, f_t^{\text{sup}}, s_t^{\text{resp}}, \delta_t)\big), \qquad g_t = \left[\frac{p_t - \tau}{1 - \tau}\right]_0^1, \qquad \alpha_t = \eta_t g_t \in [0, 1].$$
-   - *(Note on intra-chunk repeated addresses $A \to B \to A$)*: Start with exact sequential reference ($C=1$) to validate gate semantics; then introduce the corrected upper-triangular WY chunk recurrence ($C \in \{4, 16, 32\}$) and test both chunk-boundary evaluation AND **shortlisted candidate serialization** (chunk-parallel for $g_t = 0$ tokens, sequential gate recomputation on shortlisted active candidates within a chunk!).
+   - **Two Explicitly Separated Execution Modes (Closing Amendment R2-03 — No Adaptive Shortlist in Gate 0!)**:
+     - **Mode S ($C=1$ Sequential Semantic Reference, initial $\lambda = 0, \rho = 1$)**: Token-by-token dynamic gate computation and update; natively resolves intra-chunk double flips ($A \to B \to A$) because restoration sees intervening $B$.
+     - **Mode W ($C \in \{4, 16, 32\}$ Fixed-Gate Chunk WY Kernel)**: Applies pre-chunk scalar damping $D_c$ + corrected upper-triangular WY solve using predetermined chronological gates; verified numerically against an independent fixed-gate sequential loop with identical pre-chunk damping (while measuring behavioral drift vs. Mode S separately on double-flip stress tests!).
 3. **Dedicated Query Transport & Same-Score-Space Immutable Archive (Closing P0-06 & P0-07)**:
    - Readout & transport: $r_t = M_{c-1} \hat{q}_t$, $\tilde{q}_t = q_t + \gamma_t P_Q r_t$.
    - **Same-Score-Space Remote Retrieval (NoPE Semantic Remote Branch)**: Every frozen archive page $b$ (size $B=16$ in Day-1 synthetic; $B \in \{16, 32, 64\}$ at scale) stores **unrotated semantic keys** $K_b^{\text{sem}}$, values $V_b$, and page address summary $a_b$ (learned page key summary; Phase I uses address-only summaries excluding payloads!). Both coarse page scoring $s_{t,b} = \tilde{q}_t^\top a_b / \sqrt{d_h}$ AND remote fine attention $o_t^{\text{fine}} = \text{Attention}(\tilde{q}_t, K_{\mathcal{B}_t}^{\text{sem}}, V_{\mathcal{B}_t})$ operate in the **exact same unrotated semantic space** (while local sliding window $\mathcal{W}_t$ uses standard RoPE). A rotated-both ablation is run separately; we NEVER mix unrotated routing with rotated fine attention!
 4. **Training Objective (Closing P0-07 & M-04)**:
    $$\mathcal{L} = \mathcal{L}_{\text{task}} + \lambda_r \mathcal{L}_{\text{route}} + \lambda_a \mathcal{L}_{\text{addr}} + \lambda_e \mathcal{L}_{\text{event}}$$
    - $\mathcal{L}_{\text{route}}$: direct cross-entropy on deployed page logits $s_{t,b}$ toward gold pages $G_t$ (synthetic), or detached dense-attention block-mass KL distillation $\mathcal{L}_{\text{distill}}$ (NL mid-training), given **identically to all compared routers**!
-   - $\mathcal{L}_{\text{addr}}$: contrastive InfoNCE loss on $(M k_a, v_a)$ with **stale-binding and same-entity hard negatives** (eliminating M-04 constant-vector collapse!).
-   - $\mathcal{L}_{\text{event}}$: auxiliary binary admission loss on $p_t$ during synthetic training (so closed deadzone gates receive gradient!).
+   - $\mathcal{L}_{\text{addr}}$: contrastive InfoNCE loss on $(M k_a, v_a)$ with stale-binding and same-entity hard negatives, **explicitly excluding any negative semantically identical to the current target** (including restored historical values after $A \to B \to A$!).
+   - $\mathcal{L}_{\text{event}}$: auxiliary binary admission loss applied directly to admission logits $h_\phi$ during synthetic training (so closed deadzone gates receive clean gradients!).
    - **Fig. 3 Gradient-Conflict Telemetry**: Log pairwise cosine alignment $C_{ij} = \frac{\langle \nabla_\theta \mathcal{L}_i, \nabla_\theta \mathcal{L}_j \rangle}{\|\nabla_\theta \mathcal{L}_i\|\|\nabla_\theta \mathcal{L}_j\| + \epsilon}$ across training stages; do NOT add Pareto hypernetworks unless persistent destructive conflict is empirically observed.
 
 ### 3.2 Stage 2 (HOLD Until Gate 2 Passes — Concentric Two-Shell Extension for Gate 3)
@@ -130,8 +139,8 @@ Only unlocked **after** Stage 1 single-state `ReMapKV` passes Gate 0, Gate 1, an
 ### 4.1 Day-1 Counterfactual Alias & Rule-Revision Benchmark
 - **Primary Config**: 4,096 tokens (confirmed at 16,384 before Regime 2), 128 shuffled archive pages ($B=16$ tokens/page), 8 active aliases, primary remote read budget $K=1$ page (secondary $K=2$), memory chunk $C=16$, local window $W=128$, independent random 32-bit payloads per archive record; $\ge 2,048$ fresh paired episodes per seed; **3 initial seeds, 5 confirmation seeds** (uncertainty quantified across training seeds, not only episodes!).
 - **Counterfactual Paired Worlds**: Identical 128-page archive + identical initial binding (`Alias MIRA → K17`) + identical distractor suffix; forked only by revision (`Control: NOVA → K93` vs. `Revision: MIRA → K93`, uniformly sampled from the other 127 records). Randomize all names, positions, payloads, and templates independently per episode.
-- **Phase I (Address Isolation)**: Archive frozen separately from update stream; payloads blocked from entering recurrent state and compressed values; address-only page summaries; exactly $K=1$ remote page fetch required to copy the 32-bit payload (blind selector upper bound $P(\text{hit}) \le K/127 \approx 0.79\%$).
-- **Phase II (Full Realistic Competition)**: Restore full residual connections, contextual keys/values, all recurrent & attention output paths, interleaved recurrent–sparse layers, coarse attention, and trainable binding extraction.
+- **Phase I (Address Isolation)**: Archive frozen separately from update stream; payloads blocked from entering recurrent state and compressed values; address-only page summaries; deterministic payload copying from the selected page serves as the evaluation mechanism while page selection is trained via the differentiable routing objective $\mathcal{L}_{\text{route}}$ ($K=1$ remote page fetch; blind selector upper bound $P(\text{hit}) \le K/127 \approx 0.79\%$).
+- **Phase II (Full Realistic Competition)**: Restore full residual connections, contextual keys/values, all recurrent & attention output paths, interleaved recurrent–sparse layers, coarse attention, and trainable binding extraction. At 16K confirmation, **scale searchable archive page count proportionally alongside filler length** so retrieval difficulty genuinely grows!
 
 ### 4.2 Mandatory 12-Condition Stress Suite
 1. **No revision** (verify zero unnecessary memory edits & zero degradation)
@@ -143,7 +152,7 @@ Only unlocked **after** Stage 1 single-state `ReMapKV` passes Gate 0, Gate 1, an
 7. **Quoted / hypothetical / rejected revisions** (falsifies superficial salience shortcuts!)
 8. **Distractors mentioning the correct destination** (falsifies lexical shortcuts!)
 9. **Unrelated bindings preservation** (collateral damage $D_{\text{collateral}}$)
-10. **One-to-many global rule revision** (1 shared rule flip redirects many dependent entity queries without rewriting individual entity records — directly tests Fig. 1's leverage!)
+10. **One-to-many global rule revision (Split per Amendment R2-02)**: **(10a) Compatible Global Rule Revision** (rank-1 solvable) AND **(10b) Incompatible Permutation Revision** (rank-1 negative control characterizing the single-head theoretical boundary!)
 11. **Global rule + high-frequency local churn** (slow global rule + 200 noisy local entity updates — fair proving ground for Gate 3's 2nd shell!)
 12. **OOD generalization** (fresh aliases and unseen syntactic templates)
 
@@ -151,44 +160,48 @@ Only unlocked **after** Stage 1 single-state `ReMapKV` passes Gate 0, Gate 1, an
 On paired counterfactual episodes sharing the identical immutable archive:
 - Swap ONLY the address correction $\operatorname{do}(\Delta q_{\text{host}} \leftarrow \Delta q_{\text{donor}})$;
 - Swap ONLY $M$ (and Core vs. Periphery independently in Stage 2);
-- Swap **prefill-derived KV** vs. **final recurrent state $M$** independently (directly controlling for `Compute, Commit, Retrieve` `2612.23920`!);
-- Report target-page flip rate, stale-page suppression rate, answer flip rate, and **functional output sensitivity** $D_{\text{target}}$ vs. $D_{\text{collateral}}$ ($D_{\mathrm{KL}}(p_{\mathcal{M}}(\cdot|q) \,\|\, p_{\mathcal{M}'}(\cdot|q))$ on affected vs. unaffected probes).
+- In Phase II, swap **post-fork contextual KV** vs. **final recurrent state $M$** independently while fixing the immutable archive and other causal paths (directly controlling for `Compute, Commit, Retrieve` `2612.23920` without vacuous identical-archive swaps!);
+- Report target-page flip rate, stale-page suppression rate, answer flip rate, and **functional output sensitivity** $D_{\text{target}}$ vs. $D_{\text{collateral}}$ computed over **soft page / finite logit distributions** (avoiding $\infty$ KL on deterministic point masses!).
 
-### 4.4 Fair 8-Arm Comparison Matrix (Matched Serial Stages, Params, FLOPs, Traffic & Supervision)
-- **A0**: Standard NSA-style sparse router (no recurrent state)
-- **A1**: Parallel `GDN + NSA` (output fusion only)
-- **A2**: **Interleaved `GDN → NSA` (`laNSA`-style, primary practical competitor!)**
-- **A3**: Explicit residual query rewriting (plus **Exact Residual Simulator** $B = W_Q^\dagger \gamma P_Q$ for Gate 0 equivalence check!)
-- **A4**: Single-state `ReMapKV` (dedicated query side-channel, no event hierarchy)
-- **A5**: Two-state `ReMapKV` without event hierarchy (matched-plasticity periodic/CMS & random-admission controls!)
-- **A6**: Full two-shell event-driven `ReMapKV` (Stage 2 / Gate 3 only)
-- **A7**: Equal-capacity explicit alias table / learned resolver + identical sparse router
-- **Fairness & Systems Accounting (Closing M-01 & M-02)**: Match total trainable params, recurrent-state bytes, training FLOPs/tokens, **number of sequential memory-read + attention stages**, aggregate remote pages read across all heads/layers, auxiliary supervision, and **explicitly account for metadata bytes** (per-page summary + unrotated semantic keys + recurrent matrices) and prefill/decode complexity $T_{\text{decode}} = \Theta(L d_h / B + K B d_h + W d_h + S d_h^2)$ and $T_{\text{prefill}} = \Theta(L^2 d_h / B + \dots)$. Report bytes read/token, resident VRAM, offloaded bytes, and real wall-clock latency separately!
+### 4.4 Fair Comparison Matrix & Exact 2-Block Serial Pairing (Amendment §3.2)
+**Primary 2-Block Serial Pairing (Matched Serial Stages, Params, FLOPs, Traffic & Supervision)**:
+- **Block 1 Mixer + FFN-1**: A2 (`laNSA`-style) uses `GDN`; A3 (residual control) and A4 (`ReMapKV`) use the **exact same editable `(M, G)` state, update rule, admission network, auxiliary losses, and correction capacity**, differing ONLY in whether $\Delta q$ enters via residual stream (A3) vs. dedicated query side-channel (A4)!
+- **Block 2 Mixer + FFN-2**: Identical NoPE sparse remote reader + local RoPE attention across A2/A3/A4, sharing a single **$K=1$ remote page selection across heads** in the primary budget!
+- **4-Block Confirmation**: Prepend two identical local-only blocks (`L → L → GDN → NSA` vs. `L → L → M → NSA_Δq`), or repeat the 2-block pair under a declared $K=2$ total budget.
+- **Full Arm Roster**:
+  - **A0**: Standard NSA-style sparse router (no recurrent state; unmatched recurrent capacity reported explicitly)
+  - **A1**: Parallel `GDN + NSA` (output fusion only)
+  - **A2**: **Interleaved `GDN → NSA` (`laNSA`-style, primary full-package competitor)**
+  - **A3**: **Explicit residual query control** (identical `(M, G)` to A4; isolates communication topology!) + isolated **Exact Residual Simulator** ($B = W_Q^\dagger P_Q$, $r'_t = \gamma_t r_t$) for Gate 0 equivalence check
+  - **A4**: **Single-state `ReMapKV`** (dedicated query side-channel; Stage 1 primary model, including single-state equal-write-rate controls!)
+  - **A7**: Equal-capacity explicit alias table / learned resolver + identical sparse router (raw inputs in Phase II; parsed IDs treated strictly as oracle!)
+  - **A5 & A6 (Reserved Strictly for Stage 2 / Gate 3)**: Two-state without event hierarchy (matched-plasticity periodic CMS / random admission) and full two-shell event-driven `ReMapKV`.
+- **Fairness & Systems Accounting**: Charge BOTH $M$ and auxiliary support matrix $G$ (plus factorization workspace and unrotated semantic keys) into persistent-state and per-token byte budgets; report bytes read/token, resident VRAM, offloaded bytes, and real wall-clock latency separately!
 
 ---
 
 ## 5. Strict Preregistered Falsification Gates (GO / HOLD / STOP Rules)
 
 - **Gate 0 — Mathematical & Implementation Integrity (Blocks all training if any fail)**:
-  1. FP64 corrected upper-triangular WY vs. independent sequential loop: max abs error $< 10^{-10}$ (zero-gate & repeated-write chronological tests: 100% pass).
-  2. FP32 recurrence vs. reference on bounded tests $< 10^{-5}$ (long-sequence drift logged separately).
+  1. Mode W FP64 corrected upper-triangular WY vs. fixed-gate sequential loop: max abs error $< 10^{-10}$ (zero-gate & repeated-write chronological tests: 100% pass).
+  2. Mode W FP32 recurrence vs. reference on bounded tests $< 10^{-5}$ (long-sequence drift logged separately).
   3. Analytical backward vs. finite differences: relative error $< 10^{-4}$ on smooth cases.
-  4. Train/inference chunk semantics: bitwise-identical logical transitions; zero-write chunk leaves state bitwise unchanged; future-token perturbation produces zero change to earlier outputs.
-  5. Explicit transport vs. exact residual simulator ($B = W_Q^\dagger \gamma P_Q$): numerical equivalence verified.
-  6. Same-score-space NoPE envelope/routing invariant verified with zero violations beyond numerical tolerance.
+  4. True no-op zero-write chunk leaves `(M, G)` **bitwise identical**; mathematically equivalent kernels verified within numerical tolerances; future-token perturbation produces zero change to earlier outputs.
+  5. Isolated linear explicit transport vs. exact residual simulator ($B = W_Q^\dagger P_Q$, $r'_t = \gamma_t r_t$): numerical equivalence verified.
+  6. Direct NoPE score-reference and selected-page consistency checks (Quest deferred); zero/subunit key support $f_{\text{sup}}(0) = 0$ and guarded empty-prediction $\delta_t = 0$ verified; Mode S $A \to B \to A$ restoration verified under valid overwrite gates.
 
 - **Gate 1 — Minimal Mechanism Viability (Phase I Single-State `ReMapKV`)**:
   - Oracle-address retrieval $\ge 99\%$; blind one-page selector $\le 2\%$ on randomized flipped trials;
   - Post-revision target-page selection $\ge 95\%$; stale-page selection $\le 5\%$; both members of counterfactual pair answered correctly $\ge 90\%$;
-  - Unrelated-query degradation $\le 2$ pp ($D_{\text{collateral}}$ near zero);
+  - Unrelated-query degradation $\le 2$ pp ($D_{\text{collateral}}$ near zero on soft page distributions);
   - Counterfactual address-correction interchange success $\operatorname{do}(\Delta q_{\text{host}} \leftarrow \Delta q_{\text{donor}}) \ge 90\%$;
   - Chunk-offset variation $\le 5$ pp (otherwise explicitly scope claim to chunk-delayed remapping).
 
-- **Gate 2 — Irreducible Architectural Advantage (Phase II vs. `laNSA` A2 & All Baselines, Confirmed at 16K)**:
-  Must win across independent training seeds via at least one preregistered route:
-  - *Quality Route*: $\ge +5$ pp paired revision accuracy over strongest serial baseline (`laNSA` A2 / A3 / A7), positive lower bound of paired 95% CI across seeds, $\le 2$ pp unaffected-query degradation, matched remote traffic & compute; **OR**
-  - *Efficiency Route*: Non-inferiority within $1$ pp accuracy + $\ge 15\%$ lower measured end-to-end decoding latency (or declared resource reduction with no latency regression) under identical hardware/batch/length protocol.
-  - **HARD STOP**: If Stage-1 `ReMapKV` fails BOTH routes against `laNSA` A2 at 4K/16K, **STOP** — do not proceed to Gate 3 or Regime 2!
+- **Gate 2 — Irreducible Architectural Advantage (Phase II vs. Strongest Eligible `A2/A3/A7` Baseline, Confirmed at 16K)**:
+  Must win across paired independent training seeds against the **strongest eligible serial competitor (`A2`, `A3`, or `A7`, preselected on validation or beaten simultaneously)** via at least one preregistered route:
+  - *Quality Route*: $\ge +5$ pp paired revision accuracy over strongest eligible serial baseline, positive lower bound of paired 95% CI across seeds, $\le 2$ pp unaffected-query degradation, matched remote traffic & compute; **OR**
+  - *Efficiency Route*: Non-inferiority within $1$ pp accuracy (lower 95% CI bound $> -1$ pp across seeds) + $\ge 15\%$ lower measured end-to-end decoding latency (or declared resource reduction with no latency regression) under identical hardware/batch/length protocol.
+  - **HARD STOP**: If Stage-1 `ReMapKV` fails BOTH routes against the strongest eligible `A2 / A3 / A7` competitor at 4K/16K, **STOP** — do not proceed to Gate 3 or Regime 2!
 
 - **Gate 3 — Second Concentric Shell Must Earn Its Place (Stage 2 Only After Gate 2 Passes)**:
   Full two-shell `ReMapKV` (A6) MUST beat resource-matched single-state `ReMapKV` (A4) and matched-plasticity periodic CMS (A5) by either $\ge +3$ pp on the preregistered revision/interference/global-rule-plus-churn composite OR $\ge 30\%$ relative reduction in collateral retrieval errors at matched revision accuracy (including passing the `no-salience` ablation!). Otherwise permanently cut the 2nd shell and publish single-state `ReMapKV` cleanly.
