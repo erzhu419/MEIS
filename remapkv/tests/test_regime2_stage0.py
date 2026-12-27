@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 from itertools import combinations
 from types import SimpleNamespace
 
@@ -256,19 +257,85 @@ def test_prefix_state_causality_tail_flush_and_matched_donor_intervention(model)
 
 
 def test_parameter_and_adapter_flop_parity(model):
-    real = Qwen2Config(hidden_size=1536, num_hidden_layers=28,
-                       num_attention_heads=12, num_key_value_heads=2)
+    real = Qwen2Config(hidden_size=1536, num_hidden_layers=28, intermediate_size=8960,
+                       num_attention_heads=12, num_key_value_heads=2, vocab_size=151936)
     assert set(TRAINABLE_ARMS) == {"attuner_qlora", "residual_recurrent", "gdn_residual", "remapkv"}
     for cfg, layers in ((model.config, LAYERS), (real, (12, 16, 20, 24))):
-        ref = adapter_resource_profile(cfg, "remapkv", adapted_layers=layers)
-        for arm in TRAINABLE_ARMS:
-            profile = adapter_resource_profile(cfg, arm, adapted_layers=layers)
+        profiles, parity = runner._profiles(cfg, layers)
+        assert parity
+        ref = profiles["remapkv"]
+        backbone = adapter_resource_profile(cfg, "dense_frozen", layers)["total_request_flops_with_backbone"]
+        if cfg is real:
+            assert backbone == {"4096": 12_298_012_459_008, "16384": 66_212_720_148_480}
+        for arm, profile in profiles.items():
             if cfg is model.config:
                 reader = adapter(model, arm)
                 assert profile == reader.adapter_resource_profile()
                 assert profile["trainable_params"] == sum(p.numel() for p in reader.parameters() if p.requires_grad)
-            for metric in ("trainable_params", "estimated_adapter_flops_per_token"):
+            assert "estimated_adapter_flops_per_token" not in profile
+            for metric in ("trainable_params", "online_adapter_flops_per_token"):
                 assert ref[metric] > 0 and abs(profile[metric] / ref[metric] - 1) <= .08
+            assert profile["online_tokens"] == 32
+            static = arm == "attuner_qlora"
+            assert profile["static_zero_prefix_write_flops"] is static
+            prefix = profile["prefix_write_flops_per_token"]
+            assert (prefix == 0) is static
+            for length in (4096, 16384):
+                s = str(length)
+                total = profile["total_request_adapter_flops"][s]
+                assert total == length * prefix + 32 * profile["online_adapter_flops_per_token"]
+                assert profile["total_request_flops_with_backbone"][s] == total + backbone[s]
+                ratio = total / ref["total_request_adapter_flops"][s]
+                if static:
+                    assert ratio < .92
+                else:
+                    assert abs(ratio - 1) <= .08
+
+
+@pytest.mark.parametrize("arm", TRAINABLE_ARMS)
+@torch.no_grad()
+def test_profile_counts_actual_linear_uses_and_state_operations(model, arm):
+    reader = adapter(model, arm)
+    profile = reader.adapter_resource_profile(online_tokens=7)
+    prefix = reader.prefill(tokens(32)[:1])
+    linear_flops = []
+
+    def record(module, args, output):
+        linear_flops.append(2 * module.in_features * output.numel())
+
+    for layer in reader.adapters.modules():
+        if isinstance(layer, torch.nn.Linear):
+            layer.register_forward_hook(record)
+    state = reader.build_state(prefix)
+    # Per block, GDN predicts and updates M. Editable writes also update G,
+    # solve two triangular systems and factor the regularized Gram matrix.
+    block = sum(linear_flops)
+    if state is not None:
+        block += 4 * 32**2
+        if state.G is not None:
+            block += 4 * 32**2 + 32 * 33 * 65 // 6
+    assert profile["prefix_write_flops_per_token"] == block / 32
+    linear_flops.clear()
+    reader(prefix, tokens(7)[:1], state=state)
+    online = sum(linear_flops) + (2 * 7 * len(LAYERS) * 32**2 if state is not None else 0)
+    assert profile["online_adapter_flops_per_token"] * 7 == online
+    assert profile["total_request_adapter_flops"]["4096"] == 128 * block + online
+
+
+@pytest.mark.parametrize("metric", ["trainable_params", "online_adapter_flops_per_token", "4096", "16384"])
+def test_runner_rejects_parity_failure_in_each_budget(model, monkeypatch, metric):
+    ref = adapter_resource_profile(model.config, "remapkv", LAYERS)
+
+    def mismatched(config, arm, layers):
+        profile = adapter_resource_profile(config, arm, layers)
+        if metric.isdigit() and arm == "gdn_residual":
+            profile["total_request_adapter_flops"][metric] = .919 * ref["total_request_adapter_flops"][metric]
+        elif not metric.isdigit() and arm == "attuner_qlora":
+            profile[metric] = 1.081 * ref[metric]
+        return profile
+
+    monkeypatch.setattr(runner, "adapter_resource_profile", mismatched)
+    assert not runner._profiles(model.config, LAYERS)[1]
 
 
 @pytest.mark.parametrize("arm", ["remapkv", "residual_recurrent", "gdn_residual"])
@@ -286,7 +353,8 @@ def test_block_writer_against_sequential_equations(model, arm):
     for block in xs.split(32, dim=1):
         z = writer.project(F.silu(writer.features(block.mean(1))))
         if arm == "gdn_residual":
-            k, v = F.normalize(z[:, :32]), F.normalize(z[:, 32:64])
+            kv = torch.stack((z[:, :32], z[:, 32:64]), -1)
+            k, v = F.normalize(kv + writer.kv_mix(kv), dim=1).unbind(-1)
             M = z[:, 65, None, None].sigmoid() * M
             gate = z[:, 64].sigmoid()
             error = v - torch.einsum("bij,bj->bi", M, k)
@@ -376,15 +444,62 @@ def test_split_isolation_and_balanced_order():
     tokenizer = bench.TinyTokenizer()
     panels = []
     for split in ("train", "dev", "test"):
-        worlds = [bench.make_pair(tokenizer, 512, split, 13, index=i).control_doc for i in range(12)]
-        assert sum(w.gold_position < w.stale_position for w in worlds) == 6
-        assert len({w.update_recency for w in worlds}) > 1
-        entities = {x for w in worlds for x in (w.entity, w.unrelated_entity)}
-        codes = {x for w in worlds for x in (w.answer, w.stale, w.unrelated_answer)}
-        templates = {w.relation for w in worlds}
+        first, last, _, records, updates, questions = bench._SPLITS[split]
+        initial, shams = bench._NOTICES[split]
+        templates = {*records, *updates, *questions, initial, *shams}
+        entities = {f"{a} {b}" for a in first.split() for b in last.split()}
+        codes = set()
+        for length in (512, 4096, 16384):
+            pairs = [bench.make_pair(tokenizer, length, split, 13, index=i) for i in range(16)]
+            controls = [p.control_doc for p in pairs]
+            assert sum(w.gold_position < w.stale_position for w in controls) == len(pairs) // 2
+            assert len({w.update_recency for w in controls}) > 1
+            for pair in pairs:
+                a, b = pair.control_doc, pair.revision_doc
+                assert a.archive == b.archive
+                # Collect every record, including distractors that are never queried.
+                payloads = set(re.findall(r"(?m)^[A-Z0-9]{4}$", a.archive))
+                assert len(payloads) == a.archive.count(":\n")
+                assert {a.answer, a.stale, a.unrelated_answer} < payloads
+                codes.update(payloads)
+                payload_ids = {tuple(tokenizer.encode(code)) for code in payloads}
+                assert all(len(ids) == 4 for ids in payload_ids)
+                for world in (a, b):
+                    assert {world.entity, world.unrelated_entity} <= entities
+                    for text, ids in ((world.question, world.question_ids),
+                                      (world.unrelated_question, world.unrelated_question_ids)):
+                        assert all(code not in world.suffix + text for code in payloads)
+                        tail = world.prefix_ids[world.archive_len:] + ids
+                        assert payload_ids.isdisjoint(zip(tail, tail[1:], tail[2:], tail[3:]))
         panels.append((entities, codes, templates))
     for a, b in combinations(panels, 2):
         assert all(not (x & y) for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize("split", ["train", "dev", "test"])
+def test_sham_order_defeats_last_record_tag_heuristic(split):
+    tokenizer = bench.TinyTokenizer()
+    updates = bench._SPLITS[split][4]
+    paired_hits = revision_sham_first = control_sham_b2 = 0
+
+    def last_tag(world):
+        return re.findall(r"\[([A-Z][0-9])\]", world.archive + world.suffix)[-1]
+
+    for index in range(256):
+        pair = bench.make_pair(tokenizer, 4096, split, 31, index=index)
+        a, b = pair.control_doc, pair.revision_doc
+        assert a.prefix_ids[:a.archive_len] == b.prefix_ids[:b.archive_len]
+        shams = {t.format(tag=tag, name=a.entity) for t in bench._NOTICES[split][1] for tag in ("A1", "B2")}
+        sham, = shams.intersection(a.suffix.splitlines())
+        control_sham_b2 += "[B2]" in sham
+        lines = b.suffix.splitlines()
+        assert shams.intersection(lines) == {sham}
+        update, = {t.format(tag="B2", name=b.entity) for t in updates}.intersection(lines)
+        revision_sham_first += lines.index(sham) < lines.index(update)
+        paired_hits += (last_tag(a), last_tag(b)) == ("A1", "B2")
+    assert revision_sham_first == 128
+    assert control_sham_b2 >= 128
+    assert paired_hits / 256 < .60
 
 
 def test_diagnostic_payload_changes_and_uniform_position_translation(model):
@@ -422,6 +537,7 @@ def test_verify_only_cli_distinguishes_numeric_checks_from_oracle_competence(tmp
     run = json.loads(output.read_text())
     assert run["mode"] == "verify-only" and not run["reports"] and not run["verified"]
     report, = run["verification"]
+    assert report["oracle_eval_split"] == "test" and report["implementation_eval_split"] == "dev"
     assert report["prefix_kv_sha256_before"] == report["prefix_kv_sha256_after"]
     assert report["resource_parity"] and report["zero_adapter_equivalent"]
     for path in ("dense", "sparse"):
@@ -441,7 +557,9 @@ def test_two_step_smoke_cli(tmp_path):
     json.dumps(run, allow_nan=False)
     report, = run["reports"]
     assert report["arm"] == "remapkv" and report["steps"] == 2
-    for key in ("both_worlds_exact", "control_exact", "revision_exact", "stale_answer_rate"):
+    assert report["trained_eval_prefix_kv_immutable"] and report["trained_eval_prefix_kv_checks"] == 8
+    for key in ("both_worlds_exact", "control_exact", "revision_exact", "stale_answer_rate",
+                "evidence_removed_exact", "swapped_payload_paired_exact"):
         assert 0 <= report[key] <= 1
     for key in ("unrelated_degradation_pp", "state_shuffle_delta", "zero_state_delta",
                 "prefill_ms", "state_build_ms", "decode_ms_per_tok", "peak_vram_mb"):
@@ -451,22 +569,58 @@ def test_two_step_smoke_cli(tmp_path):
     assert "gate" in run
 
 
-def pilot_rows():
+def test_pilot_oracle_panel_and_trained_kv_corruption(monkeypatch, capsys):
+    greedy = runner._greedy
+    oracle_worlds = []
+    mutated = []
+
+    def observe(reader, prefix, world, *args, **kwargs):
+        result = greedy(reader, prefix, world, *args, **kwargs)
+        if kwargs.get("oracle"):
+            oracle_worlds.append(world.prefix_ids)
+            return world.answer_ids  # Isolate the trained-cache failure from random oracle accuracy.
+        if reader.arm == "remapkv" and not mutated:
+            # The final trained checkpoint has nonzero readout weights. The
+            # development zero-adapter verification has already passed.
+            assert reader.adapters.reads["1"].out.weight.count_nonzero()
+            prefix.prefix_kv[-1][1][0, 0, -1, -1] += 1
+            mutated.append(True)
+        return result
+
+    monkeypatch.setattr(runner, "_greedy", observe)
+    runner.main(["--pilot", "--model-path", "tiny", "--steps", "1", "--batch-size", "2",
+                 "--arm", "remapkv", "--seq-len", "256", "--eval-pairs", "1", "--seed", "9",
+                 "--device", "cpu", "--dtype", "fp32"])
+    run = json.loads(capsys.readouterr().out)
+    pair = runner.Panel(bench.TinyTokenizer(), 256, "test", 9, 32, 1)(0)
+    assert oracle_worlds == [pair.control_doc.prefix_ids, pair.revision_doc.prefix_ids]
+    report, = run["reports"]
+    assert report["oracle_eval_split"] == report["split"] == "test"
+    assert run["verification"][0]["passed"]
+    assert mutated and report["trained_eval_prefix_kv_checks"] == 8
+    assert report["trained_eval_prefix_kv_immutable"] is False
+    assert not report["prefix_kv_immutable"] and not run["verified"]
+
+
+def pilot_rows(seeds=(31, 32, 33)):
     return [
         dict(arm=arm, seed=seed, seq_len=length, mode="pilot", split="test", production_model=True,
+             model_architecture=runner.PRODUCTION_ARCHITECTURE.copy(), oracle_eval_split="test",
              model_path=runner.MODEL_PATH, dtype="bf16", lr=3e-4, lambda_route=.5, lambda_kl=.25,
              steps=1500, batch_size=4, eval_pairs=1024, oracle_both_worlds_exact=.85,
              prefix_kv_immutable=True, zero_adapter_equivalent=True, resource_parity=True,
+             trained_eval_prefix_kv_immutable=True, trained_eval_prefix_kv_checks=8192 if arm == "remapkv" else 4096,
              both_worlds_exact=(.98 if length == 16384 and arm == "remapkv" else .95),
-             unrelated_degradation_pp=2., state_shuffle_delta=.015, stripped_exact=.01)
-        for seed in (31, 32, 33) for length in (4096, 16384) for arm in TRAINABLE_ARMS
+             unrelated_degradation_pp=2., state_shuffle_delta=.015, zero_state_delta=.015,
+             swapped_payload_paired_exact=.85 * (.98 if length == 16384 else .95), evidence_removed_exact=.01)
+        for seed in seeds for length in (4096, 16384) for arm in TRAINABLE_ARMS
     ]
 
 
 def test_pilot_boundaries_and_incomplete_panels():
     rows = pilot_rows()
     gate = runner.evaluate_stage0a_gate(rows)
-    assert gate["decision"] == "GO" and all(gate["checks"].values())
+    assert gate["decision"] == gate["verdict"] == "GO" and all(gate["checks"].values())
     assert runner.evaluate_stage0a_gate(rows[1:])["decision"] == "INCOMPLETE"
     assert runner.evaluate_stage0a_gate(rows + rows)["decision"] == "INVALID"
     rows[0]["steps"] = 1499
@@ -475,13 +629,25 @@ def test_pilot_boundaries_and_incomplete_panels():
 
 @pytest.mark.parametrize("field,value,decision", [
     ("prefix_kv_immutable", False, "INVALID"),
+    ("trained_eval_prefix_kv_immutable", False, "INVALID"),
+    ("trained_eval_prefix_kv_checks", 0, "INVALID"),
+    ("oracle_eval_split", "dev", "INVALID"),
     ("zero_adapter_equivalent", False, "INVALID"),
     ("resource_parity", False, "INVALID"),
     ("lambda_kl", 0., "INVALID"),
+    ("lambda_route", .25, "INVALID"),
+    ("lambda_route", float("inf"), "INVALID"),
+    ("model_path", "/different/model", "INVALID"),
+    ("model_architecture", {"hidden_size": 1536}, "INVALID"),
+    ("dtype", "fp32", "INVALID"),
     ("oracle_both_worlds_exact", .84, "DIAGNOSTICALLY_INADEQUATE"),
     ("unrelated_degradation_pp", 2.1, "STOP"),
-    ("stripped_exact", .011, "STOP"),
+    ("evidence_removed_exact", .011, "STOP"),
     ("state_shuffle_delta", .0149, "STOP"),
+    ("zero_state_delta", 0., "STOP"),
+    ("zero_state_delta", .0149, "STOP"),
+    ("zero_both_worlds_exact", .98, "STOP"),
+    ("shuffled_both_worlds_exact", .98, "STOP"),
     ("both_worlds_exact", .979, "STOP"),
 ])
 def test_pilot_kill_switch(field, value, decision):
@@ -490,6 +656,71 @@ def test_pilot_kill_switch(field, value, decision):
         if r["arm"] == "remapkv" and r["seq_len"] == 16384:
             r[field] = value
     assert runner.evaluate_stage0a_gate(rows)["decision"] == decision
+
+
+@pytest.mark.parametrize("length", [4096, 16384])
+@pytest.mark.parametrize("value", [0., None, float("nan"), float("inf"), .80])
+def test_swapped_payload_must_track_evidence_in_each_panel(length, value):
+    rows = pilot_rows()
+    r = next(r for r in rows if r["arm"] == "remapkv" and r["seq_len"] == length)
+    if value is None:
+        del r["swapped_payload_paired_exact"]
+    else:
+        r["swapped_payload_paired_exact"] = value
+    gate = runner.evaluate_stage0a_gate(rows)
+    assert gate["verdict"] in ("INVALID", "STOP") and gate["reasons"]
+
+
+@pytest.mark.parametrize("field", [
+    "arm", "seed", "seq_len", "dtype", "steps", "batch_size", "eval_pairs", "model_path",
+    "model_architecture", "production_model", "lr", "lambda_kl", "lambda_route", "mode", "split",
+    "oracle_eval_split", "trained_eval_prefix_kv_checks", "trained_eval_prefix_kv_immutable",
+    "state_shuffle_delta", "zero_state_delta", "evidence_removed_exact",
+])
+def test_missing_pilot_field_fails_closed(field):
+    rows = pilot_rows()
+    del rows[-1][field]
+    gate = runner.evaluate_stage0a_gate(rows)
+    assert gate["verdict"] == ("STOP" if field == "zero_state_delta" else "INVALID")
+    assert gate["reasons"]
+
+
+@pytest.mark.parametrize("seeds", [(31, 32), (21, 22, 23), (11, 12, 13), (24, 25, 31)])
+def test_pilot_seeds_must_be_fresh_and_paired(seeds):
+    rows = pilot_rows(seeds)
+    assert runner.evaluate_stage0a_gate(rows)["verdict"] == "INVALID"
+    assert runner.evaluate_stage0a_gate(rows, require_pilot_eligibility=False)["verdict"] == "GO"
+
+
+def test_pilot_uses_all_fresh_seeds_for_paired_interval():
+    rows = pilot_rows((31, 32, 33, 34))
+    for row in rows:
+        if row["seed"] == 34 and row["seq_len"] == 16384 and row["arm"] == "remapkv":
+            row.update(both_worlds_exact=1., swapped_payload_paired_exact=.85)
+        if row["seq_len"] == 16384:
+            row.update(zero_state_delta=.0175, state_shuffle_delta=.0175)
+    gate = runner.evaluate_stage0a_gate(rows)
+    assert gate["verdict"] == "GO"
+    comparison = gate["lengths"]["16384"]["comparisons"]["attuner_qlora"]
+    assert comparison["advantage_pp"] == pytest.approx(3.5)
+    assert comparison["paired_95_lower_pp"] == pytest.approx(3.5 - 3.182446305 * .5)
+
+
+def test_oracle_must_pass_on_each_held_out_panel():
+    rows = pilot_rows()
+    for row in rows:
+        row["oracle_both_worlds_exact"] = .84 if row["seed"] == 31 else .96
+    assert runner.evaluate_stage0a_gate(rows)["verdict"] == "DIAGNOSTICALLY_INADEQUATE"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("lambda_route", 0.), ("lambda_route", -.1), ("steps", 1499), ("batch_size", 2), ("eval_pairs", 512),
+])
+def test_uniformly_ineligible_pilot_metadata(field, value):
+    rows = pilot_rows()
+    for row in rows:
+        row[field] = value
+    assert runner.evaluate_stage0a_gate(rows)["verdict"] == "INVALID"
 
 
 def test_insufficient_headroom_short_context_regression_and_paired_uncertainty():

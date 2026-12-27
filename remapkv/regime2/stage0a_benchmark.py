@@ -79,19 +79,19 @@ _SPLITS = {
 }
 _NOTICES = {
     "train": ("{name} starts on [A1].", (
-        "A request to use [B2] was rejected.",
-        "A rumor about a switch to [B2] was false.",
-        '"Use [B2]" was only a hypothetical example.',
+        "A past request to use [{tag}] for {name} was rejected.",
+        "A rumor about a past switch to [{tag}] for {name} was false.",
+        '"Use [{tag}] for {name}" was only a hypothetical example.',
     )),
     "dev": ("[A1] is in force for {name}.", (
-        "The office declined a change to [B2].",
-        "Reports of a move to [B2] were untrue.",
-        '"Apply [B2]" is an example only.',
+        "The office declined an earlier change to [{tag}] for {name}.",
+        "Reports of an earlier move to [{tag}] for {name} were untrue.",
+        '"Apply [{tag}] for {name}" is an example only.',
     )),
     "test": ("{name} began with [A1].", (
-        "The registrar denied a switch to [B2].",
-        "The claim that [B2] took over was false.",
-        '"Select [B2]" was just a draft.',
+        "The registrar denied a prior switch to [{tag}] for {name}.",
+        "The claim that {name} switched to [{tag}] last year was false.",
+        '"Select [{tag}] for {name}" was just a draft.',
     )),
 }
 _MASK = "0X0X"
@@ -186,9 +186,18 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, index=0):
     query = question.format(name=target) + footer
     preservation = question.format(name=unrelated) + footer
     initial, shams = _NOTICES[split]
-    initial = initial.format(name=target) + "\n" + shams[(design // 4) % len(shams)] + "\n"
+    initial = initial.format(name=target) + "\n"
+    # Cross sham tag and placement every four pairs. Rotate their assignment
+    # after each cycle of record order, recency, question and update templates
+    # so none of those factors predicts placement. Only the valid tag changes
+    # across worlds, keeping the sham uninformative about the correct answer.
+    sham_design = (design + design // 16) % 4
+    sham_after = sham_design % 2
+    sham_tag = ("A1", "B2")[sham_design // 2]
+    sham = shams[(design // 4) % len(shams)].format(tag=sham_tag, name=target) + "\n"
     update = updates[(design // 8) % 2] + "\n"
-    directives = [update.format(tag=tag, name=target) for tag in ("A1", "B2")]
+    directive = update + sham if sham_after else sham + update
+    directives = [directive.format(tag=tag, name=target) for tag in ("A1", "B2")]
     widths = [len(encode(text)) for text in directives]
 
     # Assign both candidates to different regions. Randomize their order and
@@ -261,20 +270,21 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, index=0):
     assert positions[0] // page_size != positions[1] // page_size
     pre, pre_ids = fill(gap - recency)
     post, post_ids = fill(recency)
+    update_recency = recency + (len(encode(sham)) if sham_after else 0)
 
     def world(i):
         pad, pad_ids = fill(max(widths) - widths[i])
         suffix = pre + pad + directives[i] + post
         prefix = archive_ids + pre_ids + pad_ids + encode(directives[i]) + post_ids
         assert len(prefix) == seq_len
-        assert all(code not in suffix + query + preservation for code, _ in codes[:2])
+        assert all(code not in suffix + query + preservation for code, _ in codes)
         return World(
             archive=archive, suffix=suffix, question=query, prefix_ids=prefix, question_ids=encode(query),
             entity=target, relation=relation, answer=codes[i][0], answer_ids=codes[i][1],
             stale=codes[1-i][0], stale_ids=codes[1-i][1],
             gold_position=positions[i], stale_position=positions[1-i],
             gold_page=positions[i] // page_size, stale_page=positions[1-i] // page_size,
-            archive_len=len(archive_ids), update_recency=recency,
+            archive_len=len(archive_ids), update_recency=update_recency,
             unrelated_entity=unrelated, unrelated_question=preservation,
             unrelated_question_ids=encode(preservation), unrelated_answer=codes[2][0],
             unrelated_answer_ids=codes[2][1],

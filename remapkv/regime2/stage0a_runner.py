@@ -1,7 +1,7 @@
 """Train, verify, and score the controlled Stage 0A transfer experiment.
 
 Run with python -m remapkv.regime2.stage0a_runner. Verification defaults to
-one 4K development pair on local Qwen2.5 weights. Smoke defaults to a tiny
+one 4K held-out oracle pair on local Qwen2.5 weights. Smoke defaults to a tiny
 offline fixture. A pilot defaults to seeds 31-33, both lengths, 1,500 updates
 at effective batch four, and 1,024 test pairs. Combine separate jobs by
 passing their concatenated reports lists to evaluate_stage0a_gate.
@@ -22,7 +22,7 @@ from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
 
 from . import stage0a_benchmark as bench
 from .rope_adapter import (
-    ARM_NAMES, DEFAULT_LAYERS, TRAINABLE_ARMS, RopeAdapter, adapter_resource_profile, hash_prefix_kv,
+    ARM_NAMES, DEFAULT_LAYERS, LENGTHS, TRAINABLE_ARMS, RopeAdapter, adapter_resource_profile, hash_prefix_kv,
 )
 
 
@@ -47,8 +47,13 @@ def training_loss(output, answer_ids, gold_pages, teacher_logits=None, *,
 
 
 MODEL_PATH = "/home/erzhu419/models/Qwen2.5-1.5B-Instruct"
-LENGTHS = (4096, 16384)
+PRODUCTION_ARCHITECTURE = dict(
+    model_type="qwen2", num_hidden_layers=28, hidden_size=1536, intermediate_size=8960,
+    num_attention_heads=12, num_key_value_heads=2, head_dim=128, max_position_embeddings=32768,
+    vocab_size=151936, tie_word_embeddings=True,
+)
 PILOT_SEEDS = (31, 32, 33)
+PHASE_II_SEEDS = {11, 12, 13, 21, 22, 23, 24, 25}
 COMPETITORS = tuple(a for a in TRAINABLE_ARMS if a != "remapkv")
 # Exact free generation from a large random codebook. Allow 1 percentage
 # point above the effectively zero floor, applied to individual answers.
@@ -84,12 +89,21 @@ def _worlds(pair):
 
 def _profiles(config, layers):
     profiles = {arm: adapter_resource_profile(config, arm, layers) for arm in TRAINABLE_ARMS}
-    parity = all(
-        abs(profile[key] / profiles["remapkv"][key] - 1) <= .08
+    ref = profiles["remapkv"]
+    static = profiles["attuner_qlora"]
+    per_token = all(
+        abs(profile[key] - ref[key]) <= .08 * ref[key]
         for profile in profiles.values()
-        for key in ("trainable_params", "estimated_adapter_flops_per_token")
+        for key in ("trainable_params", "online_adapter_flops_per_token")
     )
-    return profiles, parity
+    totals = ref["total_request_adapter_flops"]
+    recurrent = all(
+        abs(p["total_request_adapter_flops"][s] - totals[s]) <= .08 * totals[s]
+        for arm, p in profiles.items() if arm != "attuner_qlora"
+        for s in map(str, LENGTHS)
+    )
+    zero_write = static["static_zero_prefix_write_flops"] and static["prefix_write_flops_per_token"] == 0
+    return profiles, per_token and recurrent and zero_write
 
 
 @torch.no_grad()
@@ -140,13 +154,13 @@ def _greedy(reader, prefix, world, state=None, *, unrelated=False, override=None
 
 
 @torch.no_grad()
-def _verification(model, options, dev, seed, *, verify_decoding=False):
+def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
     result = _verify_implementations(model, options, dev(0).control_doc, seed)
     oracle = RopeAdapter(model, "oracle_evidence", **options, verify=verify_decoding).eval()
     sparse = RopeAdapter(model, "sparse_frozen", **options, verify=verify_decoding).eval()
     oracle_hits, stripped_hits = [], []
-    for i in range(dev.count):
-        pair = dev(i)
+    for i in range(primary.count):
+        pair = primary(i)
         hits = []
         for world in _worlds(pair):
             prefix = oracle.prefill(_ids(world.prefix_ids, model.device))
@@ -158,7 +172,8 @@ def _verification(model, options, dev, seed, *, verify_decoding=False):
             stripped_hits.append(_greedy(sparse, prefix, world) == world.answer_ids)
             del prefix
     result.update(
-        split="dev", eval_pairs=dev.count, oracle_both_worlds_exact=statistics.mean(oracle_hits),
+        implementation_eval_split=dev.split, split=primary.split, oracle_eval_split=primary.split,
+        eval_pairs=primary.count, oracle_both_worlds_exact=statistics.mean(oracle_hits),
         oracle_competent=statistics.mean(oracle_hits) >= .85,
         stripped_exact=statistics.mean(stripped_hits), removal_limit=REMOVAL_LIMIT,
         evidence_removed=statistics.mean(stripped_hits) <= REMOVAL_LIMIT,
@@ -261,13 +276,23 @@ def _evaluate(reader, test, delta_pos):
     results = defaultdict(list)
     distance, position = defaultdict(list), defaultdict(list)
     prefill_ms = build_ms = decode_ms = decoded = 0
+    immutable, checks = True, 0
+
+    def check_prefix(prefix, before):
+        # Bracket the entire lifetime of each cache, outside timing windows.
+        nonlocal immutable, checks
+        if hash_prefix_kv(prefix.prefix_kv) != before:
+            immutable = False
+        checks += 1
+
     for index in range(test.count):
         pair = test(index)
         worlds = _worlds(pair)
-        hosts, states = [], []
+        hosts, states, digests = [], [], []
         for world in worlds:
             prefix, elapsed = _time_call(device, reader.prefill, _ids(world.prefix_ids, device))
             prefill_ms += elapsed
+            digests.append(hash_prefix_kv(prefix.prefix_kv))
             state, elapsed = _time_call(device, reader.build_state, prefix)
             build_ms += elapsed
             hosts.append(prefix)
@@ -290,6 +315,7 @@ def _evaluate(reader, test, delta_pos):
                                         override=states[1-side]) == world.answer_ids)
                 zeros.append(_greedy(reader, hosts[side], world, states[side],
                                      override="zero") == world.answer_ids)
+            check_prefix(hosts[side], digests[side])
             bin_size = test.length // 4
             start = world.retrieval_distance // bin_size * bin_size
             distance[f"{start}-{start + bin_size - 1}"].append(hits[-1])
@@ -307,20 +333,26 @@ def _evaluate(reader, test, delta_pos):
             swap_hits = []
             for side, world in enumerate(_worlds(bench.swap_archive_payloads(pair))):
                 swapped = reader.prefill(_ids(world.prefix_ids, device))
+                before = hash_prefix_kv(swapped.prefix_kv)
                 swap_hits.append(_greedy(reader, swapped, world, states[side]) == world.answer_ids)
+                check_prefix(swapped, before)
                 del swapped
-            results["payload_swap_both_worlds_exact"].append(all(swap_hits))
+            results["swapped_payload_paired_exact"].append(all(swap_hits))
             for world in _worlds(bench.strip_evidence_payloads(pair)):
                 stripped = reader.prefill(_ids(world.prefix_ids, device))
+                before = hash_prefix_kv(stripped.prefix_kv)
                 rebuilt = reader.build_state(stripped)
-                results["stripped_exact"].append(_greedy(reader, stripped, world, rebuilt) == world.answer_ids)
+                results["evidence_removed_exact"].append(_greedy(reader, stripped, world, rebuilt) == world.answer_ids)
+                check_prefix(stripped, before)
                 del stripped
         translated = []
         for world, original in zip(worlds, predictions):
             ids = _ids(world.prefix_ids, device)
             positions = bench.shift_position_ids(torch.arange(ids.size(1), device=device)[None], delta_pos)
             shifted = reader.prefill(ids, positions)
+            before = hash_prefix_kv(shifted.prefix_kv)
             prediction = _greedy(reader, shifted, world, reader.build_state(shifted))
+            check_prefix(shifted, before)
             results["position_prediction_change_rate"].append(prediction != original)
             translated.append(prediction == world.answer_ids)
             position[str(world.query_position + delta_pos)].append(translated[-1])
@@ -329,6 +361,7 @@ def _evaluate(reader, test, delta_pos):
     metrics = {k: statistics.mean(v) for k, v in results.items()}
     both = metrics["both_worlds_exact"]
     metrics.update(
+        trained_eval_prefix_kv_immutable=immutable and checks > 0, trained_eval_prefix_kv_checks=checks,
         unrelated_degradation_pp=100 * (metrics["unrelated_control_exact"] - metrics["unrelated_revision_exact"]),
         state_shuffle_delta=both - metrics["shuffled_both_worlds_exact"] if remap else None,
         zero_state_delta=both - metrics["zero_both_worlds_exact"] if remap else None,
@@ -340,44 +373,101 @@ def _evaluate(reader, test, delta_pos):
     return metrics
 
 
-def evaluate_stage0a_gate(reports):
+def _gate_failure(reason, decision="INVALID"):
+    # Keep the original decision/reason API for callers combining partial jobs.
+    return dict(decision=decision, reason=reason, reasons=[reason],
+                verdict="INVALID" if decision == "INCOMPLETE" else decision)
+
+
+def _pilot_error(row, first):
+    """Validate a pilot row before comparing any experimental outcomes."""
+    locked = dict(mode="pilot", split="test", steps=1500, batch_size=4, eval_pairs=1024)
+    for key, expected in locked.items():
+        if type(row.get(key)) is not type(expected):
+            return _gate_failure(f"missing or invalid {key}")
+        if row[key] != expected:
+            return _gate_failure(f"locked pilot requires {key}={expected}", "INCOMPLETE")
+    if row.get("oracle_eval_split") != "test":
+        return _gate_failure("oracle_eval_split must be the held-out test panel")
+    if row.get("production_model") is not True or row.get("model_architecture") != PRODUCTION_ARCHITECTURE:
+        return _gate_failure("missing or invalid production model_architecture")
+    path = row.get("model_path")
+    if not isinstance(path, str) or not path.strip() or path == "tiny":
+        return _gate_failure("missing or invalid model_path")
+    if row.get("dtype") not in ("bf16", "fp32"):
+        return _gate_failure("missing or invalid dtype")
+    for key in ("lr", "lambda_kl", "lambda_route"):
+        value = row.get(key)
+        if type(value) not in (int, float) or not 0 <= value < math.inf or (key != "lambda_kl" and value == 0):
+            return _gate_failure(f"missing or invalid {key}")
+    for key in ("model_path", "dtype", "lr", "lambda_kl", "lambda_route"):
+        if row[key] != first.get(key):
+            return _gate_failure(f"unmatched {key}")
+
+
+def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True):
     """Apply §4.1 to final-checkpoint rows. Rates are fractions, margins are pp.
 
     Missing cells, shortened budgets, synthetic models or unmatched seed sets
     cannot establish a GO or a scientific STOP. Compare seed means, never
-    pooled individual answers. Three seeds give two degrees of freedom.
+    pooled individual answers. Disabling pilot eligibility is for diagnostics
+    only and still needs paired observations for the confidence interval.
     """
     rows = {}
-    for r in reports:
+    for r in reports or ():
+        if not isinstance(r, dict) or r.get("arm") not in ARM_NAMES:
+            return _gate_failure("missing or invalid arm")
         if r["arm"] not in TRAINABLE_ARMS:
             continue
+        for key in ("seq_len", "seed"):
+            if type(r.get(key)) is not int:
+                return _gate_failure(f"missing or invalid {key}")
         key = r["seq_len"], r["seed"], r["arm"]
         if key in rows:
-            return dict(decision="INVALID", reason="duplicate arm, length and seed")
+            return _gate_failure("duplicate arm, length and seed")
         rows[key] = r
     seeds = sorted({seed for _, seed, _ in rows})
+    if require_pilot_eligibility and PHASE_II_SEEDS.intersection(seeds):
+        return _gate_failure("training seeds overlap Phase-II seeds")
+    minimum = 3 if require_pilot_eligibility else 2
     required = {(length, seed, a) for length in LENGTHS for seed in seeds for a in TRAINABLE_ARMS}
-    if len(seeds) != 3 or set(rows) != required:
-        return dict(decision="INCOMPLETE", reason="need three paired seeds, both lengths and all four adapters")
+    if len(seeds) < minimum or set(rows) != required:
+        return _gate_failure(f"need at least {minimum} paired seeds, both lengths and all four adapters",
+                             "INCOMPLETE")
+    first = next(iter(rows.values()))
     for r in rows.values():
-        budget = (r.get("mode"), r.get("split"), r.get("steps"), r.get("batch_size"), r.get("eval_pairs"))
-        if budget != ("pilot", "test", 1500, 4, 1024) or r.get("production_model") is not True:
-            return dict(decision="INCOMPLETE", reason="requires the locked production pilot budget")
-        if not all(r.get(check) is True for check in (
-            "prefix_kv_immutable", "zero_adapter_equivalent", "resource_parity",
-        )):
-            return dict(decision="INVALID", reason="failed or missing implementation checks")
+        if require_pilot_eligibility:
+            error = _pilot_error(r, first)
+            if error:
+                return error
+        for check in ("prefix_kv_immutable", "trained_eval_prefix_kv_immutable",
+                      "zero_adapter_equivalent", "resource_parity"):
+            if r.get(check) is not True:
+                return _gate_failure(f"failed or missing {check}")
+        count = r.get("trained_eval_prefix_kv_checks")
+        if type(count) is not int or count <= 0:
+            return _gate_failure("missing or invalid trained_eval_prefix_kv_checks")
         ranges = {"both_worlds_exact": (0, 1), "oracle_both_worlds_exact": (0, 1)}
         if r["arm"] == "remapkv":
-            ranges.update(stripped_exact=(0, 1), state_shuffle_delta=(-1, 1),
-                          unrelated_degradation_pp=(-100, 100))
+            ranges.update(evidence_removed_exact=(0, 1), swapped_payload_paired_exact=(0, 1),
+                          state_shuffle_delta=(-1, 1), unrelated_degradation_pp=(-100, 100))
+            if r["seq_len"] == 16384:
+                ranges["zero_state_delta"] = (-1, 1)
         for field, (low, high) in ranges.items():
             if type(r.get(field)) not in (int, float) or not low <= r[field] <= high:
-                return dict(decision="INVALID", reason=f"missing or invalid {field}")
-    if len({(r["model_path"], r["dtype"], r["lr"], r["lambda_kl"], r["lambda_route"])
-            for r in rows.values()}) != 1:
-        return dict(decision="INVALID", reason="unmatched model or supervision")
+                decision = "STOP" if field == "zero_state_delta" else "INVALID"
+                return _gate_failure(f"missing or invalid {field}", decision)
+        # A stale derived delta must not hide a contradictory measured score.
+        for score, delta in (("zero_both_worlds_exact", "zero_state_delta"),
+                             ("shuffled_both_worlds_exact", "state_shuffle_delta")):
+            if score in r and delta in ranges:
+                value = r[score]
+                if (type(value) not in (int, float) or not 0 <= value <= 1 or
+                        abs(r["both_worlds_exact"] - value - r[delta]) > 1e-12):
+                    return _gate_failure(f"inconsistent {score} and {delta}", "STOP")
 
+    from scipy.stats import t
+    critical = float(t.ppf(.975, df=len(seeds) - 1))
     checks, details = {}, {}
     for length in LENGTHS:
         def column(arm, key):
@@ -393,14 +483,14 @@ def evaluate_stage0a_gate(reports):
         reference = accuracy("remapkv")
         comparisons = {}
         ceiling = max(statistics.mean(accuracy(a)) for a in COMPETITORS)
-        checks[f"oracle_{label}"] = min(
-            statistics.mean(column(a, "oracle_both_worlds_exact")) for a in TRAINABLE_ARMS
-        ) >= .85
+        checks[f"oracle_{label}"] = all(
+            min(column(a, "oracle_both_worlds_exact")) >= .85 for a in TRAINABLE_ARMS
+        )
         checks[f"headroom_{label}"] = ceiling <= .95 + 1e-12
         for arm in COMPETITORS:
             paired = [100 * (r - c) for r, c in zip(reference, accuracy(arm))]
             advantage = statistics.mean(paired)
-            lower = advantage - 4.302652729749464 * statistics.stdev(paired) / math.sqrt(3)
+            lower = advantage - critical * statistics.stdev(paired) / math.sqrt(len(seeds))
             comparisons[arm] = dict(advantage_pp=advantage, paired_95_lower_pp=lower)
             checks[f"advantage_{arm}_{label}"] = advantage + 1e-10 >= (3 if length == 16384 else 0)
             if length == 16384:
@@ -409,16 +499,27 @@ def evaluate_stage0a_gate(reports):
         gain = statistics.mean(reference) - ceiling
         shuffle = average("state_shuffle_delta")
         checks[f"state_{label}"] = gain <= 0 or shuffle + 1e-12 >= .5 * gain
+        if length == 16384:
+            checks[f"zero_state_{label}"] = average("zero_state_delta") + 1e-12 >= .5 * gain
         checks[f"unrelated_{label}"] = average("unrelated_degradation_pp") <= 2 + 1e-10
-        checks[f"evidence_{label}"] = 0 <= average("stripped_exact") <= REMOVAL_LIMIT
+        checks[f"evidence_{label}"] = max(column("remapkv", "evidence_removed_exact")) <= REMOVAL_LIMIT
+        checks[f"swapped_payload_{label}"] = all(
+            swapped + 1e-12 >= .85 * original
+            for swapped, original in zip(column("remapkv", "swapped_payload_paired_exact"), reference)
+        )
         details[label] = dict(comparisons=comparisons, headroom_pp=100 * (1 - ceiling),
                               unrelated_degradation_pp=average("unrelated_degradation_pp"),
-                              state_shuffle_delta_pp=100 * shuffle, stripped_exact=average("stripped_exact"))
+                              state_shuffle_delta_pp=100 * shuffle,
+                              swapped_payload_paired_exact=average("swapped_payload_paired_exact"),
+                              evidence_removed_exact=average("evidence_removed_exact"))
+        if length == 16384:
+            details[label]["zero_state_delta_pp"] = 100 * average("zero_state_delta")
     if any(not value for name, value in checks.items() if name.startswith(("oracle_", "headroom_"))):
         decision = "DIAGNOSTICALLY_INADEQUATE"
     else:
         decision = "GO" if all(checks.values()) else "STOP"
-    return dict(decision=decision, seeds=seeds, checks=checks, lengths=details, removal_limit=REMOVAL_LIMIT)
+    return dict(decision=decision, verdict=decision, reasons=[k for k, passed in checks.items() if not passed],
+                seeds=seeds, checks=checks, lengths=details, removal_limit=REMOVAL_LIMIT)
 
 
 def _arguments(argv):
@@ -478,18 +579,19 @@ def _run_arm(model, options, arm, seed, train, test, checks, args):
     after = _gpu_exclusive(device)
     peak = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0
     cfg = model.config
-    production = (args.model_path != "tiny" and
-                  (cfg.num_hidden_layers, cfg.hidden_size, cfg.num_attention_heads,
-                   cfg.num_key_value_heads, cfg.max_position_embeddings) == (28, 1536, 12, 2, 32768))
+    architecture = {key: getattr(cfg, key, None) for key in PRODUCTION_ARCHITECTURE}
+    architecture["head_dim"] = architecture["head_dim"] or cfg.hidden_size // cfg.num_attention_heads
+    production = args.model_path != "tiny" and architecture == PRODUCTION_ARCHITECTURE
     return dict(
-        mode=args.mode, model_path=args.model_path, production_model=production,
+        mode=args.mode, model_path=args.model_path, production_model=production, model_architecture=architecture,
         device=str(device), dtype=args.dtype, arm=arm, seed=seed, seq_len=test.length, split=test.split,
         steps=args.steps if arm in TRAINABLE_ARMS else 0, batch_size=args.batch_size,
         eval_pairs=test.count, lr=args.lr, lambda_kl=args.lambda_kl, lambda_route=args.lambda_route,
         last_train_loss=last_loss, adapter_resources=reader.adapter_resource_profile(),
         peak_vram_mb=peak, gpu_exclusive_samples=[before, after],
-        **{k: checks[k] for k in ("prefix_kv_immutable", "zero_adapter_equivalent",
-                                   "resource_parity", "oracle_both_worlds_exact")},
+        prefix_kv_immutable=checks["prefix_kv_immutable"] and metrics["trained_eval_prefix_kv_immutable"],
+        **{k: checks[k] for k in ("zero_adapter_equivalent", "resource_parity",
+                                   "oracle_both_worlds_exact", "oracle_eval_split")},
         **metrics,
     )
 
@@ -506,10 +608,10 @@ def main(argv=None):
                 return Panel(tokenizer, length, split, seed, options["page_size"], args.eval_pairs)
 
             dev = panel("dev")
-            test = panel("test") if args.mode == "pilot" else dev
+            test = dev if args.mode == "smoke" else panel("test")
             if length + args.delta_pos + len(dev(0).control_doc.question_ids) + 4 > model.config.max_position_embeddings:
                 raise ValueError("shifted sequence exceeds the model context")
-            checks = _verification(model, options, dev, seed, verify_decoding=args.mode == "verify-only")
+            checks = _verification(model, options, dev, test, seed, verify_decoding=args.mode == "verify-only")
             verification.append(dict(seq_len=length, seed=seed, **checks))
             if args.mode == "verify-only":
                 continue
@@ -517,8 +619,9 @@ def main(argv=None):
                 raise RuntimeError("implementation verification failed before training")
             for arm in args.arm:
                 reports.append(_run_arm(model, options, arm, seed, panel("train"), test, checks, args))
+    verified = all(v["passed"] for v in verification) and all(r["prefix_kv_immutable"] for r in reports)
     result = dict(mode=args.mode, model_path=args.model_path, settings=options, verification=verification,
-                  verified=all(v["passed"] for v in verification), reports=reports,
+                  verified=verified, reports=reports,
                   gate=evaluate_stage0a_gate(reports))
     payload = json.dumps(result, indent=2, allow_nan=False)
     if args.out_json is not None:

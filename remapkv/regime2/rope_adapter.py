@@ -21,6 +21,7 @@ from remapkv import core
 TRAINABLE_ARMS = ("attuner_qlora", "residual_recurrent", "gdn_residual", "remapkv")
 ARM_NAMES = ("dense_frozen", "sparse_frozen", *TRAINABLE_ARMS, "oracle_evidence")
 DEFAULT_LAYERS = (12, 16, 20, 24)
+LENGTHS = (4096, 16384)
 WIDTH = BLOCK = 32
 KV = tuple[tuple[Tensor, Tensor], ...]
 
@@ -154,7 +155,14 @@ class PrefixWriter(nn.Module):
         self.gdn = gdn
         self.features = nn.Linear(hidden, bottleneck, bias=False)
         self.project = nn.Linear(bottleneck, 2 * WIDTH + (2 if gdn else 1), bias=False)
-        if not gdn:
+        if gdn:
+            # Share a nonlinear key/value projection over the 32 coordinates.
+            # It adds capacity to the cheaper GDN write without enlarging the
+            # state or paying for 32 independent sets of weights on small models.
+            self.kv_mix = nn.Sequential(
+                nn.Linear(2, 2 * WIDTH, bias=False), nn.SiLU(), nn.Linear(2 * WIDTH, 2, bias=False),
+            )
+        else:
             self.stats = nn.Linear(3, 1, bias=False)
 
     def _admit(self, logit, support, response, innovation):
@@ -170,8 +178,12 @@ class PrefixWriter(nn.Module):
                 last = hidden[:, -tail:].mean(1, keepdim=True, dtype=torch.float32)
                 pooled = torch.cat((pooled, last), dim=1)
             projected = self.project(F.silu(self.features(pooled)))
-            k, valid_k = core.signed_norm(projected[..., :WIDTH])
-            v, valid_v = core.signed_norm(projected[..., WIDTH:2 * WIDTH])
+            k, v = projected[..., :2 * WIDTH].chunk(2, dim=-1)
+            if self.gdn:
+                kv = torch.stack((k, v), dim=-1)
+                k, v = (kv + self.kv_mix(kv)).unbind(-1)
+            k, valid_k = core.signed_norm(k)
+            v, valid_v = core.signed_norm(v)
             gates = projected[..., 2 * WIDTH:]
             M = projected.new_zeros(hidden.size(0), WIDTH, WIDTH)
             G = None if self.gdn else torch.zeros_like(M)
@@ -213,14 +225,27 @@ def _dimensions(config, count):
     hidden = config.hidden_size
     head_dim = getattr(config, "head_dim", None) or hidden // config.num_attention_heads
     output = config.num_attention_heads * head_dim
-    # Match the recurrent matvec and amortized block work with useful writer
-    # parameters. A modest lower bound keeps the production writer expressive.
+    # Size the static rank between recurrent parameter count and online
+    # MACs. The static reader never processes prefix tokens.
     bottleneck = max(4 * count, round((count * WIDTH**2 + 320) / (hidden + 2 * WIDTH + 1)))
     read = count * (WIDTH * (hidden + output) + hidden)
     write = bottleneck * (hidden + 2 * WIDTH + 1) + 3
-    macs = read + count * WIDTH**2 + (write + 4 * WIDTH**2 + WIDTH**3 / 6) / BLOCK
-    rank = round(((read + write + macs) / 2) / (count * (hidden + output)))
+    online_macs = read + count * WIDTH**2
+    rank = round((read + write + online_macs) / (2 * count * (hidden + output)))
     return hidden, output, bottleneck, rank
+
+
+def _backbone_flops(config, seq_len, online_tokens):
+    """Logical causal forward work, two FLOPs per MAC, one logit vector per online token."""
+    h = config.hidden_size
+    d = getattr(config, "head_dim", None) or h // config.num_attention_heads
+    q, kv = d * config.num_attention_heads, d * config.num_key_value_heads
+    tokens = seq_len + online_tokens
+    # Q/K/V/O and the three gated MLP projections. The diagnostic sparse
+    # implementation scans all past keys and multiplies by the full V tensor.
+    linear = tokens * (2 * h * (q + kv) + 3 * h * config.intermediate_size)
+    attention = q * tokens * (tokens + 1)  # QK and AV on the causal triangle
+    return 2 * (config.num_hidden_layers * (linear + attention) + online_tokens * h * config.vocab_size)
 
 
 class _Adapters(nn.Module):
@@ -241,31 +266,43 @@ class _Adapters(nn.Module):
         for i in layers:
             self.reads[str(i)] = _Read(hidden, output, rank, self.writer is not None)
 
-    def profile(self):
-        """MAC-based forward estimate, with a separate prefix and online ledger.
+    def profile(self, config, online_tokens):
+        """Forward matrix FLOPs for one request, keyed by prefix length as in JSON.
 
-        Charge each linear weight once per use, one Mq per recurrent read and
-        one update per 32 prefix tokens. Editable updates include Cholesky,
-        two triangular solves, prediction and two outer products. GDN uses a
-        prediction and one outer product. Excludes elementwise operations,
-        pooling, routing and frozen backbone work shared by the comparisons.
-        The combined rate sums one online token and one amortized prefix token.
+        Count two FLOPs per MAC, including each use of a shared projection.
+        Exclude elementwise work, pooling, mask construction and page ranking.
+        Both workloads contain whole writer blocks. No prefix LM head is run.
         """
         n = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        read = sum(p.numel() for p in self.reads.parameters())
-        write = 0
+        online = 2 * sum(p.numel() for p in self.reads.parameters())
+        block = 0
         if self.writer is not None:
-            write = n - read
-            write += 2 * WIDTH**2 if self.writer.gdn else 4 * WIDTH**2 + WIDTH**3 / 6
-            read += len(self.reads) * WIDTH**2
-        return dict(trainable_params=n, estimated_adapter_flops_per_token=round(2 * (read + write / BLOCK)),
-                    online_flops_per_token=2 * read, prefix_flops_per_block=round(2 * write))
+            online += 2 * len(self.reads) * WIDTH**2
+            block = 2 * sum(p.numel() for p in self.writer.parameters())
+            block += 4 * WIDTH**2  # prediction and rank-one state update
+            if self.writer.gdn:
+                shared = sum(p.numel() for p in self.writer.kv_mix.parameters())
+                block += 2 * (WIDTH - 1) * shared  # first use already counted
+            else:
+                # Gram update, two triangular solves and Cholesky. Column j
+                # uses j MACs and one division/sqrt on each remaining row.
+                block += 4 * WIDTH**2 + sum((WIDTH - j) * (2 * j + 1) for j in range(WIDTH))
+        totals = {str(s): (s // BLOCK) * block + online_tokens * online for s in LENGTHS}
+        return dict(
+            trainable_params=n, online_adapter_flops_per_token=online,
+            prefix_write_flops_per_token=block / BLOCK, prefix_flops_per_block=block,
+            static_zero_prefix_write_flops=self.writer is None and bool(self.reads),
+            online_tokens=online_tokens, total_request_adapter_flops=totals,
+            total_request_flops_with_backbone={
+                str(s): totals[str(s)] + _backbone_flops(config, s, online_tokens) for s in LENGTHS
+            },
+        )
 
 
-def adapter_resource_profile(config, arm, adapted_layers=DEFAULT_LAYERS):
+def adapter_resource_profile(config, arm, adapted_layers=DEFAULT_LAYERS, *, online_tokens=32):
     """Count the actual modules without allocating backbone weights or consuming RNG."""
     with torch.device("meta"):
-        return _Adapters(config, arm, adapted_layers).profile()
+        return _Adapters(config, arm, adapted_layers).profile(config, online_tokens)
 
 
 class RopeAdapter(nn.Module):
@@ -298,8 +335,8 @@ class RopeAdapter(nn.Module):
         self.backbone.eval()
         return self
 
-    def adapter_resource_profile(self):
-        return self.adapters.profile()
+    def adapter_resource_profile(self, *, online_tokens=32):
+        return self.adapters.profile(self.backbone.config, online_tokens)
 
     @torch.no_grad()
     def prefill(self, prefix_ids, position_ids=None):
