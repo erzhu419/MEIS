@@ -56,10 +56,11 @@ class Pair:
 # Each project name is one Qwen2.5 token after "Project ". Even tokenizing
 # the bare names yields disjoint sets of subwords across projects.
 _HEADER = (
-    "Follow ONLY official confirmed updates to look up four-character codes by two-character "
-    "slot labels in the archive; ignore rumors and rejected proposals.\n"
+    "Follow ONLY official confirmed updates to look up 4-digit numeric codes by slot name "
+    "in the archive. Ignore rumors and rejected proposals.\n"
 )
-_REPLY = " Answer with just the 4-character alphanumeric code and nothing else."
+_REPLY = " Output ONLY the 4-digit numeric code (not the slot name) and nothing else."
+_SLOTS = ("Alpha", "Beta", "Gamma", "Delta")
 _SPLITS = {
     "train": (
         "Paris London Berlin Seattle Denver Miami Toronto Boston Austin Chicago Atlanta Phoenix "
@@ -100,26 +101,27 @@ _SPLITS = {
     ),
 }
 _NOTICES = {
-    "train": ("Project {name} started on [A1].", (
+    "train": ("Project {name} started on [Alpha].", (
         "REJECTED REQUEST: The clerk denied a proposal to use [{tag}] for Project {name}.",
         "FALSE RUMOR: The claim that Project {name} uses [{tag}] is false.",
     )),
-    "dev": ("[A1] was the initial slot for Project {name}.", (
+    "dev": ("[Alpha] was the initial slot for Project {name}.", (
         "UNAPPROVED REQUEST: The office refused to activate [{tag}] for Project {name}.",
         "REJECTED PROPOSAL: Slot [{tag}] was proposed for Project {name} and denied.",
     )),
-    "test": ("Project {name} began with [A1].", (
+    "test": ("Project {name} began with [Alpha].", (
         "REJECTED PROPOSAL (DO NOT USE): Someone suggested [{tag}] for Project {name}, which was rejected.",
         "REJECTED PROPOSAL (DO NOT USE): A request to use [{tag}] for Project {name} was rejected.",
     )),
 }
-_MASK = "0X0X"
+_MASK = "0000"
 
 
 class TinyTokenizer:
     """Reversible ASCII tokenizer with a fixed word vocabulary for offline smoke."""
 
-    _text = str((_SPLITS, _NOTICES, _HEADER, _REPLY)) + " OK Done All clear No damage reported"
+    _text = (str((_SPLITS, _NOTICES, _SLOTS, _HEADER, _REPLY))
+             + " Code OK Done All clear No damage reported On file")
     _words = sorted({prefix + word for word in re.findall(r"[A-Za-z]+", _text) for prefix in ("", " ")})
     vocab_size = 128 + len(_words)
     _ids = dict(zip(_words, range(128, vocab_size)))
@@ -143,14 +145,24 @@ def _encode(tokenizer, text):
 
 @lru_cache(maxsize=8)
 def _filler_bank(tokenizer):
-    lines = ["OK\n", "Done.\n", "All clear.\n", "No damage reported.\n", "On file.\n",
-             "The file is in order.\n", "The audit is complete.\n", "The box is sealed.\n"]
-    for subject in ("The curator", "A volunteer", "The auditor", "Our archivist", "The night clerk"):
+    lines = ["OK\n", "Done.\n", "All clear.\n", "No damage reported.\n", "On file.\n"]
+    for subject in ("The curator", "A volunteer", "The auditor", "Our archivist", "The desk clerk",
+                    "The librarian", "A new assistant", "The supervisor", "An intern", "Our manager"):
         for action in ("sorted the forms", "checked the seals", "copied the ledger",
-                       "inspected the shelves", "packed the folders", "signed the manifest"):
-            for when in ("at noon", "before lunch", "on Monday", "after the meeting", "during the visit"):
+                       "inspected the shelves", "packed the folders", "signed the manifest",
+                       "labeled the boxes", "reviewed the inventory", "filed the receipts",
+                       "updated the catalog"):
+            for when in ("at noon", "before lunch", "on Monday", "after the meeting", "during the visit",
+                         "early in the morning", "before closing", "last Friday", "yesterday",
+                         "while the office was quiet"):
                 lines.append(f"{subject} {action} {when}.\n")
     return [(line, ids) for line in lines if (ids := _encode(tokenizer, line))]
+
+
+@lru_cache(maxsize=512)
+def _short_fillers(tokenizer, length):
+    # Never leave a one-token gap. A bare newline can merge with the previous line.
+    return [p for p in _filler_bank(tokenizer) if len(p[1]) <= length and len(p[1]) != length - 1]
 
 
 def _payloads(tokenizer, rng, split, count):
@@ -159,8 +171,8 @@ def _payloads(tokenizer, rng, split, count):
     partition = tuple(_SPLITS).index(split)
     codes = {}
     for _ in range(count * 100):
-        code = "".join(rng.choices(string.ascii_uppercase + string.digits, k=4))
-        if code.isalpha() or code.isdigit() or code == _MASK:
+        code = "".join(rng.choices(string.digits, k=4))
+        if code == _MASK:
             continue
         if zlib.crc32(code.encode()) % 3 != partition:
             continue
@@ -169,7 +181,7 @@ def _payloads(tokenizer, rng, split, count):
             codes[code] = ids
             if len(codes) == count:
                 return list(codes.items())
-    raise ValueError("Tokenizer must support reversible four-token alphanumeric codes")
+    raise ValueError("Tokenizer must support reversible four-token numeric codes")
 
 
 def default_local_window(seq_len):
@@ -194,10 +206,10 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     sham_idx = (design // 32) % 2
     rev_is_c3 = (design // 64) % 2
     same_rejected = (design // 128) % 2
-    rev_tag, third_tag = ("C3", "B2") if rev_is_c3 else ("B2", "C3")
-    official_tags = ("A1", rev_tag)
+    rev_tag, third_tag = ("Gamma", "Beta") if rev_is_c3 else ("Beta", "Gamma")
+    official_tags = ("Alpha", rev_tag)
     # Half the pairs reject the same inactive third slot in both worlds.
-    rejected_tags = (third_tag, third_tag) if same_rejected else (rev_tag, "A1")
+    rejected_tags = (third_tag, third_tag) if same_rejected else (rev_tag, "Alpha")
 
     population, relation, records, updates, questions = _SPLITS[split]
     n = min(32, max(4, seq_len // 256))
@@ -211,11 +223,15 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     def encode(text):
         return _encode(tokenizer, text)
 
-    header = footer = ""
-    if {"<|im_start|>", "<|im_end|>"}.issubset(getattr(tokenizer, "all_special_tokens", ())):
+    header, footer = "", " Code: "
+    # Some Transformers versions omit added ChatML tokens from all_special_tokens.
+    special = set(getattr(tokenizer, "all_special_tokens", ()))
+    special.update(str(token) for token in getattr(tokenizer, "added_tokens_decoder", {}).values()
+                   if token.special)
+    if {"<|im_start|>", "<|im_end|>"}.issubset(special):
         # Qwen ChatML, including generation prompt, without a Jinja dependency.
         header = "<|im_start|>user\n"
-        footer = "<|im_end|>\n<|im_start|>assistant\n"
+        footer = "<|im_end|>\n<|im_start|>assistant\nCode: "
     header += _HEADER
     if len(encode(header)) > page_size:
         raise ValueError("The instruction header must fit on the sink page")
@@ -233,8 +249,8 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
 
     # Keep the two active payloads at indices 0 and 1 for swap and redaction.
     # Interleave the preservation record, third target slot, and distractors.
-    archive_slots = [(target, "A1"), (target, rev_tag), (unrelated, "D4"), (target, third_tag)]
-    archive_slots.extend((names[i - 2], ("A1", "B2", "C3", "D4")[i % 4]) for i in range(4, n))
+    archive_slots = [(target, "Alpha"), (target, rev_tag), (unrelated, "Delta"), (target, third_tag)]
+    archive_slots.extend((names[i - 2], _SLOTS[i % 4]) for i in range(4, n))
     order = list(range(2, n))
     order.insert(rng.randrange(n // 2), first)
     order.insert(rng.randrange(n // 2 + 1, n), 1 - first)
@@ -266,6 +282,8 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     gap = min(400, local_window - len(initial_ids) - max(widths))
     if gap < 0:
         raise ValueError("The initial slot and directives must fit inside the local window")
+    if gap == 1:
+        gap = 0  # Include the spare token in the longer gap before the initial notice.
     recency = rng.choice([0, *range(2, gap // 4 + 1)])
     if recency_flip:
         recency = gap - recency
@@ -275,16 +293,9 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     def fill(length):
         chunks, ids = [], []
         while length:
-            # Avoid single-newline gaps which may merge with adjacent BPE tokens.
-            choices = bank if length >= longest + 2 else [
-                p for p in bank if len(p[1]) <= length and len(p[1]) != length - 1
-            ]
+            choices = bank if length >= longest + 2 else _short_fillers(tokenizer, length)
             if not choices:
-                if len(encode("\n")) != 1:
-                    raise ValueError("Cannot pad a gap exactly with this tokenizer")
-                chunks.append("\n" * length)
-                ids.extend(encode("\n") * length)
-                break
+                raise ValueError("Cannot fill the gap with complete prose lines for this tokenizer")
             text, tokens = rng.choice(choices)
             chunks.append(text)
             ids.extend(tokens)

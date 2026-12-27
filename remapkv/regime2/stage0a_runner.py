@@ -22,7 +22,8 @@ from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
 
 from . import stage0a_benchmark as bench
 from .rope_adapter import (
-    ARM_NAMES, DEFAULT_LAYERS, LENGTHS, TRAINABLE_ARMS, RopeAdapter, adapter_resource_profile, hash_prefix_kv,
+    ARM_NAMES, DEFAULT_LAYERS, LENGTHS, TRAINABLE_ARMS, RopeAdapter,
+    adapter_resource_profile, fingerprint_prefix_kv, hash_prefix_kv,
 )
 
 
@@ -89,6 +90,20 @@ def _ids(tokens, device):
 
 def _worlds(pair):
     return pair.control_doc, pair.revision_doc
+
+
+def _pair_inputs(pair, device):
+    control, revision = _worlds(pair)
+    end = control.archive_len
+    archive = control.prefix_ids[:end]
+    if end != revision.archive_len or archive != revision.prefix_ids[:end]:
+        raise ValueError("paired prefill requires identical archive tokens")
+    return _ids(archive, device), tuple(_ids(w.prefix_ids[end:], device) for w in _worlds(pair))
+
+
+def _prefilled_worlds(reader, pair, position_ids=None):
+    inputs = _pair_inputs(pair, reader.backbone.device)
+    return zip(_worlds(pair), reader.prefill_pair(*inputs, position_ids=position_ids), strict=True)
 
 
 def _profiles(config, layers=DEFAULT_LAYERS):
@@ -162,27 +177,32 @@ def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
     if model.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(model.device)
     result = _verify_implementations(model, options, dev(0).control_doc, seed)
-    oracle = RopeAdapter(model, "oracle_evidence", **options, verify=verify_decoding).eval()
-    sparse = RopeAdapter(model, "sparse_frozen", **options, verify=verify_decoding).eval()
-    dense = RopeAdapter(model, "dense_frozen", **options, verify=verify_decoding).eval()
+    oracle = RopeAdapter(model, "oracle_evidence", **options, verify=False).eval()
+    sparse = RopeAdapter(model, "sparse_frozen", **options, verify=False).eval()
+    dense = RopeAdapter(model, "dense_frozen", **options, verify=False).eval()
     oracle_hits, sparse_hits, dense_hits, stripped_hits = [], [], [], []
     for i in range(primary.count):
         pair = primary(i)
-        # Compare all three readers on exactly the same frozen prefix caches.
+        # Bracket all readers and generated tokens on each cache just once.
+        checks = []
+        if verify_decoding:
+            checks.append(fingerprint_prefix_kv)
+            if i == 0:
+                checks.append(hash_prefix_kv)
         hits = {oracle: [], sparse: [], dense: []}
-        for world in _worlds(pair):
-            prefix = oracle.prefill(_ids(world.prefix_ids, model.device))
-            for reader in hits:
-                prediction = _greedy(reader, prefix, world, oracle=reader is oracle)
-                hits[reader].append(prediction == world.answer_ids)
+        for source, current, scores in ((oracle, pair, hits),
+                                        (sparse, bench.strip_evidence_payloads(pair), {sparse: stripped_hits})):
+            for world, prefix in _prefilled_worlds(source, current):
+                before = [digest(prefix.prefix_kv) for digest in checks]
+                for reader, outcomes in scores.items():
+                    prediction = _greedy(reader, prefix, world, oracle=reader is oracle)
+                    outcomes.append(prediction == world.answer_ids)
+                if before != [digest(prefix.prefix_kv) for digest in checks]:
+                    raise AssertionError("historical prefix KV mutated")
             del prefix
         oracle_hits.append(all(hits[oracle]))
         sparse_hits.append(all(hits[sparse]))
         dense_hits.append(all(hits[dense]))
-        for world in _worlds(bench.strip_evidence_payloads(pair)):
-            prefix = sparse.prefill(_ids(world.prefix_ids, model.device))
-            stripped_hits.append(_greedy(sparse, prefix, world) == world.answer_ids)
-            del prefix
     oracle_exact, sparse_exact = statistics.mean(oracle_hits), statistics.mean(sparse_hits)
     result.update(
         implementation_eval_split=dev.split, split=primary.split, oracle_eval_split=primary.split,
@@ -201,9 +221,10 @@ def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
     return result
 
 
-def _backward_world(reader, teacher, world, args):
+def _backward_world(reader, teacher, world, args, prefix=None):
     device = reader.backbone.device
-    prefix = reader.prefill(_ids(world.prefix_ids, device))
+    if prefix is None:
+        prefix = reader.prefill(_ids(world.prefix_ids, device))
     answer = _ids(world.answer_ids, device)
     prompt = _ids(world.question_ids + world.answer_ids[:-1], device)
     gold = torch.tensor([world.gold_page], device=device)
@@ -223,6 +244,8 @@ def _train(reader, teacher, train, args):
         return None
     reader.train()
     optimizer = torch.optim.AdamW(reader.adapters.parameters(), lr=args.lr)
+    # The backbone is frozen, so a revision cache may span an odd batch boundary.
+    revision = None
     for step in range(args.steps):
         optimizer.zero_grad(set_to_none=True)
         total = 0
@@ -230,7 +253,13 @@ def _train(reader, teacher, train, args):
             index = step * args.batch_size + j
             if index % 2 == 0:
                 pair = train(index // 2)
-            total = total + _backward_world(reader, teacher, _worlds(pair)[index % 2], args)
+                prefix = None
+                if args.batch_size >= 2 and index + 1 < args.steps * args.batch_size:
+                    prefix, revision = reader.prefill_pair(*_pair_inputs(pair, reader.backbone.device))
+            else:
+                prefix, revision = revision, None
+            total = total + _backward_world(reader, teacher, _worlds(pair)[index % 2], args, prefix)
+            del prefix
         torch.nn.utils.clip_grad_norm_(reader.adapters.parameters(), 1., error_if_nonfinite=True)
         optimizer.step()
     return (total / args.batch_size).item()
@@ -294,25 +323,26 @@ def _evaluate(reader, test, delta_pos):
     distance, position = defaultdict(list), defaultdict(list)
     prefill_ms = build_ms = decode_ms = decoded = 0
     immutable, checks = True, 0
+    positions = bench.shift_position_ids(torch.arange(test.length, device=device)[None], delta_pos)
 
     def check_prefix(prefix, before):
         # Bracket the entire lifetime of each cache, outside timing windows.
         nonlocal immutable, checks
-        if hash_prefix_kv(prefix.prefix_kv) != before:
+        if digest(prefix.prefix_kv) != before:
             immutable = False
         checks += 1
 
     for index in range(test.count):
+        digest = hash_prefix_kv if index == 0 else fingerprint_prefix_kv
         pair = test(index)
         worlds = _worlds(pair)
-        hosts, states, digests = [], [], []
-        for world in worlds:
-            prefix, elapsed = _time_call(device, reader.prefill, _ids(world.prefix_ids, device))
-            prefill_ms += elapsed
-            digests.append(hash_prefix_kv(prefix.prefix_kv))
+        hosts, elapsed = _time_call(device, reader.prefill_pair, *_pair_inputs(pair, device))
+        prefill_ms += elapsed
+        states, digests = [], []
+        for prefix in hosts:
+            digests.append(digest(prefix.prefix_kv))
             state, elapsed = _time_call(device, reader.build_state, prefix)
             build_ms += elapsed
-            hosts.append(prefix)
             states.append(state)
         del prefix
         predictions, hits, unrelated, shuffled, zeros = [], [], [], [], []
@@ -348,26 +378,21 @@ def _evaluate(reader, test, delta_pos):
             results["zero_both_worlds_exact"].append(all(zeros))
             # Regenerate KV with exchanged evidence and retain the ORIGINAL pointer state.
             swap_hits = []
-            for side, world in enumerate(_worlds(bench.swap_archive_payloads(pair))):
-                swapped = reader.prefill(_ids(world.prefix_ids, device))
-                before = hash_prefix_kv(swapped.prefix_kv)
+            for side, (world, swapped) in enumerate(_prefilled_worlds(reader, bench.swap_archive_payloads(pair))):
+                before = digest(swapped.prefix_kv)
                 swap_hits.append(_greedy(reader, swapped, world, states[side]) == world.answer_ids)
                 check_prefix(swapped, before)
                 del swapped
             results["swapped_payload_paired_exact"].append(all(swap_hits))
-            for world in _worlds(bench.strip_evidence_payloads(pair)):
-                stripped = reader.prefill(_ids(world.prefix_ids, device))
-                before = hash_prefix_kv(stripped.prefix_kv)
+            for world, stripped in _prefilled_worlds(reader, bench.strip_evidence_payloads(pair)):
+                before = digest(stripped.prefix_kv)
                 rebuilt = reader.build_state(stripped)
                 results["evidence_removed_exact"].append(_greedy(reader, stripped, world, rebuilt) == world.answer_ids)
                 check_prefix(stripped, before)
                 del stripped
         translated = []
-        for world, original in zip(worlds, predictions):
-            ids = _ids(world.prefix_ids, device)
-            positions = bench.shift_position_ids(torch.arange(ids.size(1), device=device)[None], delta_pos)
-            shifted = reader.prefill(ids, positions)
-            before = hash_prefix_kv(shifted.prefix_kv)
+        for (world, shifted), original in zip(_prefilled_worlds(reader, pair, positions), predictions):
+            before = digest(shifted.prefix_kv)
             prediction = _greedy(reader, shifted, world, reader.build_state(shifted))
             check_prefix(shifted, before)
             results["position_prediction_change_rate"].append(prediction != original)

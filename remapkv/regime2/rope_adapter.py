@@ -6,16 +6,27 @@ The seventh arm is a verification-only sparse reader with forced evidence.
 from __future__ import annotations
 
 import hashlib
+import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention.bias import CausalBias, CausalVariant
 from torch.utils.checkpoint import checkpoint
+from transformers import DynamicCache
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
 from remapkv import core
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
 
 
 TRAINABLE_ARMS = ("attuner_qlora", "residual_recurrent", "gdn_residual", "remapkv")
@@ -25,6 +36,7 @@ LENGTHS = (4096, 16384)
 WIDTH = BLOCK = 32
 READ_RANK = 7
 KV = tuple[tuple[Tensor, Tensor], ...]
+_QWEN_BF16_ROWS = 1536
 
 
 class State(NamedTuple):
@@ -68,6 +80,84 @@ def hash_prefix_kv(prefix_kv, prefix_len: int | None = None) -> str:
     return digest.hexdigest()
 
 
+if triton is not None:
+    @triton.jit
+    def _mix64(x):
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+        x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+        return x ^ (x >> 31)
+
+
+    @triton.jit
+    def _fingerprint_kernel(tensors, idx, out):
+        # One grid covers the whole cache. Mix words in registers, then
+        # reduce each block into four unsigned accumulators modulo 2**64.
+        row = tensors + 3 * tl.program_id(1)
+        data = tl.load(row).to(tl.pointer_type(tl.uint64))
+        count = tl.load(row + 1)
+        salt = _mix64(tl.load(row + 2).to(tl.uint64))
+        i = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+        valid = i < count
+        pos = salt + 0x9e3779b97f4a7c15 * tl.load(idx + i, valid, 0).to(tl.uint64)
+        x = tl.load(data + i, valid, 0)
+        h = _mix64(x ^ pos)
+        a = tl.sum(tl.where(valid, h, 0), 0) + tl.where(tl.program_id(0) == 0, salt, 0)
+        b = tl.xor_sum(tl.where(valid, (x + pos) * (pos | 1), 0), 0)
+        c = tl.sum(tl.where(valid, (h ^ (h >> 23)) + (x << 17), 0), 0)
+        d = tl.sum(tl.where(valid, ((h << 31) | (h >> 33)) * (pos | 1), 0), 0)
+        tl.atomic_add(out, a.to(tl.int64), sem="relaxed")
+        tl.atomic_xor(out + 1, b.to(tl.int64), sem="relaxed")
+        tl.atomic_add(out + 2, c.to(tl.int64), sem="relaxed")
+        tl.atomic_add(out + 3, d.to(tl.int64), sem="relaxed")
+
+
+@torch.no_grad()
+def fingerprint_prefix_kv(prefix_kv, prefix_len: int | None = None) -> str:
+    """Byte-sensitive mutation check. Use hash_prefix_kv for serialized SHA-256."""
+    layers = cache_tensors(prefix_kv)
+    if not layers or not layers[0][0].is_cuda:
+        return hash_prefix_kv(layers, prefix_len)
+    if triton is None:
+        raise RuntimeError("CUDA prefix fingerprints require Triton")
+    device = layers[0][0].device
+    tensors = []
+    for layer in layers:
+        for tensor in layer:
+            if tensor.device != device:
+                raise ValueError("prefix cache must be on one device")
+            if prefix_len is not None and not 0 <= prefix_len <= tensor.size(2):
+                raise ValueError("prefix length outside cache")
+            tensors.append(tensor if prefix_len is None else tensor[:, :, :prefix_len, :])
+
+    words = max((t.nbytes + 7) // 8 for t in tensors)
+    idx = torch.arange(words, device=device, dtype=torch.int32)
+    out = torch.zeros(4, device=device, dtype=torch.int64)
+
+    def launch(rows):
+        table = torch.tensor(rows, device=device, dtype=torch.int64)
+        grid = (max(1, triton.cdiv(words, 1024)), len(rows))
+        _fingerprint_kernel[grid](table, idx, out)
+
+    rows = []
+    with torch.cuda.device(device):
+        for i, tensor in enumerate(tensors):
+            # i = 2 * layer + K/V. Include logical shape and dtype, never
+            # allocation address or strides, in the per-tensor salt.
+            salt = (i << 32) | zlib.crc32(f"{tuple(tensor.shape)}:{tensor.dtype}".encode())
+            if tensor.is_contiguous() and tensor.nbytes % 8 == 0 and tensor.data_ptr() % 8 == 0:
+                rows.append((tensor.data_ptr(), tensor.nbytes // 8, salt))
+            else:
+                # Pack strided views and zero-extend an incomplete word.
+                # Only one tensor of scratch is live at a time.
+                raw = torch.zeros((tensor.nbytes + 7) // 8, device=device, dtype=torch.int64)
+                raw.view(torch.uint8)[:tensor.nbytes].view(tensor.dtype).view_as(tensor).copy_(tensor)
+                launch([(raw.data_ptr(), raw.numel(), salt)])
+                del raw
+        if rows:
+            launch(rows)
+    return "".join(f"{word & 0xffffffffffffffff:016x}" for word in out.cpu().tolist())
+
+
 def project_qkv(attn, normed_hidden, cos, sin, delta_q=None):
     """Use the native, biased Q/K/V projections and native split-half rotary map."""
     shape = (*normed_hidden.shape[:2], -1, attn.head_dim)
@@ -91,43 +181,78 @@ def _causal_mask(q, k):
     return pos <= pos[-q.size(2):, None]
 
 
-def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, oracle_pages=None):
+def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, oracle_pages=None,
+                     online_k=None, online_v=None):
     """Exact diagnostic scan in native rotary space, without duplicating GQA keys.
 
+    Accept either combined K/V or a frozen prefix and separate online K/V.
     Page zero is a free sink. Other pages with any remote tokens compete by
     their full score. The oracle replaces that competition with one page.
     """
+    if (online_k is None) != (online_v is None):
+        raise ValueError("provide both online keys and values")
+    if online_k is None:
+        online_k, online_v = k[:, :, prefix_len:], v[:, :, prefix_len:]
+        k, v = k[:, :, :prefix_len], v[:, :, :prefix_len]
+    elif k.size(2) != prefix_len or v.size(2) != prefix_len:
+        raise ValueError("separate prefix keys and values must match prefix_len")
     batch, heads, time, dim = q.shape
     groups = k.size(1)
     per_group = heads // groups
     grouped = q.reshape(batch, groups, per_group * time, dim)
-    scores = (grouped.float() @ k.float().mT).view(batch, groups, per_group, time, -1)
-    scores = scores * dim**-0.5
-    padded = F.pad(scores[..., :prefix_len], (0, -prefix_len % page_size), value=-torch.inf)
+
+    def scores(keys):
+        if grouped.dtype == keys.dtype:
+            product = (grouped @ keys.mT).float()
+        else:
+            product = grouped.float() @ keys.float().mT
+        return product.view(batch, groups, per_group, time, keys.size(2)) * dim**-0.5
+
+    prefix_scores = scores(k)
+    pad = -prefix_len % page_size
+    padded = F.pad(prefix_scores, (0, pad), value=-torch.inf) if pad else prefix_scores
     pages = padded.unflatten(-1, (-1, page_size)).amax(dim=(2, 5))
 
     remote_end = max(0, prefix_len - local_window)
     n_remote = (remote_end + page_size - 1) // page_size
-    selected = torch.zeros_like(pages, dtype=torch.bool)
-    if prefix_len:
-        selected[..., 0] = True
+    chosen = None
     if oracle_pages is not None:
         if oracle_pages.shape != (batch,):
             raise ValueError("oracle needs one gold page per example")
         if ((oracle_pages < 0) | (oracle_pages >= pages.size(-1))).any():
             raise ValueError("oracle page outside prefix")
-        selected |= torch.arange(pages.size(-1), device=q.device) == oracle_pages[:, None, None, None]
+        if n_remote > 1:
+            chosen = oracle_pages.long()[:, None, None, None].expand(batch, groups, time, 1)
     elif n_remote > 1 and top_k:
-        # Slice the sink out of the ranking without modifying the route loss logits.
         ranking = pages[..., 1:n_remote].detach()
-        chosen = ranking.topk(min(top_k, n_remote - 1), dim=-1).indices
-        selected.scatter_(-1, chosen + 1, True)
-    keep = selected.repeat_interleave(page_size, dim=-1)[..., :prefix_len]
-    keep[..., remote_end:] = True
-    online = _causal_mask(q, k)[:, prefix_len:].expand(batch, groups, -1, -1)
-    union = torch.cat((keep, online), dim=-1)
-    weights = scores.masked_fill(~union.unsqueeze(2), -torch.inf).softmax(-1)
-    context = weights.flatten(2, 3).to(v.dtype) @ v
+        chosen = ranking.topk(min(top_k, n_remote - 1), dim=-1).indices + 1
+
+    # The sink stops at the local boundary. Top-k indices are distinct. A
+    # forced page may be the sink itself or lie partly/entirely in the tail.
+    sink = torch.arange(min(page_size, remote_end), device=q.device)
+    indices = sink.expand(batch, groups, time, -1)
+    if chosen is not None:
+        extra = (chosen[..., None] * page_size + sink).flatten(-2)
+        invalid = (extra < page_size) | (extra >= remote_end)
+        indices = torch.cat((indices, extra.masked_fill(invalid, 0)), dim=-1)
+    remote_scores = prefix_scores.gather(-1, indices.unsqueeze(2).expand(-1, -1, per_group, -1, -1))
+    if chosen is not None:
+        remote_scores[..., page_size:].masked_fill_(invalid.unsqueeze(2), -torch.inf)
+    local_scores = prefix_scores[..., remote_end:]
+    online_scores = scores(online_k)
+    if time > 1:
+        online_scores = online_scores.masked_fill(~_causal_mask(q, online_k), -torch.inf)
+    weights = torch.cat((remote_scores, local_scores, online_scores), -1).softmax(-1).to(v.dtype)
+    remote_w, local_w, online_w = weights.split(
+        (indices.size(-1), prefix_len - remote_end, online_k.size(2)), dim=-1,
+    )
+    # Gather only V rows that compete remotely. Flatten time into the gather
+    # indices so backward never needs a [B,G,T,prefix_len,D] temporary.
+    remote_v = v.gather(2, indices.flatten(2).unsqueeze(-1).expand(-1, -1, -1, dim))
+    remote_v = remote_v.view(batch, groups, time, indices.size(-1), dim)
+    remote = (remote_w.transpose(2, 3) @ remote_v).transpose(2, 3)
+    context = remote.flatten(2, 3) + local_w.flatten(2, 3) @ v[:, :, remote_end:]
+    context = context + online_w.flatten(2, 3) @ online_v
     return context.reshape_as(q), pages
 
 
@@ -143,7 +268,7 @@ def _support(G, key):
         return core.gram_support_cholesky(G, key.unsqueeze(-1)).squeeze(-1)
     # Same full support with lambda=1. Avoid the synchronous CUDA
     # cholesky_solve in the per-block training loop, as in phase2_models.
-    eye = torch.eye(WIDTH, device=G.device, dtype=G.dtype)
+    eye = torch.eye(G.size(-1), device=G.device, dtype=G.dtype)
     L = torch.linalg.cholesky_ex((G + G.mT) * .5 + eye).L
     y = torch.linalg.solve_triangular(L, key.unsqueeze(-1), upper=False)
     y = torch.linalg.solve_triangular(L.mT, y, upper=True).squeeze(-1)
@@ -191,6 +316,13 @@ class PrefixWriter(nn.Module):
             gates = projected[..., 2 * WIDTH:]
             M = projected.new_zeros(hidden.size(0), WIDTH, WIDTH)
             G = None if self.gdn else torch.zeros_like(M)
+            # core.cached_solve32 uses the CUDA compiler introduced after
+            # PyTorch 2.5. Keep the original exact solve on older builds.
+            cached = G is not None and G.is_cuda and WIDTH == 32 and hasattr(torch.cuda, "_compile_kernel")
+            if cached:
+                # G starts at zero, hence chol(G + I) is already known.
+                L_chol = torch.eye(WIDTH, device=G.device, dtype=G.dtype).expand_as(G).contiguous()
+                last_alpha = G.new_zeros(hidden.size(0))
             for t in range(pooled.size(1)):
                 key, value, logit = k[:, t], v[:, t], gates[:, t, 0]
                 if self.gdn:
@@ -198,11 +330,18 @@ class PrefixWriter(nn.Module):
                     error = value - (damped @ key.unsqueeze(-1)).squeeze(-1)
                     M = damped + (logit.sigmoid()[:, None] * error).unsqueeze(-1) * key[:, None]
                 else:
-                    support = _support(G, key)
-                    M, G, *_ = core.mode_s_transition(
+                    if cached:
+                        key = key.contiguous()
+                        L_chol, y = core.cached_solve32(G, key, last_alpha, L_chol)
+                        support = core.SolvedSupport.apply(G, key, y).clamp_min(0).minimum(key.square().sum(-1))
+                    else:
+                        support = _support(G, key)
+                    M, G, alpha, *_ = core.mode_s_transition(
                         M, G, key, value, logit, valid_k[:, t] & valid_v[:, t],
                         support, self._admit, tau=0.4,
                     )
+                    if cached:
+                        last_alpha = alpha.detach()
                     M = core.frobenius_project(M, 16.0)
             return State(M, G)
 
@@ -322,6 +461,24 @@ def adapter_resource_profile(config, arm, adapted_layers=DEFAULT_LAYERS, *, onli
         return _Adapters(config, arm, _resolve_layers(config, adapted_layers)).profile(config, online_tokens)
 
 
+class _SuffixBias(CausalBias):
+    # Transformers 4.57 checks mask.ndim to slice 4-D materialized masks.
+    # A lower-right causal bias represents a 2-D query/key triangle.
+    ndim = 2
+
+
+class _SuffixCache(DynamicCache):
+    """Discard alignment rows before they can enter any layer's attention."""
+
+    padding = 0
+
+    def update(self, key_states, value_states, *args, **kwargs):
+        if self.padding:
+            key_states = key_states[:, :, self.padding:]
+            value_states = value_states[:, :, self.padding:]
+        return super().update(key_states, value_states, *args, **kwargs)
+
+
 class RopeAdapter(nn.Module):
     """Two-phase Qwen2. Only the small adapter modules have trainable parameters."""
 
@@ -356,27 +513,77 @@ class RopeAdapter(nn.Module):
     def adapter_resource_profile(self, *, online_tokens=32):
         return self.adapters.profile(self.backbone.config, online_tokens)
 
-    @torch.no_grad()
-    def prefill(self, prefix_ids, position_ids=None):
+    def _capture(self, input_ids, position_ids, total_length, cache=None):
         """Capture just one decoder output, never the full vocabulary or layer stack."""
         model = self.backbone.model
-        if position_ids is None:
-            position_ids = torch.arange(prefix_ids.size(1), device=prefix_ids.device)[None]
         captured = []
+        mask = None
+        padding = 0
+        qwen_bf16 = (input_ids.is_cuda and model.dtype == torch.bfloat16
+                     and model.config._attn_implementation == "sdpa" and model.config.hidden_size == 1536)
+        if (qwen_bf16 and cache is not None and total_length in LENGTHS
+                and input_ids.size(1) < _QWEN_BF16_ROWS):
+            # On Qwen2.5-1.5B short BF16 projections select different cuBLAS
+            # reductions, and a dense suffix mask changes the SDPA backend.
+            # A 1536-row tile and lower-right FlashAttention reproduce the
+            # full prefill reductions. Only real tokens supply keys/values.
+            padding = cache.padding = _QWEN_BF16_ROWS - input_ids.size(1)
+            input_ids = F.pad(input_ids, (padding, 0))
+            position_ids = F.pad(position_ids, (padding, 0))
+            mask = {"full_attention": _SuffixBias(CausalVariant.LOWER_RIGHT, _QWEN_BF16_ROWS, total_length)}
 
         def capture(module, args, output):
             captured.append(output[0] if isinstance(output, tuple) else output)
 
         hook = model.layers[self.writer_layer].register_forward_hook(capture)
+        reduced = qwen_bf16 and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         try:
-            result = model(input_ids=prefix_ids, position_ids=position_ids, use_cache=True,
-                           output_hidden_states=False, return_dict=True)
+            # The archive and the two suffixes have different GEMM shapes.
+            # Avoid shape-dependent intermediate rounding on split-K GEMMs.
+            if reduced:
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+            # CPU GQA uses math SDPA for full prefill. Keep that backend for
+            # masked suffixes too so BF16 rounding cannot flip a close top-k.
+            cpu_gqa = (cache is not None and input_ids.device.type == "cpu"
+                       and model.config.num_key_value_heads < model.config.num_attention_heads)
+            with sdpa_kernel(SDPBackend.MATH) if cpu_gqa else nullcontext():
+                result = model(input_ids=input_ids, position_ids=position_ids, past_key_values=cache,
+                               attention_mask=mask, use_cache=True, output_hidden_states=False, return_dict=True)
         finally:
+            if reduced:
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
             hook.remove()
         kv = cache_tensors(result.past_key_values)
-        if len(kv) != len(model.layers) or any(k.size(2) != prefix_ids.size(1) for k, v in kv):
+        if len(kv) != len(model.layers) or any(k.size(2) != total_length for k, v in kv):
             raise ValueError("Stage 0A requires a complete, non-sliding Qwen2 prefix cache")
-        return Prefix(kv, captured[0].detach(), position_ids[:, -1:] + 1)
+        return kv, captured[0][:, padding:].detach()
+
+    @torch.no_grad()
+    def prefill(self, prefix_ids, position_ids=None):
+        if position_ids is None:
+            position_ids = torch.arange(prefix_ids.size(1), device=prefix_ids.device)[None]
+        kv, hidden = self._capture(prefix_ids, position_ids, prefix_ids.size(1))
+        return Prefix(kv, hidden, position_ids[:, -1:] + 1)
+
+    @torch.no_grad()
+    def prefill_pair(self, archive_ids, suffix_ids_pair, position_ids=None) -> tuple[Prefix, Prefix]:
+        """Share the causal archive computation and isolate each mutable cache."""
+        archive_len = archive_ids.size(1)
+        left, right = suffix_ids_pair
+        if position_ids is None:
+            length = archive_len + max(left.size(1), right.size(1))
+            position_ids = torch.arange(length, device=archive_ids.device)[None]
+        arch_kv, arch_hidden = self._capture(archive_ids, position_ids[:, :archive_len], archive_len)
+        prefixes = []
+        for side, suffix_ids in enumerate((left, right)):
+            length = archive_len + suffix_ids.size(1)
+            cache = _SuffixCache((k.clone(), v.clone()) for k, v in arch_kv)
+            if side:
+                del arch_kv
+            kv, hidden = self._capture(suffix_ids, position_ids[:, archive_len:length], length, cache)
+            prefixes.append(Prefix(kv, torch.cat((arch_hidden, hidden), dim=1),
+                                   position_ids[:, length - 1:length] + 1))
+        return prefixes[0], prefixes[1]
 
     def build_state(self, prefix):
         return self.adapters.writer(prefix.writer_hidden) if self.adapters.writer is not None else None
@@ -397,15 +604,16 @@ class RopeAdapter(nn.Module):
             k = torch.cat((previous[0], k), dim=2)
             v = torch.cat((previous[1], v), dim=2)
         online = (k, v)
-        k = torch.cat((prefix_kv[0], k), dim=2)
-        v = torch.cat((prefix_kv[1], v), dim=2)
         pages = None
         if adapted and self.sparse:
             context, pages = sparse_attention(
-                q, k, v, prefix_kv[0].size(2), page_size=self.page_size,
+                q, *prefix_kv, prefix_kv[0].size(2), page_size=self.page_size,
                 top_k=self.top_k, local_window=self.local_window, oracle_pages=oracle_pages,
+                online_k=k, online_v=v,
             )
         else:
+            k = torch.cat((prefix_kv[0], k), dim=2)
+            v = torch.cat((prefix_kv[1], v), dim=2)
             context = _dense_attention(q, k, v, attn.num_key_value_groups)
         x = x + attn.o_proj(context.transpose(1, 2).reshape(*x.shape[:2], -1))
         return x + layer.mlp(layer.post_attention_layernorm(x)), pages, online
