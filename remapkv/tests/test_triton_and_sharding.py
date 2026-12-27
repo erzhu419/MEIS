@@ -1176,6 +1176,8 @@ def test_manifest_jobs_have_unique_outputs_and_pair_hardware(tmp_path, monkeypat
             for job in ablations:
                 args = experiment.parse_args(shlex.split(job["cmd"])[3:])
                 assert (args.calibrate_local, args.local_lr_scale, args.local_loss_weight) == (joint, scale, 0.)
+                assert "require_node" not in job
+                assert job["allowed_nodes"] == ["jtl110gpu2", "jtl110gpu", "jtl311linux", "local"]
             jobs.extend(ablations)
     flags.extend(["--seeds", "11", "--arms", "A3"])
     for extra in ([], ["--centered-va-loss"], ["--isolate-local-qkv"]):
@@ -1183,7 +1185,14 @@ def test_manifest_jobs_have_unique_outputs_and_pair_hardware(tmp_path, monkeypat
         args = experiment.parse_args(shlex.split(job["cmd"])[3:])
         assert args.isolate_local_qkv == ("--isolate-local-qkv" in extra)
         assert args.centered_va_loss == ("--centered-va-loss" in extra)
+        assert "require_node" not in job
+        assert job["allowed_nodes"] == ["jtl110gpu2", "jtl110gpu", "jtl311linux", "local"]
         jobs.append(job)
+    pooled = list(manifest.jobs(manifest.parse_args([
+        "--pilot", "--placement", "pool", "--nodes", "jtl110gpu,jtl110gpu2",
+        "--regimes", "standard_revision", "--seeds", "11,12", "--arms", "A4",
+    ])))
+    assert all("require_node" not in j and j["allowed_nodes"] == ["jtl110gpu", "jtl110gpu2"] for j in pooled)
     for field in ("ckpt_dir", "result_dir", "local_result_dir", "signature"):
         assert len({job[field] for job in jobs}) == len(jobs)
 

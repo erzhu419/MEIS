@@ -49,7 +49,11 @@ def parse_args(argv=None):
     parser.add_argument("--arms", type=_csv, default=",".join(ARMS))
     parser.add_argument("--seeds", type=_csv)
     parser.add_argument("--nodes", type=_csv, default="jtl110gpu2,jtl110gpu,jtl311linux,local",
-                        help="Assign each seed by seed %% node count")
+                        help="Candidate nodes (assigned per seed in per-seed mode, or shared pool in pool mode)")
+    parser.add_argument("--placement", choices=("auto", "per-seed", "pool"), default="auto", help=(
+        "Scheduler placement mode: per-seed pins each seed via require_node for matched decode hardware; "
+        "pool emits allowed_nodes with no require_node for dynamic load balancing; "
+        "auto uses pool for ablation/diagnostic runs and per-seed for standard pilot/confirm runs."))
     parser.add_argument("--seq-len", type=int, choices=(4096, 16384), default=4096)
     parser.add_argument("--steps", type=int, default=3000)
     parser.add_argument("--vram", type=int, default=6400, help=(
@@ -169,12 +173,28 @@ def jobs(args):
                     command.append("--isolate-local-qkv")
                 if args.centered_va_loss:
                     command.append("--centered-va-loss")
+                is_ablation = (
+                    args.isolate_local_qkv
+                    or args.centered_va_loss
+                    or args.local_lr_scale is not None
+                    or args.calibrate_local is not None
+                    or (contention and args.local_loss_weight != 1.)
+                )
+                use_pool = (
+                    args.placement == "pool"
+                    or (args.placement == "auto" and not args.confirm and is_ablation)
+                )
+                placement = (
+                    {"allowed_nodes": list(args.nodes)}
+                    if use_pool
+                    else {"require_node": args.nodes[seed % len(args.nodes)]}
+                )
                 yield {
                     "project": "MEIS", "description": f"ReMapKV {key}",
                     "cwd": str(PACKAGE), "cmd": shlex.join(map(str, command)),
                     "stage_excludes": excludes,
                     "signature": f"{args.signature}/{key}",
-                    "require_node": args.nodes[seed % len(args.nodes)],
+                    **placement,
                     "ckpt_dir": str(ckpt), "ckpt_glob": "ckpt_*.pt",
                     "resume_flag": "--resume-from",
                     "result_dir": str(result),
