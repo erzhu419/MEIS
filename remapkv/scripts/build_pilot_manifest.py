@@ -114,6 +114,8 @@ def parse_args(argv=None):
         parser.error("--calibrate-local requires --regime residual_contention")
     if args.confirm and (args.isolate_local_qkv or args.centered_va_loss):
         parser.error("Diagnostic controls cannot be used with --confirm")
+    if args.confirm and args.placement == "pool":
+        parser.error("--confirm requires per-seed placement (cannot use --placement pool)")
     if args.isolate_local_qkv and args.arms != ["A3"]:
         parser.error("--isolate-local-qkv requires --arms A3")
     if args.centered_va_loss and not set(args.arms) <= {"A2", "A3", "A7"}:

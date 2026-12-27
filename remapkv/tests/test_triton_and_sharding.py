@@ -325,11 +325,12 @@ def test_donor_swaps_and_null_pairs(monkeypatch, arm):
 
 
 @cuda
+@pytest.mark.parametrize("arm", ["A3", "A4"])
 @torch.no_grad()
-def test_editable_unit_chunk_eval_parity_and_guards(monkeypatch):
+def test_editable_unit_chunk_eval_parity_and_guards(monkeypatch, arm):
     monkeypatch.delenv("REMAPKV_DISABLE_TRITON", raising=False)
     torch.manual_seed(19)
-    mixer = models.RecurrentMixer("A4", 128, 4, 1).cuda().eval()
+    mixer = models.RecurrentMixer(arm, 128, 4, 1).cuda().eval()
     x = torch.randn(2, 64, 128, device="cuda")
     monkeypatch.setenv("REMAPKV_DISABLE_TRITON", "1")
     ref = mixer(x)
@@ -341,12 +342,15 @@ def test_editable_unit_chunk_eval_parity_and_guards(monkeypatch):
         torch.testing.assert_close(a, b, atol=8e-6, rtol=3e-5)
     torch.testing.assert_close(actual[3].state[0], ref[3].state[0], atol=8e-6, rtol=3e-5)
     torch.testing.assert_close(actual[3].state[1], ref[3].state[1], atol=8e-6, rtol=3e-5)
-    # Single-token decode (L=1), history=True, and grad-enabled calls stay on reference.
+    # Single-token decode (L=1), swap/history=True, and grad-enabled calls (even detached) stay eager.
     mixer(x[:, :1])
     assert scans.launch_counts()["editable"] == before + 1
+    mixer(x, swap=True)
+    assert scans.launch_counts()["editable"] == before + 1
     with torch.enable_grad():
-        x_grad = x.detach().requires_grad_(True)
-        mixer(x_grad)
+        mixer(x.detach())
+        assert scans.launch_counts()["editable"] == before + 1
+        mixer(x.detach().requires_grad_(True))
     assert scans.launch_counts()["editable"] == before + 1
 
 
@@ -1219,6 +1223,14 @@ def test_manifest_jobs_have_unique_outputs_and_pair_hardware(tmp_path, monkeypat
         "--regimes", "standard_revision", "--seeds", "11,12", "--arms", "A4",
     ])))
     assert all("require_node" not in j and j["allowed_nodes"] == ["jtl110gpu", "jtl110gpu2"] for j in pooled)
+    # Confirmation always enforces per-seed pinning and rejects --placement pool.
+    confirmed = list(manifest.jobs(manifest.parse_args([
+        "--confirm", "--nodes", "jtl110gpu,jtl110gpu2", "--batch-size", "4",
+        "--regimes", "standard_revision", "--seeds", "21,22", "--arms", "A3,A4",
+    ])))
+    assert all("require_node" in j and "allowed_nodes" not in j for j in confirmed)
+    with pytest.raises(SystemExit):
+        manifest.parse_args(["--confirm", "--placement", "pool"])
     for field in ("ckpt_dir", "result_dir", "local_result_dir", "signature"):
         assert len({job[field] for job in jobs}) == len(jobs)
 

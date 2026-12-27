@@ -47,8 +47,9 @@ def supported(q, C, *, allow_unit=False):
 def _dispatch(family, function, inputs, C, *options):
     states = 1 if family == "gdn" else 2
     q = inputs[states]
-    training = torch.is_grad_enabled() and any(t.requires_grad for t in inputs)
-    allow_unit = family == "editable" and not training and not options[0]
+    grad_enabled = torch.is_grad_enabled()
+    training = grad_enabled and any(t.requires_grad for t in inputs)
+    allow_unit = family == "editable" and not grad_enabled and not options[0]
     if not supported(q, C, allow_unit=allow_unit):
         return None
     bh, length, d = q.shape
