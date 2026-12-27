@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import zlib
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import NamedTuple
 
 import torch
@@ -199,13 +200,12 @@ def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, ora
     batch, heads, time, dim = q.shape
     groups = k.size(1)
     per_group = heads // groups
-    grouped = q.reshape(batch, groups, per_group * time, dim)
+    grouped_f = q.reshape(batch, groups, per_group * time, dim).float()
 
     def scores(keys):
-        if grouped.dtype == keys.dtype:
-            product = (grouped @ keys.mT).float()
-        else:
-            product = grouped.float() @ keys.float().mT
+        # Rounding the dot product to BF16 before ranking can change the selected pages.
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            product = grouped_f @ keys.float().mT
         return product.view(batch, groups, per_group, time, keys.size(2)) * dim**-0.5
 
     prefix_scores = scores(k)
@@ -242,7 +242,7 @@ def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, ora
     online_scores = scores(online_k)
     if time > 1:
         online_scores = online_scores.masked_fill(~_causal_mask(q, online_k), -torch.inf)
-    weights = torch.cat((remote_scores, local_scores, online_scores), -1).softmax(-1).to(v.dtype)
+    weights = torch.cat((remote_scores, local_scores, online_scores), -1).softmax(-1)
     remote_w, local_w, online_w = weights.split(
         (indices.size(-1), prefix_len - remote_end, online_k.size(2)), dim=-1,
     )
@@ -250,10 +250,12 @@ def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, ora
     # indices so backward never needs a [B,G,T,prefix_len,D] temporary.
     remote_v = v.gather(2, indices.flatten(2).unsqueeze(-1).expand(-1, -1, -1, dim))
     remote_v = remote_v.view(batch, groups, time, indices.size(-1), dim)
-    remote = (remote_w.transpose(2, 3) @ remote_v).transpose(2, 3)
-    context = remote.flatten(2, 3) + local_w.flatten(2, 3) @ v[:, :, remote_end:]
-    context = context + online_w.flatten(2, 3) @ online_v
-    return context.reshape_as(q), pages
+    # Accumulate the three compact contributions in FP32 and round only once.
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        remote = (remote_w.transpose(2, 3) @ remote_v.float()).transpose(2, 3)
+        context = remote.flatten(2, 3) + local_w.flatten(2, 3) @ v[:, :, remote_end:].float()
+        context = context + online_w.flatten(2, 3) @ online_v.float()
+    return context.reshape_as(q).to(v.dtype), pages
 
 
 def _dense_attention(q, k, v, per_group):
@@ -264,6 +266,7 @@ def _dense_attention(q, k, v, per_group):
 
 
 def _support(G, key):
+    """Full Cholesky reference for the block writer's support calculation."""
     if not (G.is_cuda and torch.is_grad_enabled()):
         return core.gram_support_cholesky(G, key.unsqueeze(-1)).squeeze(-1)
     # Same full support with lambda=1. Avoid the synchronous CUDA
@@ -274,6 +277,25 @@ def _support(G, key):
     y = torch.linalg.solve_triangular(L.mT, y, upper=True).squeeze(-1)
     norm = key.square().sum(-1)
     return (norm - (key * y).sum(-1)).clamp_min(0).minimum(norm)
+
+
+@lru_cache(maxsize=None)
+def _writer_stream(device):
+    # cuBLAS retains workspace for each stream. Share the capture stream
+    # across writers, with replays on the caller's own stream.
+    return torch.cuda.Stream(device=device)
+
+
+@contextmanager
+def _capture_writer_graph():
+    # torch.cuda.graph synchronizes the entire device on entry. The writer
+    # orders warmup and capture on a private stream with stream waits instead.
+    graph = torch.cuda.CUDAGraph()
+    graph.capture_begin()
+    try:
+        yield graph
+    finally:
+        graph.capture_end()
 
 
 class PrefixWriter(nn.Module):
@@ -293,10 +315,112 @@ class PrefixWriter(nn.Module):
             )
         else:
             self.stats = nn.Linear(3, 1, bias=False)
+            self._graphs = {}
 
     def _admit(self, logit, support, response, innovation):
         statistics = torch.stack((support, response, innovation), dim=-1)
         return logit + self.stats(statistics).squeeze(-1)
+
+    def _inverse_steps(self, M, G, P, keys, values, logits, valid):
+        """Sherman-Morrison for P = (G + I)^-1, with rho = lambda_g = 1."""
+        for t in range(keys.size(1)):
+            key = keys[:, t]
+            k64 = key.double()
+            y = (P @ k64.unsqueeze(-1)).squeeze(-1)
+            k_dot_y = (k64 * y).sum(-1)
+            norm_sq = k64.square().sum(-1)
+            support = (norm_sq - k_dot_y).clamp_min(0).minimum(norm_sq).float()
+            M, G, alpha, *_ = core.mode_s_transition(
+                M, G, key, values[:, t], logits[:, t], valid[:, t], support, self._admit, tau=0.4,
+            )
+            a64 = alpha.double()
+            scale = a64 / (1.0 + a64 * k_dot_y).clamp_min(1e-12)
+            P_next = P - scale[:, None, None] * y.unsqueeze(-1) * y.unsqueeze(-2)
+            P_next = 0.5 * (P_next + P_next.mT)
+            P = torch.where((alpha == 0)[:, None, None], P, P_next)
+            M = core.frobenius_project(M, 16.0)
+        return M, G, P
+
+    def _capture_inverse_chunk(self, sample):
+        """Capture one sequence of writes and its autograd derivative on CUDA."""
+        grad = torch.is_grad_enabled()
+        weight = self.stats.weight
+        current = torch.cuda.current_stream()
+        stream = _writer_stream(current.device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            # Include derivatives wrt all three incoming states even though
+            # the first chunk starts from constants. The last input is a mask.
+            buffers = tuple(x.detach().clone(memory_format=torch.contiguous_format)
+                            .requires_grad_(grad and x.is_floating_point()) for x in sample)
+            warmup = self._inverse_steps(*buffers)
+            if grad:
+                incoming = tuple(torch.zeros_like(x) for x in warmup)
+                variables = (*buffers[:-1], weight)
+                torch.autograd.grad(warmup, variables, incoming)
+            with _capture_writer_graph() as forward:
+                outputs = self._inverse_steps(*buffers)
+            if grad:
+                with _capture_writer_graph() as backward:
+                    gradients = torch.autograd.grad(outputs, variables, incoming)
+        current.wait_stream(stream)
+
+        def replay(values):
+            for dst, src in zip(buffers, values):
+                dst.copy_(src)
+            forward.replay()
+
+        class Chunk(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, *inputs):
+                ctx.save_for_backward(*inputs)
+                replay(inputs)
+                return tuple(x.clone() for x in outputs)
+
+            @staticmethod
+            @torch.autograd.function.once_differentiable
+            def backward(ctx, *grads):
+                # Shared scratch has since been overwritten by later chunks.
+                # Rebuild this chunk's activations before replaying its VJP.
+                replay(ctx.saved_tensors)
+                for dst, src in zip(incoming, grads):
+                    dst.copy_(src)
+                backward.replay()
+                *states_and_inputs, stats = (x.clone() for x in gradients)
+                return *states_and_inputs, None, stats
+
+        return Chunk.apply
+
+    def _inverse_scan(self, M, G, keys, values, logits, valid):
+        P = torch.eye(WIDTH, device=G.device, dtype=torch.float64).expand_as(G)
+        chunk = 16
+        state = M, G, P
+        data = keys, values, logits, valid
+        weight = self.stats.weight
+        grad = torch.is_grad_enabled()
+        if not G.is_cuda or keys.size(1) < chunk or (grad and not weight.requires_grad):
+            return State(*self._inverse_steps(*state, *data)[:2])
+
+        # Amortize the many small eager launches on PyTorch 2.5. Keep scratch
+        # local to the stream and invalidate capture if parameter storage moves.
+        with torch.cuda.device(G.device):
+            if torch.cuda.is_current_stream_capturing():
+                return State(*self._inverse_steps(*state, *data)[:2])
+            key = (torch.cuda.current_stream(), G.size(0), grad, weight, weight.data_ptr())
+            if key not in self._graphs:
+                sample = (*state, *(x[:, :chunk] for x in data))
+                # CUDA graph capture initializes mutable RNG state that
+                # subsequent training and no_grad calls must be able to reuse.
+                with torch.inference_mode(False), torch.set_grad_enabled(grad):
+                    self._graphs[key] = self._capture_inverse_chunk(sample)
+            run = self._graphs[key]
+            for start in range(0, keys.size(1), chunk):
+                part = tuple(x[:, start:start + chunk] for x in data)
+                if part[0].size(1) == chunk:
+                    state = run(*state, *part, weight)
+                else:
+                    state = self._inverse_steps(*state, *part)
+        return State(*state[:2])
 
     def forward(self, hidden):
         with torch.autocast(device_type=hidden.device.type, enabled=False):
@@ -316,13 +440,14 @@ class PrefixWriter(nn.Module):
             gates = projected[..., 2 * WIDTH:]
             M = projected.new_zeros(hidden.size(0), WIDTH, WIDTH)
             G = None if self.gdn else torch.zeros_like(M)
-            # core.cached_solve32 uses the CUDA compiler introduced after
-            # PyTorch 2.5. Keep the original exact solve on older builds.
+            # core.cached_solve32 uses the CUDA compiler introduced after PyTorch 2.5.
             cached = G is not None and G.is_cuda and WIDTH == 32 and hasattr(torch.cuda, "_compile_kernel")
             if cached:
                 # G starts at zero, hence chol(G + I) is already known.
                 L_chol = torch.eye(WIDTH, device=G.device, dtype=G.dtype).expand_as(G).contiguous()
                 last_alpha = G.new_zeros(hidden.size(0))
+            elif G is not None:
+                return self._inverse_scan(M, G, k, v, gates[..., 0], valid_k & valid_v)
             for t in range(pooled.size(1)):
                 key, value, logit = k[:, t], v[:, t], gates[:, t, 0]
                 if self.gdn:
@@ -330,18 +455,14 @@ class PrefixWriter(nn.Module):
                     error = value - (damped @ key.unsqueeze(-1)).squeeze(-1)
                     M = damped + (logit.sigmoid()[:, None] * error).unsqueeze(-1) * key[:, None]
                 else:
-                    if cached:
-                        key = key.contiguous()
-                        L_chol, y = core.cached_solve32(G, key, last_alpha, L_chol)
-                        support = core.SolvedSupport.apply(G, key, y).clamp_min(0).minimum(key.square().sum(-1))
-                    else:
-                        support = _support(G, key)
+                    key = key.contiguous()
+                    L_chol, y = core.cached_solve32(G, key, last_alpha, L_chol)
+                    support = core.SolvedSupport.apply(G, key, y).clamp_min(0).minimum(key.square().sum(-1))
                     M, G, alpha, *_ = core.mode_s_transition(
                         M, G, key, value, logit, valid_k[:, t] & valid_v[:, t],
                         support, self._admit, tau=0.4,
                     )
-                    if cached:
-                        last_alpha = alpha.detach()
+                    last_alpha = alpha.detach()
                     M = core.frobenius_project(M, 16.0)
             return State(M, G)
 
@@ -397,8 +518,8 @@ def _backbone_flops(config, seq_len, online_tokens):
     d = getattr(config, "head_dim", None) or h // config.num_attention_heads
     q, kv = d * config.num_attention_heads, d * config.num_key_value_heads
     tokens = seq_len + online_tokens
-    # Q/K/V/O and the three gated MLP projections. The diagnostic sparse
-    # implementation scans all past keys and multiplies by the full V tensor.
+    # Q/K/V/O and the three gated MLP projections. Charge full causal AV
+    # for nominal parity across arms even when the sparse reader gathers V.
     linear = tokens * (2 * h * (q + kv) + 3 * h * config.intermediate_size)
     attention = q * tokens * (tokens + 1)  # QK and AV on the causal triangle
     return 2 * (config.num_hidden_layers * (linear + attention) + online_tokens * h * config.vocab_size)
@@ -423,7 +544,7 @@ class _Adapters(nn.Module):
             self.reads[str(i)] = _Read(hidden, output, rank, self.writer is not None)
 
     def profile(self, config, online_tokens):
-        """Forward matrix FLOPs for one request, keyed by prefix length as in JSON.
+        """Nominal forward matrix FLOPs for one request, keyed by prefix length as in JSON.
 
         Count two FLOPs per MAC, including each use of a shared projection.
         Exclude elementwise work, pooling, mask construction and page ranking.
@@ -440,8 +561,8 @@ class _Adapters(nn.Module):
                 shared = sum(p.numel() for p in self.writer.kv_mix.parameters())
                 block += 2 * (WIDTH - 1) * shared  # first use already counted
             else:
-                # Gram update, two triangular solves and Cholesky. Column j
-                # uses j MACs and one division/sqrt on each remaining row.
+                # Charge a Gram update, two triangular solves and Cholesky per
+                # block independent of factor reuse or Sherman-Morrison updates.
                 block += 4 * WIDTH**2 + sum((WIDTH - j) * (2 * j + 1) for j in range(WIDTH))
         totals = {str(s): (s // BLOCK) * block + online_tokens * online for s in LENGTHS}
         return dict(

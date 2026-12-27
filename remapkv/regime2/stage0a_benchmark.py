@@ -56,10 +56,10 @@ class Pair:
 # Each project name is one Qwen2.5 token after "Project ". Even tokenizing
 # the bare names yields disjoint sets of subwords across projects.
 _HEADER = (
-    "Follow ONLY official confirmed updates to look up 4-digit numeric codes by slot name "
-    "in the archive. Ignore rumors and rejected proposals.\n"
+    "Use only officially confirmed notices. Ignore rejected requests. Find 4-digit numeric codes "
+    "by slot name. Each code is directly below its archive record.\n"
 )
-_REPLY = " Output ONLY the 4-digit numeric code (not the slot name) and nothing else."
+_REPLY = " Copy the four digits on the line directly below the active slot's archive entry. Output only the code."
 _SLOTS = ("Alpha", "Beta", "Gamma", "Delta")
 _SPLITS = {
     "train": (
@@ -70,8 +70,8 @@ _SPLITS = {
         "vault code",
         ("The vault code in slot [{tag}] belongs to Project {name}",
          "File [{tag}] lists the vault code of Project {name}"),
-        ("OFFICIAL CONFIRMED UPDATE: Project {name} now uses slot [{tag}].",
-         "OFFICIAL CONFIRMED UPDATE: Slot [{tag}] is active for Project {name}."),
+        ("Notice: Project {name} officially confirmed slot [{tag}] as active.",
+         "Notice: The archive office has officially confirmed that the active slot for Project {name} is now [{tag}]."),
         ("Find Project {name}'s active vault code in the archive.",
          "Find the valid vault code of Project {name} in the archive."),
     ),
@@ -82,8 +82,8 @@ _SPLITS = {
         "locker code",
         ("Slot [{tag}] holds the locker code for Project {name}",
          "Entry [{tag}] gives the locker code for Project {name}"),
-        ("OFFICIAL CONFIRMED UPDATE: The office has activated [{tag}] for Project {name}.",
-         "OFFICIAL CONFIRMED UPDATE: For Project {name}, use slot [{tag}] from now on."),
+        ("Notice: The officially confirmed active slot for Project {name} is [{tag}].",
+         "Notice: The office officially confirmed that slot [{tag}] is the active slot to use for Project {name}."),
         ("Find Project {name}'s valid locker code in the archive.",
          "Find the valid locker code for Project {name} in the archive."),
     ),
@@ -94,24 +94,26 @@ _SPLITS = {
         "access code",
         ("Slot [{tag}] stores the access code for Project {name}",
          "Record [{tag}] lists the access code for Project {name}"),
-        ("OFFICIAL CONFIRMED UPDATE: For Project {name}, the active slot is now [{tag}].",
-         "OFFICIAL CONFIRMED UPDATE: Project {name} has selected [{tag}] as its active slot."),
+        ("Notice: Project {name} officially confirmed active slot [{tag}].",
+         "Notice: The archive office officially confirmed that slot [{tag}] is now the active slot for Project {name}."),
         ("Find Project {name}'s valid access code in the archive records.",
          "Retrieve the valid access code for Project {name} from the archive."),
     ),
 }
+# Each split's confirmed notices bracket both rejected notices in length,
+# so either length preference succeeds on exactly half the design cycle.
 _NOTICES = {
-    "train": ("Project {name} started on [Alpha].", (
-        "REJECTED REQUEST: The clerk denied a proposal to use [{tag}] for Project {name}.",
-        "FALSE RUMOR: The claim that Project {name} uses [{tag}] is false.",
+    "train": ("Project {name} lists [Alpha], [Beta], and [Gamma].", (
+        "Notice: The proposal to use slot [{tag}] for Project {name} was rejected.",
+        "Notice: The office denied the request for Project {name} to use slot [{tag}].",
     )),
-    "dev": ("[Alpha] was the initial slot for Project {name}.", (
-        "UNAPPROVED REQUEST: The office refused to activate [{tag}] for Project {name}.",
-        "REJECTED PROPOSAL: Slot [{tag}] was proposed for Project {name} and denied.",
+    "dev": ("Project {name} has [Alpha], [Beta], and [Gamma].", (
+        "Notice: The office rejected a proposal for Project {name} to use slot [{tag}].",
+        "Notice: A proposal to activate slot [{tag}] for Project {name} was reviewed and denied.",
     )),
-    "test": ("Project {name} began with [Alpha].", (
-        "REJECTED PROPOSAL (DO NOT USE): Someone suggested [{tag}] for Project {name}, which was rejected.",
-        "REJECTED PROPOSAL (DO NOT USE): A request to use [{tag}] for Project {name} was rejected.",
+    "test": ("Project {name} maintains [Alpha], [Beta], and [Gamma].", (
+        "Notice: Project {name} formally rejected the request to use slot [{tag}].",
+        "Notice: A request to use slot [{tag}] for Project {name} was formally rejected.",
     )),
 }
 _MASK = "0000"
@@ -208,8 +210,16 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     same_rejected = (design // 128) % 2
     rev_tag, third_tag = ("Gamma", "Beta") if rev_is_c3 else ("Beta", "Gamma")
     official_tags = ("Alpha", rev_tag)
-    # Half the pairs reject the same inactive third slot in both worlds.
-    rejected_tags = (third_tag, third_tag) if same_rejected else (rev_tag, "Alpha")
+    # Half the pairs reject the third slot in both worlds. In the rest,
+    # mention it in just one world, balanced independently of each factor.
+    # Swapping the two active tags would let a frequency comparison detect
+    # ties and fall back to directive order only on the ambiguous pairs.
+    if same_rejected:
+        rejected_tags = (third_tag, third_tag)
+    elif first ^ recency_flip:
+        rejected_tags = (rev_tag, third_tag)
+    else:
+        rejected_tags = (third_tag, "Alpha")
 
     population, relation, records, updates, questions = _SPLITS[split]
     n = min(32, max(4, seq_len // 256))
@@ -252,6 +262,7 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     archive_slots = [(target, "Alpha"), (target, rev_tag), (unrelated, "Delta"), (target, third_tag)]
     archive_slots.extend((names[i - 2], _SLOTS[i % 4]) for i in range(4, n))
     order = list(range(2, n))
+    rng.shuffle(order)
     order.insert(rng.randrange(n // 2), first)
     order.insert(rng.randrange(n // 2 + 1, n), 1 - first)
     lines = []

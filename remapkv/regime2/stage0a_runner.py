@@ -13,6 +13,7 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import time
 
@@ -456,6 +457,48 @@ def _has_headroom(oracle, sparse):
     return sparse <= .95 + 1e-12 and oracle - sparse + 1e-12 >= .05
 
 
+def _verification_evidence_error(v):
+    """Check any recorded measurements independently of the pass flags."""
+    if "prefix_kv_sha256_before" in v or "prefix_kv_sha256_after" in v:
+        before = v.get("prefix_kv_sha256_before")
+        if (not isinstance(before, str) or not re.fullmatch("[0-9a-f]{64}", before)
+                or v.get("prefix_kv_sha256_after") != before):
+            return _gate_failure("inconsistent verification prefix_kv SHA-256")
+    if "stripped_exact" in v or "removal_limit" in v:
+        stripped, limit = v.get("stripped_exact"), v.get("removal_limit", REMOVAL_LIMIT)
+        if (not _in_range(stripped) or not _in_range(limit, 0, REMOVAL_LIMIT + 1e-12)
+                or stripped > min(limit, REMOVAL_LIMIT) + 1e-12):
+            return _gate_failure("inconsistent verification evidence removal metrics")
+    if "zero_adapter_max_abs_diff" in v or "tolerance" in v:
+        diffs, tolerance = v.get("zero_adapter_max_abs_diff"), v.get("tolerance")
+        if (not _in_range(tolerance, 0, 1e-2 + 1e-12)
+                or not isinstance(diffs, dict) or diffs.keys() != {"dense", "sparse"}
+                or any(not isinstance(path, dict) or path.keys() != set(TRAINABLE_ARMS)
+                       or not all(_in_range(diff, 0, tolerance + 1e-12) for diff in path.values())
+                       for path in diffs.values())):
+            return _gate_failure("inconsistent verification zero-adapter diff")
+
+
+def _prefix_check_error(row):
+    for check in ("prefix_kv_immutable", "trained_eval_prefix_kv_immutable"):
+        if row.get(check) is not True:
+            return _gate_failure(f"failed or missing {check}")
+    count, pairs = row.get("trained_eval_prefix_kv_checks"), row.get("eval_pairs")
+    required = 1
+    if type(pairs) is int and pairs > 0:
+        required = (8 if row.get("arm") == "remapkv" else 4) * pairs
+    if type(count) is not int or count < required:
+        return _gate_failure("insufficient or invalid trained_eval_prefix_kv_checks")
+
+
+def _verified(reports, verification):
+    # Verify-only runs have no report rows. The implementation checks still
+    # apply, independently of eligibility for a full pilot decision.
+    return (bool(verification)
+            and all(v.get("passed") is True and not _verification_evidence_error(v) for v in verification)
+            and all(not _prefix_check_error(r) for r in reports))
+
+
 def _verification_error(reports, verification):
     if (not isinstance(verification, (list, tuple)) or not verification
             or not all(isinstance(v, dict) for v in verification)):
@@ -469,6 +512,9 @@ def _verification_error(reports, verification):
         if panel is None or panel not in panels:
             return _gate_failure("invalid or unmatched verification panel")
         covered.add(panel)
+        error = _verification_evidence_error(v)
+        if error:
+            return error
         for check in ("prefix_kv_immutable", "zero_adapter_equivalent", "resource_parity", "evidence_removed"):
             if v.get(check) is not True:
                 return _gate_failure(f"failed or missing verification {check}")
@@ -553,11 +599,19 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True, verificati
         return _gate_failure("missing or non-production reader settings")
     reports = list(reports or ())
     rows = {}
+    seen = set()
     inadequate_headroom = False
     for r in reports:
         if not isinstance(r, dict) or r.get("arm") not in ARM_NAMES:
             return _gate_failure("missing or invalid arm")
-        error = _consistency_error(r, require_pilot_eligibility)
+        for field in ("seq_len", "seed"):
+            if type(r.get(field)) is not int:
+                return _gate_failure(f"missing or invalid {field}")
+        key = r["seq_len"], r["seed"], r["arm"]
+        if key in seen:
+            return _gate_failure("duplicate arm, length and seed")
+        seen.add(key)
+        error = _prefix_check_error(r) or _consistency_error(r, require_pilot_eligibility)
         if error:
             return error
         if require_pilot_eligibility:
@@ -573,12 +627,6 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True, verificati
                     inadequate_headroom = True
         if r["arm"] not in TRAINABLE_ARMS:
             continue
-        for key in ("seq_len", "seed"):
-            if type(r.get(key)) is not int:
-                return _gate_failure(f"missing or invalid {key}")
-        key = r["seq_len"], r["seed"], r["arm"]
-        if key in rows:
-            return _gate_failure("duplicate arm, length and seed")
         rows[key] = r
     if require_pilot_eligibility and verification is not None:
         error = _verification_error(reports, verification)
@@ -598,17 +646,9 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True, verificati
             error = _pilot_error(r, first)
             if error:
                 return error
-        for check in ("prefix_kv_immutable", "trained_eval_prefix_kv_immutable",
-                      "zero_adapter_equivalent", "resource_parity"):
+        for check in ("zero_adapter_equivalent", "resource_parity"):
             if r.get(check) is not True:
                 return _gate_failure(f"failed or missing {check}")
-        count = r.get("trained_eval_prefix_kv_checks")
-        pairs = r.get("eval_pairs")
-        min_checks = 1
-        if type(pairs) is int and pairs > 0:
-            min_checks = (8 if r["arm"] == "remapkv" else 4) * pairs
-        if type(count) is not int or count < min_checks:
-            return _gate_failure("insufficient or invalid trained_eval_prefix_kv_checks")
         ranges = {"both_worlds_exact": (0, 1), "oracle_both_worlds_exact": (0, 1)}
         if r["arm"] == "remapkv":
             ranges.update(evidence_removed_exact=(0, 1), swapped_payload_paired_exact=(0, 1),
@@ -789,9 +829,11 @@ def _run(args):
                 raise RuntimeError("implementation verification failed before training")
             for arm in args.arm:
                 reports.append(_run_arm(model, options, arm, seed, panel("train"), test, checks, args))
-    verified = all(v["passed"] for v in verification) and all(r["prefix_kv_immutable"] for r in reports)
+    verified = _verified(reports, verification)
     settings = options if len(set(windows.values())) == 1 else dict(defaults, local_window=windows)
     gate = evaluate_stage0a_gate(reports, verification=verification, settings=settings)
+    if not verified and gate.get("decision") == "GO":
+        gate = _gate_failure("unverified pilot metadata", "INVALID")
     return dict(mode=args.mode, model_path=args.model_path, settings=settings, verification=verification,
                 verified=verified, reports=reports, gate=gate)
 
@@ -809,11 +851,20 @@ def _merge_reports(paths):
             raise ValueError("non-finite JSON number")
         return number
 
+    def no_duplicates(pairs):
+        result = {}
+        for k, value in pairs:
+            if k in result:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            result[k] = value
+        return result
+
     shards, settings = [], None
     for path in paths or ():
         try:
             shard = json.loads(Path(path).read_text(encoding="utf-8"),
-                               parse_float=finite_float, parse_constant=finite_float)
+                               parse_float=finite_float, parse_constant=finite_float,
+                               object_pairs_hook=no_duplicates)
         except (OSError, TypeError, ValueError, RecursionError) as exc:
             return invalid(f"cannot read shard {path}: {exc}")
         if not isinstance(shard, dict):
@@ -840,9 +891,7 @@ def _merge_reports(paths):
         return invalid("no report shards supplied")
     reports = [row for shard in shards for row in shard["reports"]]
     verification = [v for shard in shards for v in shard["verification"]]
-    verified = (all(s["verified"] is True for s in shards) and bool(verification)
-                and all(v.get("passed") is True for v in verification)
-                and all(r.get("prefix_kv_immutable") is True for r in reports))
+    verified = all(s["verified"] is True for s in shards) and _verified(reports, verification)
     gate = evaluate_stage0a_gate(reports, verification=verification, settings=settings)
     if not verified and gate.get("decision") == "GO":
         gate = _gate_failure("unverified shard metadata")

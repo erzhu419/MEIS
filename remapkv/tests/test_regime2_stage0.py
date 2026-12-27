@@ -1,5 +1,6 @@
 """Stage 0A contracts with offline Qwen2 fixtures and CUDA memory canaries."""
 
+import gc
 import hashlib
 import json
 import math
@@ -17,7 +18,7 @@ from remapkv import core
 from remapkv.regime2 import stage0a_benchmark as bench
 from remapkv.regime2 import stage0a_runner as runner
 from remapkv.regime2.rope_adapter import (
-    ARM_NAMES, DEFAULT_LAYERS, TRAINABLE_ARMS, RopeAdapter, adapter_resource_profile,
+    ARM_NAMES, DEFAULT_LAYERS, TRAINABLE_ARMS, PrefixWriter, RopeAdapter, _support, adapter_resource_profile,
     fingerprint_prefix_kv, hash_prefix_kv, project_qkv, sparse_attention,
 )
 
@@ -267,12 +268,14 @@ def test_actual_rotary_logit_shift_and_optional_native_normalization(model):
     torch.testing.assert_close(k[0, 1, 0], rotation(0) @ attn.k_norm(raw_key))
 
 
-def _full_matrix_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, oracle_pages):
-    """Independent dense union mask and one full AV, at the same QK precision."""
+def _full_matrix_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, oracle_pages,
+                           original_av=False):
+    """Full union mask with 84350cf QK and either its native AV or all-FP32 AV."""
     b, heads, time, d = q.shape
     groups = k.size(1)
     length = k.size(2)
-    raw = (q.reshape(b, groups, -1, d) @ k.mT).float() * d**-.5
+    grouped = q.reshape(b, groups, -1, d)
+    raw = (grouped.float() @ k.float().mT) * d**-.5
     scores = raw.view(b, groups, heads // groups, time, length)
     padded = F.pad(scores[..., :prefix_len], (0, -prefix_len % page_size), value=-torch.inf)
     pages = padded.unflatten(-1, (-1, page_size)).amax((2, 5))
@@ -290,8 +293,9 @@ def _full_matrix_attention(q, k, v, prefix_len, *, page_size, top_k, local_windo
     keep |= (pos[:prefix_len] < page_size) | (pos[:prefix_len] >= remote_end)
     causal = pos[prefix_len:] <= pos[-time:, None]
     visible = torch.cat((keep, causal.expand(b, groups, -1, -1)), -1)
-    weights = scores.masked_fill(~visible.unsqueeze(2), -torch.inf).softmax(-1).to(v.dtype)
-    return (weights.flatten(2, 3) @ v).reshape_as(q), pages
+    weights = scores.masked_fill(~visible.unsqueeze(2), -torch.inf).softmax(-1).flatten(2, 3)
+    context = weights.to(v.dtype) @ v if original_av else weights @ v.float()
+    return context.reshape_as(q).to(v.dtype), pages
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -334,6 +338,30 @@ def test_gathered_attention_against_full_matrix(prefix_len, window, time, dtype,
             torch.testing.assert_close(pages, route, atol=tol, rtol=0)
             torch.testing.assert_close(out, expected, atol=tol, rtol=0)
             torch.testing.assert_close(backward(out, pages), reference_grads, atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-5), (torch.bfloat16, 1e-2)])
+@pytest.mark.parametrize("length", [4096, 16384])
+def test_gathered_attention_production_routing(length, dtype, tol, device):
+    # Generate the same seed-19 inputs on both devices, rounding only after sampling.
+    q = torch.randn(1, 12, 32, 128).to(device=device, dtype=dtype)
+    k = torch.randn(1, 2, length + 32, 128).to(q)
+    v = torch.randn(k.shape).to(q)
+    options = dict(page_size=64, top_k=4, local_window=512, oracle_pages=None)
+    expected, reference = _full_matrix_attention(q, k, v, length, original_av=True, **options)
+    actual, pages = sparse_attention(q, k[:, :, :length], v[:, :, :length], length,
+                                     online_k=k[:, :, length:], online_v=v[:, :, length:], **options)
+
+    def top_four(scores):
+        return scores[..., 1:(length - 512) // 64].topk(4).indices
+
+    changed = (top_four(pages) != top_four(reference)).any(-1)
+    assert changed.numel() == 64 and not changed.any()
+    torch.testing.assert_close(pages, reference, atol=1e-5, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=tol, rtol=0)
+    print(device, dtype, length, "page max", (pages - reference).abs().max().item(),
+          "context max", (actual - expected).abs().max().item())
 
 
 def test_rotary_gqa_page_maxima_joint_softmax_and_causal_online_union():
@@ -505,8 +533,8 @@ def test_profile_counts_actual_linear_uses_and_state_operations(model, arm):
         if isinstance(layer, torch.nn.Linear):
             layer.register_forward_hook(record)
     state = reader.build_state(prefix)
-    # Per block, GDN predicts and updates M. Editable writes also update G,
-    # solve two triangular systems and factor the regularized Gram matrix.
+    # The nominal parity budget charges the original Cholesky solve per
+    # editable write, independent of the runtime solver.
     block = sum(linear_flops)
     if state is not None:
         block += 4 * 32**2
@@ -595,6 +623,71 @@ def test_block_writer_against_sequential_equations(model, arm, device, monkeypat
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_sherman_morrison_512_blocks_against_cholesky(device, monkeypatch):
+    # Exercise the 2.5.1 path even on CUDA builds with the newer compiler.
+    monkeypatch.delattr(torch.cuda, "_compile_kernel", raising=False)
+    writer = PrefixWriter(64, 18, gdn=False).to(device)
+    hidden = torch.randn(2, 16384, 64).to(device)
+    hidden[0, 320:352] = 0  # Skip an update in one batch row only.
+    hidden.requires_grad_()
+    with monkeypatch.context() as blocked:
+        def unexpected_solve(*args, **kwargs):
+            pytest.fail("Sherman-Morrison must not call a factorization or solver")
+
+        for name in ("cholesky", "cholesky_ex", "solve_triangular"):
+            blocked.setattr(torch.linalg, name, unexpected_solve)
+        blocked.setattr(core, "cached_solve32", unexpected_solve)
+        blocked.setattr(torch.cuda, "synchronize", unexpected_solve)
+        actual = torch.stack(writer(hidden))
+
+    pooled = hidden.unflatten(1, (512, 32)).mean(2)
+    projected = writer.project(F.silu(writer.features(pooled)))
+    keys, valid_k = core.signed_norm(projected[..., :32])
+    values, valid_v = core.signed_norm(projected[..., 32:64])
+    M = hidden.new_zeros(2, 32, 32)
+    G = torch.zeros_like(M)
+    for t in range(512):
+        key = keys[:, t]
+        M, G, *_ = core.mode_s_transition(
+            M, G, key, values[:, t], projected[:, t, 64], valid_k[:, t] & valid_v[:, t],
+            _support(G, key), writer._admit, tau=.4,
+        )
+        M = core.frobenius_project(M, 16.)
+    expected = torch.stack((M, G))
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
+    # Use a random linear loss with unit expected squared norm per 32x32 state.
+    probe = torch.randn(expected.shape).to(device) / 32
+    inputs = (hidden, *writer.parameters())
+    actual_grads = torch.autograd.grad(actual, inputs, probe)
+    expected_grads = torch.autograd.grad(expected, inputs, probe)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-5, rtol=0)
+    print(device, "M/G max", (actual - expected).abs().flatten(1).amax(1).tolist(),
+          "gradient maxima", [(a - b).abs().max().item() for a, b in zip(actual_grads, expected_grads)])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA writer replay")
+def test_sherman_morrison_graph_reuse_and_partial_tail(monkeypatch):
+    monkeypatch.delattr(torch.cuda, "_compile_kernel", raising=False)
+    writer = PrefixWriter(64, 18, gdn=False).cuda()
+    # Capture, change input, then update a live parameter and reuse the graph.
+    # The partial 17th block runs eagerly after the replayed chunk.
+    x = torch.randn(1, 16 * 32 + 7, 64).cuda()
+    with torch.inference_mode():
+        before = torch.stack(writer(x))
+        snapshot = before.clone()
+    with torch.no_grad():
+        for delta in (0., .1):
+            writer.stats.weight.add_(delta)
+            x = x.flip(1)
+            actual = torch.stack(writer(x))
+            with monkeypatch.context() as eager:
+                eager.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+                expected = torch.stack(writer(x))
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
+    assert torch.equal(before, snapshot) and not torch.equal(before, actual)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("arm", TRAINABLE_ARMS)
 def test_joint_supervision_through_checkpointed_online_layers(model, arm, device):
     model.to(device)
@@ -659,9 +752,8 @@ def test_benchmark_counterfactual_content_and_exact_page_metadata(seq_len):
         assert tokenizer.decode(world.unrelated_question_ids) == world.unrelated_question
         assert "\n\n" not in world.archive + world.suffix
         for question in (world.question, world.unrelated_question):
-            assert question.endswith(
-                "Output ONLY the 4-digit numeric code (not the slot name) and nothing else. Code: "
-            )
+            assert question.endswith("Output only the code. Code: ")
+            assert "Copy the four digits" in question
         assert len(world.prefix_ids) == world.query_position == seq_len
         assert world.retrieval_distance == seq_len - world.gold_position
         assert world.gold_page != world.stale_page
@@ -726,7 +818,8 @@ def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, leng
     assert 1 <= doc.gold_page < limit and 1 <= doc.stale_page < limit
     assert doc.gold_page != doc.stale_page
     for world in runner._worlds(pair):
-        assert "OFFICIAL CONFIRMED UPDATE" in tokenizer.decode(world.prefix_ids[-window:])
+        tail = tokenizer.decode(world.prefix_ids[-window:])
+        assert tail.count("Notice: ") == 2 and "officially confirmed" in tail
     records = list(re.finditer(r"(?m)^([^\n]+):\n([0-9]{4})\n", doc.archive))
     assert len(records) == min(32, max(4, length // 256))
     names, pages, target_tags, distractors = [], [], [], []
@@ -752,7 +845,7 @@ def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, leng
     assert names.count(doc.entity) == 3 and len(set(names)) == len(names) - 2
     assert names.count(doc.unrelated_entity) == 1
     assert sorted(target_tags) == ["Alpha", "Beta", "Gamma"]
-    assert distractors == [("Alpha", "Beta", "Gamma", "Delta")[i % 4] for i in range(4, len(records))]
+    assert Counter(distractors) == Counter(bench._SLOTS[i % 4] for i in range(4, len(records)))
     if length >= 1024:
         assert len(set(pages)) == len(records)
     if length in (4096, 16384):
@@ -805,9 +898,22 @@ def test_split_isolation_and_balanced_order():
     assert all(a not in b and b not in a for a, b in combinations(names, 2))
 
 
-@pytest.mark.parametrize("split", ["train", "dev", "test"])
-def test_sham_order_defeats_last_record_tag_heuristic(split):
-    tokenizer = bench.TinyTokenizer()
+def _directive_lengths(tokenizer, split):
+    names, _, _, updates, _ = bench._SPLITS[split]
+    initial, shams = bench._NOTICES[split]
+    assert Counter(re.findall(r"\[(\w+)\]", initial)) == Counter(bench._SLOTS[:3])
+    lengths = []
+    for name, tag in product(names.split(), bench._SLOTS):
+        lines = [t.format(name=name, tag=tag) for t in (updates[0], *shams, updates[1])]
+        assert all(line.startswith("Notice: ") and line.index(":") == 6 for line in lines)
+        for measure in (len, lambda x: len(x.split()), lambda x: len(bench._encode(tokenizer, x))):
+            short, mid1, mid2, long = map(measure, lines)
+            assert short < mid1 <= mid2 < long, (lines, short, mid1, mid2, long)
+            lengths.append((short, mid1, mid2, long))
+    return lengths
+
+
+def _shortcut_hits(tokenizer, split, length):
     updates, questions = bench._SPLITS[split][3:]
     initial, shams = bench._NOTICES[split]
     slots = ("Alpha", "Beta", "Gamma")
@@ -816,7 +922,7 @@ def test_sham_order_defeats_last_record_tag_heuristic(split):
     inversion_cases = []
 
     for index in range(256):
-        pair = bench.make_pair(tokenizer, 4096, split, 31, index=index)
+        pair = bench.make_pair(tokenizer, length, split, 31, index=index)
         a, b = pair.control_doc, pair.revision_doc
         design = 31 + index
         assert a.archive == b.archive and a.archive.endswith(initial.format(name=a.entity) + "\n")
@@ -828,14 +934,16 @@ def test_sham_order_defeats_last_record_tag_heuristic(split):
         gold = (by_code[a.answer], by_code[b.answer])
         assert gold[0] == "Alpha" and gold[1] in ("Beta", "Gamma")
         order, rejected, frequencies = [], [], []
-        last, last_target, first = [], [], []
+        last, last_target, first, position, frequent = [], [], [], [], []
+        last_non_alpha = next(s for s, _ in reversed(records) if s != "Alpha")
+        guesses = {key: [] for key in ("colon", "chars", "words", "tokens")}
         for world, tag in zip((a, b), gold):
             assert "\n\n" not in world.archive + world.suffix
             lines = world.suffix.splitlines()
             sham, = {t.format(tag=s, name=world.entity) for s in slots for t in shams}.intersection(lines)
-            assert sham.startswith(("REJECTED", "UNAPPROVED", "FALSE RUMOR"))
+            assert "rejected" in sham or "denied" in sham
             update, = {t.format(tag=tag, name=world.entity) for t in updates}.intersection(lines)
-            assert update.startswith("OFFICIAL CONFIRMED UPDATE")
+            assert "officially confirmed" in update
             assert world.question.startswith(questions[design // 8 % 2].format(name=world.entity))
             assert update == updates[design // 16 % 2].format(tag=tag, name=world.entity)
             other, = tags(sham)
@@ -845,8 +953,19 @@ def test_sham_order_defeats_last_record_tag_heuristic(split):
             order.append(lines.index(sham) > lines.index(update))
             directive = tags(world.suffix)
             assert sorted(directive) == sorted((tag, other))
+            position.append(next(s for s in directive if s in ("Alpha", last_non_alpha)))
+            notices = [line for line in lines if line.startswith("Notice: ")]
+            assert len(notices) == 2 and all(line.index(":") == 6 for line in notices)
+            for key, measure in (("colon", lambda x: x.index(":")), ("chars", len),
+                                 ("words", lambda x: len(x.split())),
+                                 ("tokens", lambda x: len(bench._encode(tokenizer, x)))):
+                guesses[key].append(tuple(tags(pick(notices, key=measure))[0] for pick in (min, max)))
             document = world.archive + world.suffix
-            last.append(tags(document)[-1])
+            all_tags = tags(document)
+            last.append(all_tags[-1])
+            totals = Counter(all_tags)
+            assert totals[directive[0]] == totals[directive[1]] == max(totals.values())
+            frequent.append(max(directive, key=totals.get))
             target_lines = [line for line in document.splitlines() if f"Project {world.entity}" in line]
             last_target.append(tags(target_lines[-1])[-1])
             first.append(directive[0])
@@ -855,7 +974,7 @@ def test_sham_order_defeats_last_record_tag_heuristic(split):
         assert order[0] == order[1]
         same = rejected[0] == rejected[1]
         if not same:
-            assert tuple(rejected) == gold[::-1]
+            assert sum(s in gold for s in rejected) == 1
         assert order[0] == design % 2
         assert (a.gold_position > a.stale_position) == design // 2 % 2
         assert (a.update_recency > 200) == design // 4 % 2
@@ -866,17 +985,34 @@ def test_sham_order_defeats_last_record_tag_heuristic(split):
         hits["last"] += tuple(last) == gold
         hits["last_target"] += tuple(last_target) == gold
         hits["first"] += tuple(first) == gold
-        # Give the frequency rule both worlds. Only a tag with increased
-        # multiplicity distinguishes a world from its counterpart.
+        hits["archive_position"] += tuple(position) == gold
+        hits["single_frequency"] += tuple(frequent) == gold
+        for key, choices in guesses.items():
+            for side, prediction in zip(("min", "max"), zip(*choices)):
+                hits[f"{side}_{key}"] += prediction == gold
+        # Give the frequency rule both worlds and try both tie breakers.
         predicted = tuple(next(iter(x - y), "Alpha") for x, y in zip(frequencies, reversed(frequencies)))
         hits["frequency"] += predicted == gold
+        predicted = tuple(next(iter(x - y), s) for x, y, s in zip(frequencies, reversed(frequencies), first))
+        hits["frequency_first"] += predicted == gold
 
     assert cells == {key: 32 for key in product((False, True), slots[1:], (False, True))}
-    assert hits == dict(last=128, last_target=128, first=128, frequency=128)
+    assert hits["archive_position"] <= .55 * 256
+    assert all(count == 128 for key, count in hits.items() if key != "archive_position"), hits
     # Search all 3**3 deterministic functions of the rejected slot alone.
     mappings = (dict(zip(slots, outputs)) for outputs in product(slots, repeat=3))
-    assert max(sum((mapping[x], mapping[y]) == gold for (x, y), gold in inversion_cases)
-               for mapping in mappings) == 64
+    hits["inversion"] = max(sum((mapping[x], mapping[y]) == gold for (x, y), gold in inversion_cases)
+                            for mapping in mappings)
+    assert hits["inversion"] == 64
+    return hits
+
+
+@pytest.mark.parametrize("split", ["train", "dev", "test"])
+def test_directive_lengths_and_paired_shortcuts(split):
+    tokenizer = bench.TinyTokenizer()
+    _directive_lengths(tokenizer, split)
+    for length in (4096, 16384):
+        _shortcut_hits(tokenizer, split, length)
 
 
 def test_diagnostic_payload_changes_and_uniform_position_translation(model):
@@ -1060,6 +1196,8 @@ def test_two_step_smoke_cli(tmp_path, kl_args):
 def test_16k_bf16_peak_allocated_and_all_layer_hash(production):
     # Exercise full-size weights offline. Random initialization tests memory
     # and cache behavior only. Oracle competence requires a pretrained model.
+    # Collect unreachable graphs from earlier tests before allocating the model.
+    gc.collect()
     tokenizer = bench.TinyTokenizer()
     if production:
         cfg = Qwen2Config(**runner.PRODUCTION_ARCHITECTURE, attn_implementation="sdpa")
@@ -1198,6 +1336,52 @@ def test_pilot_boundaries_and_incomplete_panels():
     assert runner.evaluate_stage0a_gate(rows)["decision"] == "INCOMPLETE"
 
 
+def test_direct_pilot_fails_closed_on_frozen_kv_corruption(monkeypatch):
+    rows = pilot_rows()
+    rows += [dict(row, arm=arm, steps=0) for row in rows if row["arm"] == "attuner_qlora"
+             for arm in ("dense_frozen", "sparse_frozen")]
+    by_key = {(r["seq_len"], r["seed"], r["arm"]): r for r in rows}
+    model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=32768))
+    pair = SimpleNamespace(control_doc=SimpleNamespace(question_ids=(1,)))
+    monkeypatch.setattr(runner, "_load", lambda *args: (model, None, runner.PRODUCTION_SETTINGS))
+    monkeypatch.setattr(runner.Panel, "__call__", lambda self, index: pair)
+
+    def verify(model, options, dev, test, seed, **kwargs):
+        record = pilot_verification(by_key[test.length, seed, "remapkv"])
+        del record["seq_len"], record["seed"]
+        return record
+
+    def run_arm(model, options, arm, seed, train, test, checks, args):
+        return by_key[test.length, seed, arm]
+
+    monkeypatch.setattr(runner, "_verification", verify)
+    monkeypatch.setattr(runner, "_run_arm", run_arm)
+    args = runner._arguments(["--pilot", "--device", "cpu"])
+    clean = runner._run(args)
+    assert len(clean["reports"]) == 36 and clean["verified"] and clean["gate"]["decision"] == "GO"
+    by_key[16384, 33, "sparse_frozen"]["prefix_kv_immutable"] = False
+    failed = runner._run(args)
+    assert not failed["verified"] and failed["gate"]["decision"] == "INVALID"
+    assert "prefix_kv_immutable" in failed["gate"]["reason"]
+    monkeypatch.setattr(runner, "evaluate_stage0a_gate", lambda *args, **kwargs: dict(decision="GO"))
+    assert runner._run(args)["gate"] == runner._gate_failure("unverified pilot metadata")
+
+
+@pytest.mark.parametrize("arm", ["dense_frozen", "sparse_frozen"])
+def test_frozen_arm_identity_and_kv_coverage(arm):
+    rows = pilot_rows()
+    frozen = dict(rows[0], arm=arm, steps=0, trained_eval_prefix_kv_checks=4096)
+    assert runner.evaluate_stage0a_gate(rows + [frozen])["decision"] == "GO"
+    assert runner.evaluate_stage0a_gate(rows + [frozen, frozen.copy()])["decision"] == "INVALID"
+    for change in (dict(seq_len=4096.), dict(seed=True), dict(prefix_kv_immutable=1),
+                   dict(trained_eval_prefix_kv_immutable=False), dict(trained_eval_prefix_kv_checks=4095),
+                   dict(trained_eval_prefix_kv_checks=4096.), dict(eval_pairs=0, trained_eval_prefix_kv_checks=0)):
+        assert runner.evaluate_stage0a_gate(rows + [dict(frozen, **change)])["decision"] == "INVALID", change
+    del frozen["eval_pairs"]
+    frozen["trained_eval_prefix_kv_checks"] = 1
+    assert runner.evaluate_stage0a_gate(rows + [frozen])["decision"] == "GO"
+
+
 def test_merge_24_single_arm_shards_preserves_gate(tmp_path, monkeypatch):
     def unexpected_load(*args):
         pytest.fail("merging reports should not load a model")
@@ -1224,7 +1408,8 @@ def test_merge_24_single_arm_shards_preserves_gate(tmp_path, monkeypatch):
 @pytest.mark.parametrize("fault,decision", [
     ("headroom", "DIAGNOSTICALLY_INADEQUATE"), ("empty", "INVALID"), ("four_layers", "INVALID"),
     ("unverified", "INVALID"), ("missing_panel", "INVALID"), ("wrong_panel", "INVALID"),
-    ("mismatched_settings", "INVALID"), ("prefix", "INVALID"),
+    ("mismatched_settings", "INVALID"), ("prefix", "INVALID"), ("sha256", "INVALID"),
+    ("removal", "INVALID"), ("step_zero", "INVALID"), ("trained_prefix", "INVALID"),
 ])
 def test_merge_rejects_invalid_pilot_shards(tmp_path, fault, decision):
     shards = pilot_shards()
@@ -1248,6 +1433,14 @@ def test_merge_rejects_invalid_pilot_shards(tmp_path, fault, decision):
         shards[-1]["settings"]["top_k"] = 3
     elif fault == "prefix":
         shards[-1]["reports"][0]["prefix_kv_immutable"] = False
+    elif fault == "trained_prefix":
+        shards[-1]["reports"][0]["trained_eval_prefix_kv_checks"] = 1
+    elif fault == "sha256":
+        shards[-1]["verification"][0].update(prefix_kv_sha256_before="a" * 64, prefix_kv_sha256_after="b" * 64)
+    elif fault == "removal":
+        shards[-1]["verification"][0].update(stripped_exact=1., removal_limit=.01)
+    elif fault == "step_zero":
+        shards[-1]["verification"][0].update(tolerance=.01, zero_adapter_max_abs_diff=pilot_diffs(.02))
     merged = runner._merge_reports(write_shards(tmp_path, shards))
     assert merged["gate"]["decision"] == decision and merged["gate"]["reasons"]
     if fault != "four_layers":
@@ -1286,6 +1479,16 @@ def test_merge_without_readable_json_fails_closed(tmp_path):
         assert runner._merge_reports([path])["gate"]["decision"] == "INVALID"
 
 
+@pytest.mark.parametrize("key", ["verified", "passed"])
+def test_merge_rejects_duplicate_json_keys_at_any_depth(tmp_path, key):
+    paths = write_shards(tmp_path, pilot_shards())
+    field = f'"{key}": true'
+    paths[0].write_text(paths[0].read_text().replace(field, f'"{key}": false, {field}', 1))
+    merged = runner._merge_reports(paths)
+    assert not merged["verified"] and merged["gate"]["decision"] == "INVALID"
+    assert f"duplicate JSON key {key!r}" in merged["gate"]["reason"]
+
+
 @pytest.mark.parametrize("window", [512, {4096: 512, 16384: 512}, {"4096": 512, "16384": 512}])
 def test_gate_accepts_full_production_settings_and_one_verification_per_panel(window):
     rows = pilot_rows()
@@ -1318,6 +1521,21 @@ def test_gate_rejects_malformed_verification(records):
     assert gate["decision"] == "INVALID" and gate["reason"] == "missing or empty verification records"
 
 
+def pilot_diffs(value):
+    diffs = {path: dict.fromkeys(TRAINABLE_ARMS, 0.) for path in ("dense", "sparse")}
+    diffs["sparse"]["remapkv"] = value
+    return diffs
+
+
+def test_gate_accepts_consistent_verification_at_limits():
+    rows = pilot_rows()
+    records = [pilot_verification(r) for r in rows]
+    records[0].update(prefix_kv_sha256_before="a0" * 32, prefix_kv_sha256_after="a0" * 32,
+                      stripped_exact=.01, removal_limit=.01, tolerance=.01, zero_adapter_max_abs_diff=pilot_diffs(.01))
+    records[1].update(stripped_exact=.01)
+    assert runner.evaluate_stage0a_gate(rows, verification=records)["decision"] == "GO"
+
+
 @pytest.mark.parametrize("change", [
     dict(seed=True), dict(seq_len=4096.), dict(prefix_kv_immutable=1), dict(zero_adapter_equivalent=False),
     dict(resource_parity=False), dict(evidence_removed=False), dict(oracle_eval_split="dev"),
@@ -1325,6 +1543,22 @@ def test_gate_rejects_malformed_verification(records):
     dict(oracle_both_worlds_exact=float("nan")), dict(sparse_frozen_both_worlds_exact=True),
     dict(sparse_frozen_both_worlds_exact=None), dict(sparse_frozen_both_worlds_exact=-.1),
     dict(sparse_frozen_both_worlds_exact=1.1), dict(passed=False),
+    dict(prefix_kv_sha256_before="a" * 64), dict(prefix_kv_sha256_after="a" * 64),
+    dict(prefix_kv_sha256_before="a" * 64, prefix_kv_sha256_after="b" * 64),
+    dict(prefix_kv_sha256_before="A" * 64, prefix_kv_sha256_after="A" * 64),
+    dict(prefix_kv_sha256_before="a" * 63, prefix_kv_sha256_after="a" * 63),
+    dict(stripped_exact=1., removal_limit=.01), dict(stripped_exact=.01, removal_limit=.005),
+    dict(stripped_exact=0., removal_limit=.02), dict(removal_limit=.01), dict(stripped_exact=-.01),
+    dict(stripped_exact=float("nan")), dict(stripped_exact=True), dict(stripped_exact=.011),
+    dict(tolerance=.01), dict(zero_adapter_max_abs_diff=pilot_diffs(0.)),
+    dict(tolerance=.01, zero_adapter_max_abs_diff={}),
+    dict(tolerance=.01, zero_adapter_max_abs_diff=dict(pilot_diffs(0.), dense={"remapkv": 0.})),
+    dict(tolerance=.01, zero_adapter_max_abs_diff=dict(pilot_diffs(0.), sparse=None)),
+    dict(tolerance=.02, zero_adapter_max_abs_diff=pilot_diffs(0.)),
+    dict(tolerance=float("inf"), zero_adapter_max_abs_diff=pilot_diffs(0.)),
+    dict(tolerance=.01, zero_adapter_max_abs_diff=pilot_diffs(.011)),
+    dict(tolerance=.01, zero_adapter_max_abs_diff=pilot_diffs(-.001)),
+    dict(tolerance=.01, zero_adapter_max_abs_diff=pilot_diffs(float("nan"))),
 ])
 def test_gate_validates_every_verification_even_for_repeated_panels(change):
     rows = pilot_rows()
