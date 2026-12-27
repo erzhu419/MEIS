@@ -52,6 +52,9 @@ PRODUCTION_ARCHITECTURE = dict(
     num_attention_heads=12, num_key_value_heads=2, head_dim=128, max_position_embeddings=32768,
     vocab_size=151936, tie_word_embeddings=True,
 )
+PRODUCTION_SETTINGS = dict(
+    writer_layer=12, page_size=64, top_k=4, local_window=512, adapted_layers=list(range(28)),
+)
 PILOT_SEEDS = (31, 32, 33)
 PHASE_II_SEEDS = {11, 12, 13, 21, 22, 23, 24, 25}
 COMPETITORS = tuple(a for a in TRAINABLE_ARMS if a != "remapkv")
@@ -75,7 +78,7 @@ def _load(model_path, device, dtype):
         model = Qwen2ForCausalLM.from_pretrained(
             model_path, local_files_only=True, dtype=dtype, attn_implementation="sdpa",
         )
-        options = dict(writer_layer=12, page_size=64, top_k=4, local_window=512)
+        options = PRODUCTION_SETTINGS.copy()
     options["adapted_layers"] = tuple(range(model.config.num_hidden_layers))
     return model.to(device).requires_grad_(False).eval(), tokenizer, options
 
@@ -186,7 +189,7 @@ def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
         eval_pairs=primary.count, oracle_both_worlds_exact=oracle_exact,
         dense_both_worlds_exact=statistics.mean(dense_hits), sparse_frozen_both_worlds_exact=sparse_exact,
         oracle_competent=oracle_exact >= .85,
-        sparse_headroom_ok=sparse_exact <= .95 and oracle_exact - sparse_exact + 1e-12 >= .05,
+        sparse_headroom_ok=_has_headroom(oracle_exact, sparse_exact),
         stripped_exact=statistics.mean(stripped_hits), removal_limit=REMOVAL_LIMIT,
         evidence_removed=statistics.mean(stripped_hits) <= REMOVAL_LIMIT,
         peak_vram_mb=torch.cuda.max_memory_allocated(model.device) / 2**20 if model.device.type == "cuda" else 0,
@@ -393,6 +396,100 @@ def _gate_failure(reason, decision="INVALID"):
                 verdict="INVALID" if decision == "INCOMPLETE" else decision)
 
 
+def _normalize_settings(settings):
+    """Canonicalize the in-memory and JSON forms without mutating a shard."""
+    if not isinstance(settings, dict):
+        return None
+    layers = settings.get("adapted_layers")
+    if not isinstance(layers, (list, tuple)) or any(type(i) is not int for i in layers):
+        return None
+    if any(type(settings.get(k)) is not int for k in ("writer_layer", "page_size", "top_k")):
+        return None
+    window = settings.get("local_window")
+    if isinstance(window, dict):
+        if (len(window) != len(LENGTHS) or any(type(k) not in (int, str) for k in window)
+                or {str(k) for k in window} != set(map(str, LENGTHS))
+                or any(type(v) is not int or v != 512 for v in window.values())):
+            return None
+        window = 512
+    if type(window) is not int:
+        return None
+    return dict(settings, adapted_layers=list(layers), local_window=window)
+
+
+def _in_range(value, low=0, high=1):
+    return type(value) in (int, float) and low <= value <= high and math.isfinite(value)
+
+
+def _panel_key(record):
+    length, seed = record.get("seq_len"), record.get("seed")
+    if type(length) is int and type(seed) is int:
+        return length, seed
+
+
+def _has_headroom(oracle, sparse):
+    return sparse <= .95 + 1e-12 and oracle - sparse + 1e-12 >= .05
+
+
+def _verification_error(reports, verification):
+    if (not isinstance(verification, (list, tuple)) or not verification
+            or not all(isinstance(v, dict) for v in verification)):
+        return _gate_failure("missing or empty verification records")
+    panels = defaultdict(list)
+    for row in reports:
+        panels[_panel_key(row)].append(row)
+    covered = set()
+    for v in verification:
+        panel = _panel_key(v)
+        if panel is None or panel not in panels:
+            return _gate_failure("invalid or unmatched verification panel")
+        covered.add(panel)
+        for check in ("prefix_kv_immutable", "zero_adapter_equivalent", "resource_parity", "evidence_removed"):
+            if v.get(check) is not True:
+                return _gate_failure(f"failed or missing verification {check}")
+        if (v.get("oracle_eval_split") != "test" or type(v.get("eval_pairs")) is not int
+                or v["eval_pairs"] != 1024):
+            return _gate_failure("verification requires 1024 held-out test pairs")
+        oracle, sparse = v.get("oracle_both_worlds_exact"), v.get("sparse_frozen_both_worlds_exact")
+        if not _in_range(oracle) or not _in_range(sparse):
+            return _gate_failure("missing or invalid verification accuracies")
+        for row in panels[panel]:
+            reported = row.get("oracle_both_worlds_exact")
+            if not _in_range(reported) or abs(reported - oracle) > 1e-12:
+                return _gate_failure("inconsistent oracle_both_worlds_exact across verification and reports")
+    if covered != panels.keys():
+        return _gate_failure("missing verification coverage for pilot panels")
+
+    # A diagnostic failure also clears 'passed'. Classify it only after every
+    # record (including repeated panels from different arms) passes protocol checks.
+    for v in verification:
+        oracle = v["oracle_both_worlds_exact"]
+        if v.get("oracle_competent") is not True or oracle < .85:
+            return _gate_failure("insufficient oracle competence", "DIAGNOSTICALLY_INADEQUATE")
+        if v.get("sparse_headroom_ok") is not True or not _has_headroom(oracle, v["sparse_frozen_both_worlds_exact"]):
+            return _gate_failure("insufficient sparse headroom", "DIAGNOSTICALLY_INADEQUATE")
+    if any(v.get("passed") is not True for v in verification):
+        return _gate_failure("verification passed flag is false")
+
+
+def _consistency_error(row, require_pilot_eligibility):
+    """Check measured marginals and derived metrics for every reported arm."""
+    if ("unrelated_control_exact" in row or "unrelated_revision_exact" in row
+            or (require_pilot_eligibility and row["arm"] == "remapkv")):
+        control, revision = row.get("unrelated_control_exact"), row.get("unrelated_revision_exact")
+        if not _in_range(control) or not _in_range(revision):
+            return _gate_failure("inconsistent unrelated preservation metrics")
+        if "unrelated_degradation_pp" in row:
+            degradation = row["unrelated_degradation_pp"]
+            if not _in_range(degradation, -100, 100) or abs(100 * (control - revision) - degradation) > 1e-9:
+                return _gate_failure("inconsistent unrelated preservation metrics")
+    if "control_exact" in row or "revision_exact" in row:
+        control, revision, both = (row.get(k) for k in ("control_exact", "revision_exact", "both_worlds_exact"))
+        if (not all(_in_range(v) for v in (control, revision, both))
+                or not control + revision - 1 - 1e-12 <= both <= min(control, revision) + 1e-12):
+            return _gate_failure("inconsistent control/revision/both_worlds_exact")
+
+
 def _pilot_error(row, first):
     """Validate a pilot row before comparing any experimental outcomes."""
     locked = dict(mode="pilot", split="test", steps=1500, batch_size=4, eval_pairs=1024)
@@ -419,7 +516,7 @@ def _pilot_error(row, first):
             return _gate_failure(f"unmatched {key}")
 
 
-def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True):
+def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True, verification=None, settings=None):
     """Apply §4.1 to final-checkpoint rows. Rates are fractions, margins are pp.
 
     Missing cells, shortened budgets, synthetic models or unmatched seed sets
@@ -427,10 +524,28 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True):
     pooled individual answers. Disabling pilot eligibility is for diagnostics
     only and still needs paired observations for the confidence interval.
     """
+    if require_pilot_eligibility and settings is not None and _normalize_settings(settings) != PRODUCTION_SETTINGS:
+        return _gate_failure("missing or non-production reader settings")
+    reports = list(reports or ())
     rows = {}
-    for r in reports or ():
+    inadequate_headroom = False
+    for r in reports:
         if not isinstance(r, dict) or r.get("arm") not in ARM_NAMES:
             return _gate_failure("missing or invalid arm")
+        error = _consistency_error(r, require_pilot_eligibility)
+        if error:
+            return error
+        if require_pilot_eligibility:
+            if "reader_settings" in r and _normalize_settings(r["reader_settings"]) != PRODUCTION_SETTINGS:
+                return _gate_failure("missing or non-production reader settings")
+            if "sparse_headroom_ok" in r and r["sparse_headroom_ok"] is not True:
+                inadequate_headroom = True
+            if "sparse_frozen_both_worlds_exact" in r:
+                oracle, sparse = r.get("oracle_both_worlds_exact"), r["sparse_frozen_both_worlds_exact"]
+                if not _in_range(oracle) or not _in_range(sparse):
+                    return _gate_failure("missing or invalid sparse headroom accuracies")
+                if not _has_headroom(oracle, sparse):
+                    inadequate_headroom = True
         if r["arm"] not in TRAINABLE_ARMS:
             continue
         for key in ("seq_len", "seed"):
@@ -440,6 +555,10 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True):
         if key in rows:
             return _gate_failure("duplicate arm, length and seed")
         rows[key] = r
+    if require_pilot_eligibility and verification is not None:
+        error = _verification_error(reports, verification)
+        if error:
+            return error
     seeds = sorted({seed for _, seed, _ in rows})
     if require_pilot_eligibility and PHASE_II_SEEDS.intersection(seeds):
         return _gate_failure("training seeds overlap Phase-II seeds")
@@ -459,8 +578,12 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True):
             if r.get(check) is not True:
                 return _gate_failure(f"failed or missing {check}")
         count = r.get("trained_eval_prefix_kv_checks")
-        if type(count) is not int or count <= 0:
-            return _gate_failure("missing or invalid trained_eval_prefix_kv_checks")
+        pairs = r.get("eval_pairs")
+        min_checks = 1
+        if type(pairs) is int and pairs > 0:
+            min_checks = (8 if r["arm"] == "remapkv" else 4) * pairs
+        if type(count) is not int or count < min_checks:
+            return _gate_failure("insufficient or invalid trained_eval_prefix_kv_checks")
         ranges = {"both_worlds_exact": (0, 1), "oracle_both_worlds_exact": (0, 1)}
         if r["arm"] == "remapkv":
             ranges.update(evidence_removed_exact=(0, 1), swapped_payload_paired_exact=(0, 1),
@@ -468,7 +591,7 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True):
             if r["seq_len"] == 16384:
                 ranges["zero_state_delta"] = (-1, 1)
         for field, (low, high) in ranges.items():
-            if type(r.get(field)) not in (int, float) or not low <= r[field] <= high:
+            if not _in_range(r.get(field), low, high):
                 decision = "STOP" if field == "zero_state_delta" else "INVALID"
                 return _gate_failure(f"missing or invalid {field}", decision)
         # A stale derived delta must not hide a contradictory measured score.
@@ -476,9 +599,11 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True):
                              ("shuffled_both_worlds_exact", "state_shuffle_delta")):
             if score in r and delta in ranges:
                 value = r[score]
-                if (type(value) not in (int, float) or not 0 <= value <= 1 or
+                if (not _in_range(value) or
                         abs(r["both_worlds_exact"] - value - r[delta]) > 1e-12):
                     return _gate_failure(f"inconsistent {score} and {delta}", "STOP")
+    if inadequate_headroom:
+        return _gate_failure("insufficient sparse headroom", "DIAGNOSTICALLY_INADEQUATE")
 
     from scipy.stats import t
     critical = float(t.ppf(.975, df=len(seeds) - 1))
@@ -604,11 +729,12 @@ def _run_arm(model, options, arm, seed, train, test, checks, args):
         device=str(device), dtype=args.dtype, arm=arm, seed=seed, seq_len=test.length, split=test.split,
         steps=args.steps if arm in TRAINABLE_ARMS else 0, batch_size=args.batch_size,
         eval_pairs=test.count, lr=args.lr, lambda_kl=args.lambda_kl, lambda_route=args.lambda_route,
-        last_train_loss=last_loss, adapter_resources=reader.adapter_resource_profile(),
+        last_train_loss=last_loss, adapter_resources=reader.adapter_resource_profile(), reader_settings=options,
         peak_vram_mb=peak, gpu_exclusive_samples=[before, after],
         prefix_kv_immutable=checks["prefix_kv_immutable"] and metrics["trained_eval_prefix_kv_immutable"],
-        **{k: checks[k] for k in ("zero_adapter_equivalent", "resource_parity",
-                                   "oracle_both_worlds_exact", "oracle_eval_split")},
+        **{k: checks[k] for k in ("zero_adapter_equivalent", "resource_parity", "oracle_eval_split",
+                                   "oracle_both_worlds_exact", "sparse_frozen_both_worlds_exact",
+                                   "sparse_headroom_ok")},
         **metrics,
     )
 
@@ -640,21 +766,63 @@ def _run(args):
                 reports.append(_run_arm(model, options, arm, seed, panel("train"), test, checks, args))
     verified = all(v["passed"] for v in verification) and all(r["prefix_kv_immutable"] for r in reports)
     settings = options if len(set(windows.values())) == 1 else dict(defaults, local_window=windows)
+    gate = evaluate_stage0a_gate(reports, verification=verification, settings=settings)
     return dict(mode=args.mode, model_path=args.model_path, settings=settings, verification=verification,
-                verified=verified, reports=reports, gate=evaluate_stage0a_gate(reports))
+                verified=verified, reports=reports, gate=gate)
 
 
 def _merge_reports(paths):
     """Apply the same pilot gate to shard rows without loading a model."""
-    shards = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
-    settings = shards[0]["settings"]
-    if any(s["settings"] != settings or not s["reports"] for s in shards):
-        raise ValueError("expected nonempty shards with matching reader settings")
+    def invalid(reason):
+        return dict(mode="merge-reports", settings=None, reports=[], verified=False, verification=[],
+                    gate=_gate_failure(reason))
+
+    def finite_float(raw):
+        # Never echo a non-finite JSON number into main's strict JSON output.
+        number = float(raw)
+        if not math.isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
+    shards, settings = [], None
+    for path in paths or ():
+        try:
+            shard = json.loads(Path(path).read_text(encoding="utf-8"),
+                               parse_float=finite_float, parse_constant=finite_float)
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
+            return invalid(f"cannot read shard {path}: {exc}")
+        if not isinstance(shard, dict):
+            return invalid(f"expected a shard object in {path}")
+        current = _normalize_settings(shard.get("settings"))
+        if current is None:
+            return invalid(f"missing or invalid settings in {path}")
+        if settings is not None and current != settings:
+            return invalid(f"mismatched reader settings in {path}")
+        settings = current
+        if type(shard.get("verified")) is not bool:
+            return invalid(f"missing or invalid verified flag in {path}")
+        for key in ("reports", "verification"):
+            records = shard.get(key)
+            if not isinstance(records, list) or not records or not all(isinstance(r, dict) for r in records):
+                return invalid(f"missing, empty or invalid {key} in {path}")
+        # Another arm's verification for the same panel cannot cover a missing
+        # or unrelated record in this shard.
+        panels = {_panel_key(r) for r in shard["reports"]}
+        if None in panels or panels != {_panel_key(v) for v in shard["verification"]}:
+            return invalid(f"invalid verification coverage in {path}")
+        shards.append(shard)
+    if not shards:
+        return invalid("no report shards supplied")
     reports = [row for shard in shards for row in shard["reports"]]
+    verification = [v for shard in shards for v in shard["verification"]]
+    verified = (all(s["verified"] is True for s in shards) and bool(verification)
+                and all(v.get("passed") is True for v in verification)
+                and all(r.get("prefix_kv_immutable") is True for r in reports))
+    gate = evaluate_stage0a_gate(reports, verification=verification, settings=settings)
+    if not verified and gate.get("decision") == "GO":
+        gate = _gate_failure("unverified shard metadata")
     return dict(mode="merge-reports", settings=settings, reports=reports,
-                verified=all(s["verified"] is True for s in shards),
-                verification=[v for s in shards for v in s["verification"]],
-                gate=evaluate_stage0a_gate(reports))
+                verified=verified, verification=verification, gate=gate)
 
 
 def main(argv=None):

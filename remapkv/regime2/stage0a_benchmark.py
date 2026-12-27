@@ -184,10 +184,24 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     if local_window is None:
         local_window = default_local_window(seq_len)
     rng = random.Random(f"{split}/{seed}/{seq_len}/{index}")
+    # Each block of 256 consecutive pairs covers all eight binary factors.
     design = seed + index
+    sham_after = design % 2
+    first = (design // 2) % 2
+    recency_flip = (design // 4) % 2
+    question_idx = (design // 8) % 2
+    update_idx = (design // 16) % 2
+    sham_idx = (design // 32) % 2
+    rev_is_c3 = (design // 64) % 2
+    same_rejected = (design // 128) % 2
+    rev_tag, third_tag = ("C3", "B2") if rev_is_c3 else ("B2", "C3")
+    official_tags = ("A1", rev_tag)
+    # Half the pairs reject the same inactive third slot in both worlds.
+    rejected_tags = (third_tag, third_tag) if same_rejected else (rev_tag, "A1")
+
     population, relation, records, updates, questions = _SPLITS[split]
     n = min(32, max(4, seq_len // 256))
-    names = rng.sample(population.split(), n - 1)
+    names = rng.sample(population.split(), n - 2)
     target, unrelated = names[:2]
     codes = _payloads(tokenizer, rng, split, n)
     mask_ids = _encode(tokenizer, _MASK)
@@ -205,31 +219,29 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     header += _HEADER
     if len(encode(header)) > page_size:
         raise ValueError("The instruction header must fit on the sink page")
-    question = questions[(design // 8) % 2] + _REPLY
+    question = questions[question_idx] + _REPLY
     query = question.format(name=target) + footer
     preservation = question.format(name=unrelated) + footer
     initial, shams = _NOTICES[split]
     initial = initial.format(name=target) + "\n"
-    # Alternate order independently of record order, recency and wording.
-    # The rejected proposal names the inactive slot in each world.
-    sham_after = design % 2
-    sham = shams[(design // 32) % len(shams)] + "\n"
-    update = updates[(design // 16) % len(updates)] + "\n"
-    rejected = [sham.format(tag=tag, name=target) for tag in ("B2", "A1")]
-    official = [update.format(tag=tag, name=target) for tag in ("A1", "B2")]
+    sham = shams[sham_idx] + "\n"
+    update = updates[update_idx] + "\n"
+    rejected = [sham.format(tag=tag, name=target) for tag in rejected_tags]
+    official = [update.format(tag=tag, name=target) for tag in official_tags]
     directives = [u + s if sham_after else s + u for u, s in zip(official, rejected)]
     widths = [len(encode(text)) for text in directives]
 
-    # Assign both candidates to different regions. Randomize their order and
-    # interleave unrelated records, including distractors with the same tags.
+    # Keep the two active payloads at indices 0 and 1 for swap and redaction.
+    # Interleave the preservation record, third target slot, and distractors.
+    archive_slots = [(target, "A1"), (target, rev_tag), (unrelated, "D4"), (target, third_tag)]
+    archive_slots.extend((names[i - 2], ("A1", "B2", "C3", "D4")[i % 4]) for i in range(4, n))
     order = list(range(2, n))
-    first = (design // 2) % 2
     order.insert(rng.randrange(n // 2), first)
     order.insert(rng.randrange(n // 2 + 1, n), 1 - first)
     lines = []
     for i in order:
-        tag = ("A1", "B2", "C3", "D4")[i % 4]
-        label = rng.choice(records).format(tag=tag, name=names[max(i - 1, 0)]) + ":\n"
+        name, tag = archive_slots[i]
+        label = rng.choice(records).format(tag=tag, name=name) + ":\n"
         line = label + codes[i][0] + "\n"
         offset = len(encode(label))
         token_ids = encode(line)
@@ -255,7 +267,7 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=Non
     if gap < 0:
         raise ValueError("The initial slot and directives must fit inside the local window")
     recency = rng.choice([0, *range(2, gap // 4 + 1)])
-    if (design // 4) % 2:
+    if recency_flip:
         recency = gap - recency
     bank = _filler_bank(tokenizer)
     longest = max(len(tokens) for _, tokens in bank)

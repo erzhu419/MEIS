@@ -4,7 +4,8 @@ import hashlib
 import json
 import math
 import re
-from itertools import combinations
+from collections import Counter
+from itertools import combinations, product
 from types import SimpleNamespace
 
 import pytest
@@ -524,6 +525,8 @@ def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, leng
     for record in records:
         name, = re.findall(r"Project (\w+)", record.group(1))
         names.append(name)
+        if name == doc.unrelated_entity:
+            assert "[D4]" in record.group(1) and record.group(2) == doc.unrelated_answer
         offset += len(tokenizer.encode(doc.archive[cursor:record.start()]))
         ids = tokenizer.encode(record.group())
         assert doc.prefix_ids[offset:offset + len(ids)] == tuple(ids)
@@ -532,7 +535,8 @@ def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, leng
         pages.append(page)
         offset += len(ids)
         cursor = record.end()
-    assert names.count(doc.entity) == 2 and len(set(names)) == len(names) - 1
+    assert names.count(doc.entity) == 3 and len(set(names)) == len(names) - 2
+    assert names.count(doc.unrelated_entity) == 1
     if length >= 1024:
         assert len(set(pages)) == len(records)
     if length in (4096, 16384):
@@ -584,30 +588,63 @@ def test_split_isolation_and_balanced_order():
 def test_sham_order_defeats_last_record_tag_heuristic(split):
     tokenizer = bench.TinyTokenizer()
     updates = bench._SPLITS[split][3]
-    paired_hits = sham_first = 0
-
-    def last_tag(world):
-        return re.findall(r"\[([A-Z][0-9])\]", world.archive + world.suffix)[-1]
+    initial, shams = bench._NOTICES[split]
+    slots = ("A1", "B2", "C3")
+    tags = re.compile(r"\[([A-Z][0-9])\]").findall
+    cells, hits = Counter(), Counter()
+    inversion_cases = []
 
     for index in range(256):
         pair = bench.make_pair(tokenizer, 4096, split, 31, index=index)
         a, b = pair.control_doc, pair.revision_doc
+        assert a.archive == b.archive and a.archive.endswith(initial.format(name=a.entity) + "\n")
         assert a.prefix_ids[:a.archive_len] == b.prefix_ids[:b.archive_len]
-        order = []
-        for world, tag, other in ((a, "A1", "B2"), (b, "B2", "A1")):
+        # Derive the correct labels from the archive payloads, independently of the directives.
+        records = re.findall(rf"\[([A-Z][0-9])\][^\n]*Project {a.entity}:\n([A-Z0-9]{{4}})\n", a.archive)
+        assert sorted(tag for tag, _ in records) == list(slots)
+        by_code = {code: tag for tag, code in records}
+        gold = (by_code[a.answer], by_code[b.answer])
+        assert gold[0] == "A1" and gold[1] in ("B2", "C3")
+        order, rejected, frequencies = [], [], []
+        last, last_target, first = [], [], []
+        for world, tag in zip((a, b), gold):
             lines = world.suffix.splitlines()
-            shams = {t.format(tag=other, name=world.entity) for t in bench._NOTICES[split][1]}
-            sham, = shams.intersection(lines)
+            sham, = {t.format(tag=s, name=world.entity) for s in slots for t in shams}.intersection(lines)
             assert sham.startswith(("REJECTED", "UNAPPROVED", "FALSE RUMOR"))
             update, = {t.format(tag=tag, name=world.entity) for t in updates}.intersection(lines)
             assert update.startswith("OFFICIAL CONFIRMED UPDATE")
-            assert sorted(re.findall(r"\[([A-Z][0-9])\]", world.suffix)) == ["A1", "B2"]
-            order.append(lines.index(sham) < lines.index(update))
+            other, = tags(sham)
+            assert other in slots and other != tag
+            rejected.append(other)
+            order.append(lines.index(sham) > lines.index(update))
+            directive = tags(world.suffix)
+            assert sorted(directive) == sorted((tag, other))
+            raw = tags(world.archive + world.suffix)
+            last.append(raw[-1])
+            last_target.append(next(t for t in reversed(raw) if t in slots))
+            first.append(directive[0])
+            frequencies.append(Counter(tags(world.archive.splitlines()[-1] + world.suffix)))
+
         assert order[0] == order[1]
-        sham_first += order[0]
-        paired_hits += (last_tag(a), last_tag(b)) == ("A1", "B2")
-    assert sham_first == 128
-    assert paired_hits / 256 <= .55
+        same = rejected[0] == rejected[1]
+        if not same:
+            assert tuple(rejected) == gold[::-1]
+        cells[order[0], gold[1], same] += 1
+        inversion_cases.append((rejected, gold))
+        hits["last"] += tuple(last) == gold
+        hits["last_target"] += tuple(last_target) == gold
+        hits["first"] += tuple(first) == gold
+        # Give the frequency rule both worlds. Only a tag with increased
+        # multiplicity distinguishes a world from its counterpart.
+        predicted = tuple(next(iter(x - y), "A1") for x, y in zip(frequencies, reversed(frequencies)))
+        hits["frequency"] += predicted == gold
+
+    assert cells == {key: 32 for key in product((False, True), slots[1:], (False, True))}
+    assert hits == dict(last=128, last_target=128, first=128, frequency=128)
+    # Search all 3**3 deterministic functions of the rejected slot alone.
+    mappings = (dict(zip(slots, outputs)) for outputs in product(slots, repeat=3))
+    assert max(sum((mapping[x], mapping[y]) == gold for (x, y), gold in inversion_cases)
+               for mapping in mappings) == 64
 
 
 def test_diagnostic_payload_changes_and_uniform_position_translation(model):
@@ -621,11 +658,13 @@ def test_diagnostic_payload_changes_and_uniform_position_translation(model):
             assert doc.suffix == original.suffix and doc.question_ids == original.question_ids
             assert doc.prefix_ids[doc.archive_len:] == original.prefix_ids[original.archive_len:]
             assert bench.TinyTokenizer().decode(doc.prefix_ids) == doc.archive + doc.suffix
+            expected = list(original.prefix_ids)
+            for pos, ids in ((original.gold_position, original.stale_ids),
+                             (original.stale_position, original.answer_ids)):
+                expected[pos:pos + 4] = pair.mask_ids if doc is removed else ids
+            assert doc.prefix_ids == tuple(expected)
         for code in (original.answer, original.stale):
             assert code not in removed.archive
-        for pos, ids in ((original.gold_position, original.stale_ids), (original.stale_position, original.answer_ids)):
-            assert exchanged.prefix_ids[pos:pos + len(ids)] == ids
-            assert removed.prefix_ids[pos:pos + len(ids)] not in (original.answer_ids, original.stale_ids)
 
     reader = adapter(model)
     activate_outputs(reader)
@@ -708,7 +747,10 @@ def test_two_step_smoke_cli(tmp_path, kl_args):
         assert math.isfinite(report[key])
     assert sum(bucket["n"] for bucket in report["by_distance"].values()) == 2
     assert set(report["by_position"]) == {"256", str(256 + report["delta_pos"])}
-    assert "gate" in run
+    assert report["reader_settings"] == run["settings"]
+    for key in ("sparse_frozen_both_worlds_exact", "sparse_headroom_ok"):
+        assert report[key] == run["verification"][0][key]
+    assert run["gate"]["reason"] == "missing or non-production reader settings"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),
@@ -787,7 +829,7 @@ def test_pilot_oracle_panel_and_trained_kv_corruption(monkeypatch, capsys):
 
 
 def pilot_rows(seeds=(31, 32, 33)):
-    return [
+    rows = [
         dict(arm=arm, seed=seed, seq_len=length, mode="pilot", split="test", production_model=True,
              model_architecture=runner.PRODUCTION_ARCHITECTURE.copy(), oracle_eval_split="test",
              model_path=runner.MODEL_PATH, dtype="bf16", lr=3e-4, lambda_route=.5, lambda_kl=.25,
@@ -795,10 +837,35 @@ def pilot_rows(seeds=(31, 32, 33)):
              prefix_kv_immutable=True, zero_adapter_equivalent=True, resource_parity=True,
              trained_eval_prefix_kv_immutable=True, trained_eval_prefix_kv_checks=8192 if arm == "remapkv" else 4096,
              both_worlds_exact=(.98 if length == 16384 and arm == "remapkv" else .95),
-             unrelated_degradation_pp=2., state_shuffle_delta=.015, zero_state_delta=.015,
+             unrelated_control_exact=.98, unrelated_revision_exact=.96, unrelated_degradation_pp=2.,
+             state_shuffle_delta=.015, zero_state_delta=.015,
              swapped_payload_paired_exact=.85 * (.98 if length == 16384 else .95), evidence_removed_exact=.01)
         for seed in seeds for length in (4096, 16384) for arm in TRAINABLE_ARMS
     ]
+    for row in rows:
+        row.update(control_exact=row["both_worlds_exact"], revision_exact=row["both_worlds_exact"])
+    return rows
+
+
+def pilot_verification(row):
+    return dict(seq_len=row["seq_len"], seed=row["seed"], oracle_eval_split="test", eval_pairs=1024,
+                prefix_kv_immutable=True, zero_adapter_equivalent=True, resource_parity=True,
+                evidence_removed=True, oracle_competent=True, sparse_headroom_ok=True, passed=True,
+                oracle_both_worlds_exact=row["oracle_both_worlds_exact"], sparse_frozen_both_worlds_exact=.80)
+
+
+def pilot_shards():
+    return [dict(settings=runner.PRODUCTION_SETTINGS.copy(), reports=[row], verified=True,
+                 verification=[pilot_verification(row)]) for row in pilot_rows()]
+
+
+def write_shards(tmp_path, shards):
+    paths = []
+    for i, shard in enumerate(shards):
+        path = tmp_path / f"shard-{i}.json"
+        path.write_text(json.dumps(shard))
+        paths.append(path)
+    return paths
 
 
 def test_pilot_boundaries_and_incomplete_panels():
@@ -816,22 +883,205 @@ def test_merge_24_single_arm_shards_preserves_gate(tmp_path, monkeypatch):
         pytest.fail("merging reports should not load a model")
 
     monkeypatch.setattr(runner, "_load", unexpected_load)
-    rows = pilot_rows()
-    paths = []
-    for i, row in enumerate(rows):
+    shards = pilot_shards()
+    shards[0]["settings"]["local_window"] = {4096: 512, 16384: 512}
+    rows = [s["reports"][0] for s in shards]
+    for row in rows:
         row["lambda_kl"] = 0.
-        path = tmp_path / f"shard-{i}.json"
-        path.write_text(json.dumps(dict(settings=dict(adapted_layers=list(range(28))),
-                                        reports=[row], verified=True, verification=[])))
-        paths.append(path)
+    paths = write_shards(tmp_path, shards)
     output = tmp_path / "merged.json"
     runner.main(["--merge-reports", *map(str, paths), "--out-json", str(output)])
     merged = json.loads(output.read_text())
     assert merged["reports"] == rows and len(rows) == 24
+    assert merged["verified"] is True and merged["settings"] == runner.PRODUCTION_SETTINGS
+    assert merged["verification"] == [s["verification"][0] for s in shards]
     assert merged["gate"] == runner.evaluate_stage0a_gate(rows)
     assert merged["gate"]["decision"] == "GO"
     assert runner._merge_reports(paths[:-1])["gate"]["decision"] == "INCOMPLETE"
     assert runner._merge_reports(paths + paths[:1])["gate"]["decision"] == "INVALID"
+
+
+@pytest.mark.parametrize("fault,decision", [
+    ("headroom", "DIAGNOSTICALLY_INADEQUATE"), ("empty", "INVALID"), ("four_layers", "INVALID"),
+    ("unverified", "INVALID"), ("missing_panel", "INVALID"), ("wrong_panel", "INVALID"),
+    ("mismatched_settings", "INVALID"), ("prefix", "INVALID"),
+])
+def test_merge_rejects_invalid_pilot_shards(tmp_path, fault, decision):
+    shards = pilot_shards()
+    if fault == "headroom":
+        for s in shards:
+            s["verified"] = False
+            s["verification"][0].update(sparse_headroom_ok=False, passed=False)
+    elif fault == "empty":
+        for s in shards:
+            s["verification"] = []
+    elif fault == "four_layers":
+        for s in shards:
+            s["settings"]["adapted_layers"] = [12, 16, 20, 24]
+    elif fault == "unverified":
+        shards[-1]["verified"] = False
+    elif fault == "missing_panel":
+        shards[-1]["verification"] = []
+    elif fault == "wrong_panel":
+        shards[-1]["verification"] = shards[0]["verification"]
+    elif fault == "mismatched_settings":
+        shards[-1]["settings"]["top_k"] = 3
+    elif fault == "prefix":
+        shards[-1]["reports"][0]["prefix_kv_immutable"] = False
+    merged = runner._merge_reports(write_shards(tmp_path, shards))
+    assert merged["gate"]["decision"] == decision and merged["gate"]["reasons"]
+    if fault != "four_layers":
+        assert merged["verified"] is False
+    if fault == "unverified":
+        assert merged["gate"]["reason"] == "unverified shard metadata"
+
+
+@pytest.mark.parametrize("key", ["settings", "reports", "verified", "verification"])
+def test_missing_shard_metadata_is_structured_invalid(tmp_path, key):
+    shards = pilot_shards()
+    del shards[-1][key]
+    merged = runner._merge_reports(write_shards(tmp_path, shards))
+    assert merged["mode"] == "merge-reports" and merged["verified"] is False
+    assert merged["gate"]["decision"] == "INVALID" and key in merged["gate"]["reason"]
+
+
+@pytest.mark.parametrize("payload", [
+    None, [], dict(settings=[]), dict(reports=[]), dict(reports=[None]), dict(reports={}),
+    dict(verified=1), dict(verification=[None]), dict(verification={}), dict(extra=float("nan")),
+])
+def test_malformed_shard_is_structured_invalid(tmp_path, payload):
+    if isinstance(payload, dict):
+        payload = dict(pilot_shards()[0], **payload)
+    merged = runner._merge_reports(write_shards(tmp_path, [payload]))
+    assert merged["verified"] is False and merged["gate"]["decision"] == "INVALID"
+    json.dumps(merged, allow_nan=False)
+
+
+def test_merge_without_readable_json_fails_closed(tmp_path):
+    path = tmp_path / "broken.json"
+    for paths in ([], [path]):
+        assert runner._merge_reports(paths)["gate"]["decision"] == "INVALID"
+    for raw in ("{", '{"extra": 1e999}'):
+        path.write_text(raw)
+        assert runner._merge_reports([path])["gate"]["decision"] == "INVALID"
+
+
+@pytest.mark.parametrize("window", [512, {4096: 512, 16384: 512}, {"4096": 512, "16384": 512}])
+def test_gate_accepts_full_production_settings_and_one_verification_per_panel(window):
+    rows = pilot_rows()
+    settings = dict(writer_layer=12, page_size=64, top_k=4, adapted_layers=tuple(range(28)), local_window=window)
+    rows[0].update(reader_settings=settings, sparse_headroom_ok=True, sparse_frozen_both_worlds_exact=.80)
+    records = tuple(pilot_verification(r) for r in rows if r["arm"] == "remapkv")
+    gate = runner.evaluate_stage0a_gate(rows, verification=records, settings=settings)
+    assert gate["decision"] == "GO" and gate == runner.evaluate_stage0a_gate(rows)
+    assert settings["adapted_layers"] == tuple(range(28)) and settings["local_window"] == window
+    missing = runner.evaluate_stage0a_gate(rows, verification=records[:-1])
+    assert missing["decision"] == "INVALID" and missing["reason"] == "missing verification coverage for pilot panels"
+
+
+@pytest.mark.parametrize("change", [
+    dict(writer_layer=11), dict(page_size=32), dict(top_k=5), dict(adapted_layers=[12, 16, 20, 24]),
+    dict(adapted_layers=[False, *range(1, 28)]), dict(local_window=256), dict(local_window={4096: 512}),
+    dict(local_window={"4096": 512, "16384": 256}),
+])
+def test_gate_rejects_nonproduction_settings_in_metadata_or_row(change):
+    rows = pilot_rows()
+    bad = dict(runner.PRODUCTION_SETTINGS, **change)
+    assert runner.evaluate_stage0a_gate(rows, settings=bad)["decision"] == "INVALID"
+    rows[-1]["reader_settings"] = bad
+    assert runner.evaluate_stage0a_gate(rows, settings=runner.PRODUCTION_SETTINGS)["decision"] == "INVALID"
+
+
+@pytest.mark.parametrize("records", [[], (), {}, "invalid", [None]])
+def test_gate_rejects_malformed_verification(records):
+    gate = runner.evaluate_stage0a_gate(pilot_rows(), verification=records)
+    assert gate["decision"] == "INVALID" and gate["reason"] == "missing or empty verification records"
+
+
+@pytest.mark.parametrize("change", [
+    dict(seed=True), dict(seq_len=4096.), dict(prefix_kv_immutable=1), dict(zero_adapter_equivalent=False),
+    dict(resource_parity=False), dict(evidence_removed=False), dict(oracle_eval_split="dev"),
+    dict(eval_pairs=512), dict(eval_pairs=1024.), dict(oracle_both_worlds_exact=.851),
+    dict(oracle_both_worlds_exact=float("nan")), dict(sparse_frozen_both_worlds_exact=True),
+    dict(sparse_frozen_both_worlds_exact=None), dict(sparse_frozen_both_worlds_exact=-.1),
+    dict(sparse_frozen_both_worlds_exact=1.1), dict(passed=False),
+])
+def test_gate_validates_every_verification_even_for_repeated_panels(change):
+    rows = pilot_rows()
+    records = [pilot_verification(r) for r in rows]
+    records[1].update(change)
+    gate = runner.evaluate_stage0a_gate(rows, verification=records)
+    assert gate["decision"] == "INVALID"
+    if "passed" in change:
+        assert gate["reason"] == "verification passed flag is false"
+
+
+def test_gate_matches_verification_against_every_report_and_prioritizes_protocol_failures():
+    rows = pilot_rows()
+    records = [pilot_verification(r) for r in rows if r["arm"] == "remapkv"]
+    rows[1]["oracle_both_worlds_exact"] = .86
+    assert runner.evaluate_stage0a_gate(rows, verification=records)["decision"] == "INVALID"
+    rows[1]["oracle_both_worlds_exact"] = .85
+    records[0].update(sparse_headroom_ok=False, passed=False)
+    records[-1].update(resource_parity=False, passed=False)
+    assert runner.evaluate_stage0a_gate(rows, verification=records)["decision"] == "INVALID"
+
+
+@pytest.mark.parametrize("change", [
+    dict(oracle_competent=False), dict(sparse_headroom_ok=False), dict(sparse_frozen_both_worlds_exact=.801),
+    dict(sparse_frozen_both_worlds_exact=.96), dict(oracle_both_worlds_exact=.84, sparse_frozen_both_worlds_exact=.7),
+])
+def test_gate_distinguishes_inadequate_diagnostics_from_invalid_metadata(change):
+    rows = pilot_rows()
+    if "oracle_both_worlds_exact" in change:
+        for r in rows:
+            r["oracle_both_worlds_exact"] = change["oracle_both_worlds_exact"]
+    records = [pilot_verification(r) for r in rows]
+    records[1].update(change, passed=False)
+    gate = runner.evaluate_stage0a_gate(rows, verification=records)
+    assert gate["decision"] == "DIAGNOSTICALLY_INADEQUATE"
+
+
+@pytest.mark.parametrize("arm,count", [
+    ("remapkv", 1), ("remapkv", 8191), ("remapkv", 8192.0), ("attuner_qlora", 1),
+    ("residual_recurrent", 4095), ("gdn_residual", True),
+])
+def test_gate_requires_full_trained_prefix_check_coverage(arm, count):
+    rows = pilot_rows()
+    next(r for r in rows if r["arm"] == arm)["trained_eval_prefix_kv_checks"] = count
+    gate = runner.evaluate_stage0a_gate(rows)
+    assert gate["decision"] == "INVALID" and "trained_eval_prefix_kv_checks" in gate["reason"]
+
+
+@pytest.mark.parametrize("change", [
+    dict(unrelated_revision_exact=.75), dict(unrelated_control_exact=float("nan")),
+    dict(unrelated_degradation_pp=True), dict(unrelated_revision_exact=1.1),
+    dict(control_exact=.93), dict(revision_exact=True), dict(revision_exact=float("inf")),
+    dict(control_exact=.99, revision_exact=.99),
+])
+@pytest.mark.parametrize("arm", ["remapkv", "attuner_qlora", "sparse_frozen"])
+def test_gate_rejects_inconsistent_preservation_and_joint_probabilities(arm, change):
+    rows = pilot_rows()
+    if arm not in TRAINABLE_ARMS:
+        rows.append(dict(rows[0], arm=arm))
+    next(r for r in rows if r["arm"] == arm).update(change)
+    assert runner.evaluate_stage0a_gate(rows)["decision"] == "INVALID"
+
+
+def test_gate_requires_paired_measurements_and_pilot_preservation():
+    rows = pilot_rows()
+    for r in rows:
+        del r["control_exact"], r["revision_exact"]
+    assert runner.evaluate_stage0a_gate(rows)["decision"] == "GO"
+    rows[0]["control_exact"] = .95
+    assert runner.evaluate_stage0a_gate(rows)["decision"] == "INVALID"
+    del rows[0]["control_exact"], rows[0]["unrelated_control_exact"]
+    assert runner.evaluate_stage0a_gate(rows)["decision"] == "INVALID"
+    del rows[0]["unrelated_revision_exact"]
+    assert runner.evaluate_stage0a_gate(rows)["decision"] == "GO"
+    del rows[-1]["unrelated_control_exact"], rows[-1]["unrelated_revision_exact"]
+    assert runner.evaluate_stage0a_gate(rows)["decision"] == "INVALID"
+    assert runner.evaluate_stage0a_gate(rows, require_pilot_eligibility=False)["decision"] == "GO"
 
 
 @pytest.mark.parametrize("field,value,decision", [
@@ -848,6 +1098,9 @@ def test_merge_24_single_arm_shards_preserves_gate(tmp_path, monkeypatch):
     ("model_architecture", {"hidden_size": 1536}, "INVALID"),
     ("dtype", "fp32", "INVALID"),
     ("oracle_both_worlds_exact", .84, "DIAGNOSTICALLY_INADEQUATE"),
+    ("sparse_headroom_ok", False, "DIAGNOSTICALLY_INADEQUATE"),
+    ("sparse_frozen_both_worlds_exact", .81, "DIAGNOSTICALLY_INADEQUATE"),
+    ("sparse_frozen_both_worlds_exact", float("nan"), "INVALID"),
     ("unrelated_degradation_pp", 2.1, "STOP"),
     ("evidence_removed_exact", .011, "STOP"),
     ("state_shuffle_delta", .0149, "STOP"),
@@ -862,6 +1115,8 @@ def test_pilot_kill_switch(field, value, decision):
     for r in rows:
         if r["arm"] == "remapkv" and r["seq_len"] == 16384:
             r[field] = value
+            if field == "unrelated_degradation_pp":
+                r["unrelated_revision_exact"] = r["unrelated_control_exact"] - value / 100
     assert runner.evaluate_stage0a_gate(rows)["decision"] == decision
 
 
@@ -882,6 +1137,7 @@ def test_swapped_payload_must_track_evidence_in_each_panel(length, value):
     "arm", "seed", "seq_len", "dtype", "steps", "batch_size", "eval_pairs", "model_path",
     "model_architecture", "production_model", "lr", "lambda_kl", "lambda_route", "mode", "split",
     "oracle_eval_split", "trained_eval_prefix_kv_checks", "trained_eval_prefix_kv_immutable",
+    "unrelated_control_exact", "unrelated_revision_exact", "unrelated_degradation_pp",
     "state_shuffle_delta", "zero_state_delta", "evidence_removed_exact",
 ])
 def test_missing_pilot_field_fails_closed(field):
@@ -903,7 +1159,7 @@ def test_pilot_uses_all_fresh_seeds_for_paired_interval():
     rows = pilot_rows((31, 32, 33, 34))
     for row in rows:
         if row["seed"] == 34 and row["seq_len"] == 16384 and row["arm"] == "remapkv":
-            row.update(both_worlds_exact=1., swapped_payload_paired_exact=.85)
+            row.update(both_worlds_exact=1., control_exact=1., revision_exact=1., swapped_payload_paired_exact=.85)
         if row["seq_len"] == 16384:
             row.update(zero_state_delta=.0175, state_shuffle_delta=.0175)
     gate = runner.evaluate_stage0a_gate(rows)
@@ -932,7 +1188,7 @@ def test_uniformly_ineligible_pilot_metadata(field, value):
 
 def test_insufficient_headroom_short_context_regression_and_paired_uncertainty():
     rows = pilot_rows()
-    rows[0]["both_worlds_exact"] = .951
+    rows[0].update(both_worlds_exact=.951, control_exact=.951, revision_exact=.951)
     assert runner.evaluate_stage0a_gate(rows)["decision"] == "DIAGNOSTICALLY_INADEQUATE"
     rows[0]["both_worlds_exact"] = .95
     for r in rows:
@@ -942,7 +1198,8 @@ def test_insufficient_headroom_short_context_regression_and_paired_uncertainty()
     rows = pilot_rows()
     for r in rows:
         if r["arm"] == "remapkv" and r["seq_len"] == 16384:
-            r["both_worlds_exact"] = {31: 1., 32: 1., 33: .94}[r["seed"]]
+            exact = {31: 1., 32: 1., 33: .94}[r["seed"]]
+            r.update(both_worlds_exact=exact, control_exact=exact, revision_exact=exact)
     result = runner.evaluate_stage0a_gate(rows)
     comparison = result["lengths"]["16384"]["comparisons"]["attuner_qlora"]
     assert comparison["advantage_pp"] == pytest.approx(3.)
