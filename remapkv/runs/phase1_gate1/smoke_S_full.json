@@ -1,0 +1,3959 @@
+{
+  "run_type": "smoke",
+  "config": {
+    "seq_len": 2304,
+    "num_pages": 128,
+    "page_size": 16,
+    "num_aliases": 8,
+    "dim": 32,
+    "chunk_size": 16,
+    "local_window": 128
+  },
+  "arguments": {
+    "smoke": true,
+    "gate1": false,
+    "device": "cuda",
+    "mode": "S",
+    "support": "full",
+    "chunk_size": 16,
+    "seeds": [
+      0
+    ],
+    "seq_len": 2304,
+    "num_pages": 128,
+    "eval_pairs": 256,
+    "eval_batch_size": 256,
+    "stress_pairs": 32,
+    "sweep_repeats": 1,
+    "steps": 100,
+    "batch_size": 32,
+    "lambda_a": 0.2,
+    "lambda_e": 0.5
+  },
+  "torch_version": "2.8.0+cu128",
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "gate0": {
+    "passed": true,
+    "output": [
+      "Mode W torch.float64 256 trials, peak absolute error 7.10542736e-15",
+      ".Mode W torch.float32 256 trials, peak absolute error 2.38418579e-06",
+      "4096 writes FP32 WY vs FP64 loop, peak drift M=3.51638007e-07, G=6.51229342e-05",
+      "..support peak relative gradient error 4.36838739e-10",
+      "mode_w peak relative gradient error 6.03476365e-10",
+      "mode_s peak relative gradient error 1.84567686e-09",
+      "................FP64 residual simulator peak error 7.99360578e-15",
+      ".FP64 margin identity peak error 2.22044605e-15",
+      "....",
+      "24 passed in 1.73s"
+    ]
+  },
+  "runs": [
+    {
+      "seed": 0,
+      "train_stream_len": 64,
+      "held_out_seeds": {
+        "primary": 1000000,
+        "stress": 2000000,
+        "offset_and_lag_sweep": 3000000
+      },
+      "step0_untrained": {
+        "init_mode": "random",
+        "geometry": {
+          "gamma": 1.0,
+          "object_to_address_alignment": -0.027321158790416068
+        },
+        "primary": {
+          "oracle_accuracy": 1.0,
+          "blind_accuracy": 0.015625,
+          "target_page_accuracy": 0.01171875,
+          "control_page_accuracy": 0.015625,
+          "stale_page_rate": 0.015625,
+          "paired_both_correct": 0.0,
+          "unrelated_control_accuracy": 0.009765625,
+          "unrelated_revision_accuracy": 0.009765625,
+          "unrelated_degradation_pp": 0.0,
+          "D_target": 3.608371152755114e-07,
+          "D_collateral": 1.116761864128311e-08,
+          "key_gram_effective_rank": 7.530799115076661,
+          "mean_pairwise_key_cosine": -0.0010421890364926054,
+          "mean_absolute_key_cosine": 0.10254042783357623,
+          "admission_accuracy": 0.7459640502929688,
+          "distractor_mean_g": 0.007310829673957849,
+          "distractor_zero_fraction": 0.7569664094129555,
+          "overwrite_margin": 0.03295244679611642,
+          "routing_logit_margin": -0.0008541137208339933,
+          "max_state_frob_norm": 0.3647771179676056,
+          "positive_overwrite_fraction": 0.484375,
+          "state_frobenius_norm": 0.25710881903069094,
+          "interchange_success": 0.0,
+          "interchange_target_page_flip_rate": 0.0,
+          "interchange_stale_page_suppression": 0.984375,
+          "interchange_answer_flip_rate": 0.0,
+          "interchange_unrelated_query_invariance": 0.994140625,
+          "state_interchange_success": 0.0,
+          "state_interchange_target_page_flip_rate": 0.0,
+          "state_interchange_stale_page_suppression": 0.984375,
+          "state_interchange_answer_flip_rate": 0.0,
+          "state_interchange_unrelated_query_invariance": 0.994140625
+        },
+        "offset_and_lag_sweep": {
+          "num_pairs": 256,
+          "stream_len": 552,
+          "lags": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            128,
+            512
+          ],
+          "primary": {
+            "accuracy_by_offset": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0625,
+              0.0,
+              0.0,
+              0.0,
+              0.0625
+            ],
+            "accuracy_by_lag": {
+              "1": 0.03125,
+              "2": 0.0,
+              "4": 0.0,
+              "8": 0.0,
+              "16": 0.03125,
+              "32": 0.0,
+              "128": 0.0,
+              "512": 0.0
+            },
+            "accuracy_grid": [
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0
+              ]
+            ],
+            "offset_variance": 0.00042724609375,
+            "offset_range_pp": 6.25,
+            "scope": "chunk-delayed remapping only",
+            "worst_lag_offset_range_pp": 50.0
+          },
+          "by_chunk_size": {
+            "1": {
+              "accuracy_by_offset": [
+                0.0078125
+              ],
+              "accuracy_by_lag": {
+                "1": 0.03125,
+                "2": 0.0,
+                "4": 0.0,
+                "8": 0.0,
+                "16": 0.03125,
+                "32": 0.0,
+                "128": 0.0,
+                "512": 0.0
+              },
+              "accuracy_grid": [
+                [
+                  0.03125,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.03125,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.0,
+              "offset_range_pp": 0.0,
+              "scope": "all tested offsets",
+              "worst_lag_offset_range_pp": 0.0
+            },
+            "4": {
+              "accuracy_by_offset": [
+                0.0,
+                0.0,
+                0.0,
+                0.03125
+              ],
+              "accuracy_by_lag": {
+                "1": 0.03125,
+                "2": 0.0,
+                "4": 0.0,
+                "8": 0.0,
+                "16": 0.03125,
+                "32": 0.0,
+                "128": 0.0,
+                "512": 0.0
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.125,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.125,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.00018310546875,
+              "offset_range_pp": 3.125,
+              "scope": "all tested offsets",
+              "worst_lag_offset_range_pp": 12.5
+            },
+            "16": {
+              "accuracy_by_offset": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0625,
+                0.0,
+                0.0,
+                0.0,
+                0.0625
+              ],
+              "accuracy_by_lag": {
+                "1": 0.03125,
+                "2": 0.0,
+                "4": 0.0,
+                "8": 0.0,
+                "16": 0.03125,
+                "32": 0.0,
+                "128": 0.0,
+                "512": 0.0
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.00042724609375,
+              "offset_range_pp": 6.25,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 50.0
+            },
+            "32": {
+              "accuracy_by_offset": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.125,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.125,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "accuracy_by_lag": {
+                "1": 0.03125,
+                "2": 0.0,
+                "4": 0.0,
+                "8": 0.0,
+                "16": 0.03125,
+                "32": 0.0,
+                "128": 0.0,
+                "512": 0.0
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.00091552734375,
+              "offset_range_pp": 12.5,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 100.0
+            }
+          }
+        },
+        "stress": {
+          "no_revision": {
+            "target_accuracy": 0.03125,
+            "control_accuracy": 0.03125,
+            "all_targets_both_worlds": 0.03125,
+            "probe_accuracy": 0.010416666666666666,
+            "admission_accuracy": 0.746826171875,
+            "max_state_frob_norm": 0.3311930000782013,
+            "distractor_mean_g": 0.007307802822681204,
+            "distractor_zero_fraction": 0.7550403225806451,
+            "mean_gate_at_fork": 0.007266506552696228
+          },
+          "two_hop_chain_oracle_depth_diagnostic": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.03125,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.010416666666666666,
+            "admission_accuracy": 0.7431640625,
+            "max_state_frob_norm": 0.3544413447380066,
+            "distractor_mean_g": 0.007476591588399275,
+            "distractor_zero_fraction": 0.7545096544715448,
+            "mean_gate_at_fork": 0.010049231350421906
+          },
+          "intra_chunk_double_flip": {
+            "chunk_size": 16,
+            "S_ABA": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.010416666666666666,
+              "admission_accuracy": 0.7427978515625,
+              "max_state_frob_norm": 0.3406442105770111,
+              "distractor_mean_g": 0.0071183580269173884,
+              "distractor_zero_fraction": 0.7544461382113822,
+              "mean_gate_at_fork": 0.015409048646688461,
+              "mean_second_gate": 0.012804742902517319
+            },
+            "W_ABA": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.010416666666666666,
+              "admission_accuracy": 0.74169921875,
+              "max_state_frob_norm": 0.34002286195755005,
+              "distractor_mean_g": 0.0071277539889381195,
+              "distractor_zero_fraction": 0.7539380081300814,
+              "mean_gate_at_fork": 0.015448559075593948,
+              "mean_second_gate": 0.012656830251216888
+            },
+            "disagreement_ABA": 0.03125,
+            "S_ABC": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.005208333333333333,
+              "admission_accuracy": 0.7373046875,
+              "max_state_frob_norm": 0.3439362049102783,
+              "distractor_mean_g": 0.007370387317567338,
+              "distractor_zero_fraction": 0.7504446138211383,
+              "mean_gate_at_fork": 0.014990989118814468,
+              "mean_second_gate": 0.012191195040941238
+            },
+            "W_ABC": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.005208333333333333,
+              "admission_accuracy": 0.7373046875,
+              "max_state_frob_norm": 0.3404828906059265,
+              "distractor_mean_g": 0.007380650204613926,
+              "distractor_zero_fraction": 0.7510797764227644,
+              "mean_gate_at_fork": 0.014945011585950851,
+              "mean_second_gate": 0.011794652789831161
+            },
+            "disagreement_ABC": 0.03125
+          },
+          "correlated_keys": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.0,
+            "admission_accuracy": 0.745849609375,
+            "max_state_frob_norm": 0.3045497536659241,
+            "distractor_mean_g": 0.007055835247884395,
+            "distractor_zero_fraction": 0.759046052631579,
+            "mean_gate_at_fork": 0.012069553136825562
+          },
+          "quoted_hypothetical_rejected": {
+            "target_accuracy": 0.03125,
+            "control_accuracy": 0.03125,
+            "all_targets_both_worlds": 0.03125,
+            "probe_accuracy": 0.005208333333333333,
+            "admission_accuracy": 0.748291015625,
+            "max_state_frob_norm": 0.35467642545700073,
+            "distractor_mean_g": 0.007322243339712581,
+            "distractor_zero_fraction": 0.7578125,
+            "mean_gate_at_fork": 0.005868908017873764
+          },
+          "lexical_distractor": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.005208333333333333,
+            "admission_accuracy": 0.75469970703125,
+            "max_state_frob_norm": 0.32546383142471313,
+            "distractor_mean_g": 0.006931273960451848,
+            "distractor_zero_fraction": 0.7665106275303644,
+            "mean_gate_at_fork": 0.01756267622113228
+          },
+          "unrelated_bindings": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.03125,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.013392857142857142,
+            "admission_accuracy": 0.73651123046875,
+            "max_state_frob_norm": 0.3677986264228821,
+            "distractor_mean_g": 0.007584808002177037,
+            "distractor_zero_fraction": 0.748292004048583,
+            "mean_gate_at_fork": 0.013612058013677597,
+            "unflipped_per_world": 7,
+            "unflipped_control_accuracy": 0.013392857142857142,
+            "unflipped_revision_accuracy": 0.013392857142857142,
+            "all_unflipped_correct": 0.0
+          },
+          "global_rule_compatible": {
+            "target_accuracy": 0.46875,
+            "control_accuracy": 0.52734375,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.015625,
+            "admission_accuracy": 0.74176025390625,
+            "max_state_frob_norm": 0.36258119344711304,
+            "distractor_mean_g": 0.007573173865978796,
+            "distractor_zero_fraction": 0.7527947154471546,
+            "mean_gate_at_fork": 0.018317170441150665,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 1.3356952711008027e-10,
+            "min_rule_alignment": 0.9798081517219543,
+            "pre_write_old_accuracy": 0.54296875,
+            "post_write_new_accuracy": 0.4140625,
+            "all_targets_crossed": 0.03125
+          },
+          "global_rule_incompatible_perm": {
+            "target_accuracy": 0.265625,
+            "control_accuracy": 0.640625,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.005208333333333333,
+            "admission_accuracy": 0.744140625,
+            "max_state_frob_norm": 0.3238443434238434,
+            "distractor_mean_g": 0.006853022809496256,
+            "distractor_zero_fraction": 0.7574949186991871,
+            "mean_gate_at_fork": 0.01622508093714714,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 6.105048774156656e-11,
+            "min_rule_alignment": 0.9797969460487366,
+            "pre_write_old_accuracy": 0.703125,
+            "post_write_new_accuracy": 0.234375,
+            "all_targets_crossed": 0.0
+          },
+          "global_rule_plus_local_churn": {
+            "target_accuracy": 0.50390625,
+            "control_accuracy": 0.47265625,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.0,
+            "admission_accuracy": 0.5052490234375,
+            "max_state_frob_norm": 0.4467540979385376,
+            "distractor_mean_g": 0.007382350366400636,
+            "distractor_zero_fraction": 0.7588315217391304,
+            "mean_gate_at_fork": 0.009184464812278748,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 1.0773835398380214e-10,
+            "min_rule_alignment": 0.9797968864440918,
+            "pre_write_old_accuracy": 0.48046875,
+            "post_write_new_accuracy": 0.484375,
+            "all_targets_crossed": 0.0
+          },
+          "ood_aliases_templates": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.005208333333333333,
+            "admission_accuracy": 0.70147705078125,
+            "max_state_frob_norm": 0.37617990374565125,
+            "distractor_mean_g": 0.009714840538045656,
+            "distractor_zero_fraction": 0.7085652834008097,
+            "mean_gate_at_fork": 0.019818149507045746
+          }
+        },
+        "gate1_pass": {
+          "oracle_ge_99pct": true,
+          "blind_le_2pct": true,
+          "target_ge_95pct": false,
+          "stale_le_5pct": true,
+          "paired_both_correct_ge_90pct": false,
+          "unrelated_degradation_le_2pp": true,
+          "interchange_ge_90pct": false,
+          "offset_variation_le_5pp": false,
+          "rank_one_control": false,
+          "all": false
+        },
+        "scope": "chunk-delayed remapping only"
+      },
+      "training": [
+        {
+          "step": 1,
+          "condition": "single_alias_flip",
+          "total": 6.685140132904053,
+          "losses": {
+            "route": 4.85198450088501,
+            "addr": 5.75897741317749,
+            "event": 1.3627204895019531
+          },
+          "gradient_cosines": {
+            "route_addr": -0.15965548157691956,
+            "route_event": 0.0861499160528183,
+            "addr_event": 0.5056196451187134
+          },
+          "gradient_norm": 6.587821006774902,
+          "feedback_grad_norm": 0.41355183720588684,
+          "stream_len": 64,
+          "max_state_frob_norm": 0.2512210011482239
+        },
+        {
+          "step": 51,
+          "condition": "intra_chunk_double_flip",
+          "total": 0.3809577524662018,
+          "losses": {
+            "route": 0.3658645451068878,
+            "addr": 0.06997495889663696,
+            "event": 0.002196432324126363
+          },
+          "gradient_cosines": {
+            "route_addr": 0.47573524713516235,
+            "route_event": -0.003381806192919612,
+            "addr_event": -0.002885411260649562
+          },
+          "gradient_norm": 0.2136852741241455,
+          "feedback_grad_norm": 0.00044032259029336274,
+          "stream_len": 64,
+          "max_state_frob_norm": 2.782407283782959
+        },
+        {
+          "step": 100,
+          "condition": "lexical_distractor",
+          "total": 0.14174066483974457,
+          "losses": {
+            "route": 0.12950293719768524,
+            "addr": 0.056680671870708466,
+            "event": 0.0018032038351520896
+          },
+          "gradient_cosines": {
+            "route_addr": 0.5741743445396423,
+            "route_event": -0.0008846279815770686,
+            "addr_event": -0.0018231626600027084
+          },
+          "gradient_norm": 0.10504130274057388,
+          "feedback_grad_norm": 0.0005808284622617066,
+          "stream_len": 64,
+          "max_state_frob_norm": 2.808492660522461
+        }
+      ],
+      "parameter_change_norms": {
+        "W_a": 6.188108921051025,
+        "W_b": 6.426147937774658,
+        "P_Q": 25.428770065307617,
+        "gamma": 9.858314514160156,
+        "admission.net.0.weight": 6.222149848937988,
+        "admission.net.0.bias": 0.8626880049705505,
+        "admission.net.2.weight": 1.6404772996902466,
+        "admission.net.2.bias": 0.1536245495080948
+      },
+      "trained": {
+        "init_mode": "random",
+        "geometry": {
+          "gamma": 10.858314514160156,
+          "object_to_address_alignment": 0.8754744341196324
+        },
+        "primary": {
+          "oracle_accuracy": 1.0,
+          "blind_accuracy": 0.015625,
+          "target_page_accuracy": 1.0,
+          "control_page_accuracy": 1.0,
+          "stale_page_rate": 0.0,
+          "paired_both_correct": 1.0,
+          "unrelated_control_accuracy": 1.0,
+          "unrelated_revision_accuracy": 1.0,
+          "unrelated_degradation_pp": 0.0,
+          "D_target": 8.360353365142881,
+          "D_collateral": 0.026733380204727826,
+          "key_gram_effective_rank": 7.545821279287338,
+          "mean_pairwise_key_cosine": 0.0049040756481498905,
+          "mean_absolute_key_cosine": 0.10083330666136751,
+          "admission_accuracy": 1.0,
+          "distractor_mean_g": 0.0,
+          "distractor_zero_fraction": 1.0,
+          "overwrite_margin": 0.9890236100181937,
+          "routing_logit_margin": 9.090518919751048,
+          "max_state_frob_norm": 2.8406412601470947,
+          "positive_overwrite_fraction": 1.0,
+          "state_frobenius_norm": 2.7554033254273236,
+          "interchange_success": 1.0,
+          "interchange_target_page_flip_rate": 1.0,
+          "interchange_stale_page_suppression": 1.0,
+          "interchange_answer_flip_rate": 1.0,
+          "interchange_unrelated_query_invariance": 1.0,
+          "state_interchange_success": 1.0,
+          "state_interchange_target_page_flip_rate": 1.0,
+          "state_interchange_stale_page_suppression": 1.0,
+          "state_interchange_answer_flip_rate": 1.0,
+          "state_interchange_unrelated_query_invariance": 1.0
+        },
+        "offset_and_lag_sweep": {
+          "num_pairs": 256,
+          "stream_len": 552,
+          "lags": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            128,
+            512
+          ],
+          "primary": {
+            "accuracy_by_offset": [
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "accuracy_by_lag": {
+              "1": 1.0,
+              "2": 1.0,
+              "4": 1.0,
+              "8": 1.0,
+              "16": 1.0,
+              "32": 1.0,
+              "128": 1.0,
+              "512": 1.0
+            },
+            "accuracy_grid": [
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ]
+            ],
+            "offset_variance": 0.0,
+            "offset_range_pp": 0.0,
+            "scope": "all tested offsets",
+            "worst_lag_offset_range_pp": 0.0
+          },
+          "by_chunk_size": {
+            "1": {
+              "accuracy_by_offset": [
+                1.0
+              ],
+              "accuracy_by_lag": {
+                "1": 1.0,
+                "2": 1.0,
+                "4": 1.0,
+                "8": 1.0,
+                "16": 1.0,
+                "32": 1.0,
+                "128": 1.0,
+                "512": 1.0
+              },
+              "accuracy_grid": [
+                [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              ],
+              "offset_variance": 0.0,
+              "offset_range_pp": 0.0,
+              "scope": "all tested offsets",
+              "worst_lag_offset_range_pp": 0.0
+            },
+            "4": {
+              "accuracy_by_offset": [
+                0.75,
+                0.75,
+                0.875,
+                1.0
+              ],
+              "accuracy_by_lag": {
+                "1": 0.25,
+                "2": 0.5,
+                "4": 1.0,
+                "8": 1.0,
+                "16": 1.0,
+                "32": 1.0,
+                "128": 1.0,
+                "512": 1.0
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              ],
+              "offset_variance": 0.0107421875,
+              "offset_range_pp": 25.0,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 100.0
+            },
+            "16": {
+              "accuracy_by_offset": [
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.625,
+                0.625,
+                0.625,
+                0.625,
+                0.75,
+                0.75,
+                0.875,
+                1.0
+              ],
+              "accuracy_by_lag": {
+                "1": 0.0625,
+                "2": 0.125,
+                "4": 0.25,
+                "8": 0.5,
+                "16": 1.0,
+                "32": 1.0,
+                "128": 1.0,
+                "512": 1.0
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              ],
+              "offset_variance": 0.02239990234375,
+              "offset_range_pp": 50.0,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 100.0
+            },
+            "32": {
+              "accuracy_by_offset": [
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.375,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.5,
+                0.625,
+                0.625,
+                0.625,
+                0.625,
+                0.75,
+                0.75,
+                0.875,
+                1.0
+              ],
+              "accuracy_by_lag": {
+                "1": 0.03125,
+                "2": 0.0625,
+                "4": 0.125,
+                "8": 0.25,
+                "16": 0.5,
+                "32": 1.0,
+                "128": 1.0,
+                "512": 1.0
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              ],
+              "offset_variance": 0.0258636474609375,
+              "offset_range_pp": 62.5,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 100.0
+            }
+          }
+        },
+        "stress": {
+          "no_revision": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.781919479370117,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.0
+          },
+          "two_hop_chain_oracle_depth_diagnostic": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.9904239177703857,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9983632974326611
+          },
+          "intra_chunk_double_flip": {
+            "chunk_size": 16,
+            "S_ABA": {
+              "target_accuracy": 1.0,
+              "control_accuracy": 1.0,
+              "all_targets_both_worlds": 1.0,
+              "probe_accuracy": 1.0,
+              "admission_accuracy": 1.0,
+              "max_state_frob_norm": 2.8158366680145264,
+              "distractor_mean_g": 0.0,
+              "distractor_zero_fraction": 1.0,
+              "mean_gate_at_fork": 0.9991647638380527,
+              "mean_second_gate": 0.9987554848194122
+            },
+            "W_ABA": {
+              "target_accuracy": 1.0,
+              "control_accuracy": 1.0,
+              "all_targets_both_worlds": 1.0,
+              "probe_accuracy": 1.0,
+              "admission_accuracy": 1.0,
+              "max_state_frob_norm": 2.8158516883850098,
+              "distractor_mean_g": 0.0,
+              "distractor_zero_fraction": 1.0,
+              "mean_gate_at_fork": 0.999257817864418,
+              "mean_second_gate": 0.9989616237580776
+            },
+            "disagreement_ABA": 0.0,
+            "S_ABC": {
+              "target_accuracy": 1.0,
+              "control_accuracy": 1.0,
+              "all_targets_both_worlds": 1.0,
+              "probe_accuracy": 1.0,
+              "admission_accuracy": 1.0,
+              "max_state_frob_norm": 2.81638240814209,
+              "distractor_mean_g": 0.0,
+              "distractor_zero_fraction": 1.0,
+              "mean_gate_at_fork": 0.9989238046109676,
+              "mean_second_gate": 0.9987055957317352
+            },
+            "W_ABC": {
+              "target_accuracy": 1.0,
+              "control_accuracy": 1.0,
+              "all_targets_both_worlds": 1.0,
+              "probe_accuracy": 1.0,
+              "admission_accuracy": 1.0,
+              "max_state_frob_norm": 2.816354513168335,
+              "distractor_mean_g": 0.0,
+              "distractor_zero_fraction": 1.0,
+              "mean_gate_at_fork": 0.9990470036864281,
+              "mean_second_gate": 0.9992414116859436
+            },
+            "disagreement_ABC": 0.0
+          },
+          "correlated_keys": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 0.6875,
+            "all_targets_both_worlds": 0.6875,
+            "probe_accuracy": 0.5416666666666666,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.595097780227661,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9988866001367569
+          },
+          "quoted_hypothetical_rejected": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.7867677211761475,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.0
+          },
+          "lexical_distractor": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.8113949298858643,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9988902136683464
+          },
+          "unrelated_bindings": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.817958116531372,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9988999553024769,
+            "unflipped_per_world": 7,
+            "unflipped_control_accuracy": 1.0,
+            "unflipped_revision_accuracy": 1.0,
+            "all_unflipped_correct": 1.0
+          },
+          "global_rule_compatible": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.957082748413086,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9986601211130619,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 8.743736338666156e-08,
+            "min_rule_alignment": 0.9798031449317932,
+            "pre_write_old_accuracy": 1.0,
+            "post_write_new_accuracy": 1.0,
+            "all_targets_crossed": 1.0
+          },
+          "global_rule_incompatible_perm": {
+            "target_accuracy": 0.5,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 3.0086798667907715,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9991113245487213,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 5.312081529659338e-08,
+            "min_rule_alignment": 0.9797961115837097,
+            "pre_write_old_accuracy": 1.0,
+            "post_write_new_accuracy": 0.5,
+            "all_targets_crossed": 0.0
+          },
+          "global_rule_plus_local_churn": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 0.9947916666666666,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 3.1822094917297363,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9989434890449047,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 8.376825391338103e-08,
+            "min_rule_alignment": 0.9797960519790649,
+            "pre_write_old_accuracy": 1.0,
+            "post_write_new_accuracy": 1.0,
+            "all_targets_crossed": 1.0
+          },
+          "ood_aliases_templates": {
+            "target_accuracy": 1.0,
+            "control_accuracy": 1.0,
+            "all_targets_both_worlds": 1.0,
+            "probe_accuracy": 1.0,
+            "admission_accuracy": 1.0,
+            "max_state_frob_norm": 2.8180806636810303,
+            "distractor_mean_g": 0.0,
+            "distractor_zero_fraction": 1.0,
+            "mean_gate_at_fork": 0.9985793828964233
+          }
+        },
+        "gate1_pass": {
+          "oracle_ge_99pct": true,
+          "blind_le_2pct": true,
+          "target_ge_95pct": true,
+          "stale_le_5pct": true,
+          "paired_both_correct_ge_90pct": true,
+          "unrelated_degradation_le_2pp": true,
+          "interchange_ge_90pct": true,
+          "offset_variation_le_5pp": true,
+          "rank_one_control": true,
+          "all": true
+        },
+        "scope": "all tested offsets"
+      },
+      "analytic_init_control": {
+        "init_mode": "analytic",
+        "admission": "same untrained MLP",
+        "geometry": {
+          "gamma": 67.88224792480469,
+          "object_to_address_alignment": 0.9999999999999576
+        },
+        "primary": {
+          "oracle_accuracy": 1.0,
+          "blind_accuracy": 0.015625,
+          "target_page_accuracy": 0.09375,
+          "control_page_accuracy": 0.0390625,
+          "stale_page_rate": 0.03125,
+          "paired_both_correct": 0.00390625,
+          "unrelated_control_accuracy": 0.08333333333333333,
+          "unrelated_revision_accuracy": 0.08333333333333333,
+          "unrelated_degradation_pp": 0.0,
+          "D_target": 0.0021460165135559575,
+          "D_collateral": 2.6980729793832563e-15,
+          "key_gram_effective_rank": 8.000000022351742,
+          "mean_pairwise_key_cosine": -2.840127371379302e-09,
+          "mean_absolute_key_cosine": 9.405592368442024e-08,
+          "admission_accuracy": 0.745391845703125,
+          "distractor_mean_g": 0.00734213790724333,
+          "distractor_zero_fraction": 0.7572431680161943,
+          "overwrite_margin": 0.0489506542289746,
+          "routing_logit_margin": 0.05922841681604041,
+          "max_state_frob_norm": 0.3728090822696686,
+          "positive_overwrite_fraction": 0.50390625,
+          "state_frobenius_norm": 0.2594118320848793,
+          "interchange_success": 0.00390625,
+          "interchange_target_page_flip_rate": 0.044921875,
+          "interchange_stale_page_suppression": 0.96875,
+          "interchange_answer_flip_rate": 0.044921875,
+          "interchange_unrelated_query_invariance": 1.0,
+          "state_interchange_success": 0.00390625,
+          "state_interchange_target_page_flip_rate": 0.044921875,
+          "state_interchange_stale_page_suppression": 0.96875,
+          "state_interchange_answer_flip_rate": 0.044921875,
+          "state_interchange_unrelated_query_invariance": 1.0
+        }
+      },
+      "single_coordinate_stump": {
+        "init_mode": "random",
+        "geometry": {
+          "gamma": 10.858314514160156,
+          "object_to_address_alignment": 0.8754744341196324
+        },
+        "primary": {
+          "oracle_accuracy": 1.0,
+          "blind_accuracy": 0.015625,
+          "target_page_accuracy": 0.0078125,
+          "control_page_accuracy": 0.01171875,
+          "stale_page_rate": 0.01171875,
+          "paired_both_correct": 0.0,
+          "unrelated_control_accuracy": 0.0078125,
+          "unrelated_revision_accuracy": 0.0078125,
+          "unrelated_degradation_pp": 0.0,
+          "D_target": 0.03257363070717355,
+          "D_collateral": 0.00012275342261652508,
+          "key_gram_effective_rank": 7.545821279287338,
+          "mean_pairwise_key_cosine": 0.0049040756481498905,
+          "mean_absolute_key_cosine": 0.10083330666136751,
+          "admission_accuracy": 0.4144439697265625,
+          "distractor_mean_g": 0.603523532388664,
+          "distractor_zero_fraction": 0.39647646761133604,
+          "overwrite_margin": 0.9004304346744902,
+          "routing_logit_margin": 0.08176569861825556,
+          "max_state_frob_norm": 3.077538251876831,
+          "positive_overwrite_fraction": 0.94921875,
+          "state_frobenius_norm": 2.832098179962486,
+          "interchange_success": 0.0,
+          "interchange_target_page_flip_rate": 0.001953125,
+          "interchange_stale_page_suppression": 0.98828125,
+          "interchange_answer_flip_rate": 0.001953125,
+          "interchange_unrelated_query_invariance": 1.0,
+          "state_interchange_success": 0.0,
+          "state_interchange_target_page_flip_rate": 0.001953125,
+          "state_interchange_stale_page_suppression": 0.98828125,
+          "state_interchange_answer_flip_rate": 0.001953125,
+          "state_interchange_unrelated_query_invariance": 1.0
+        },
+        "offset_and_lag_sweep": {
+          "num_pairs": 256,
+          "stream_len": 552,
+          "lags": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            128,
+            512
+          ],
+          "primary": {
+            "accuracy_by_offset": [
+              0.4375,
+              0.375,
+              0.625,
+              0.375,
+              0.375,
+              0.625,
+              0.375,
+              0.4375,
+              0.4375,
+              0.5,
+              0.375,
+              0.5,
+              0.5,
+              0.25,
+              0.5625,
+              0.4375
+            ],
+            "accuracy_by_lag": {
+              "1": 0.96875,
+              "2": 0.875,
+              "4": 0.78125,
+              "8": 0.5,
+              "16": 0.375,
+              "32": 0.09375,
+              "128": 0.0,
+              "512": 0.0
+            },
+            "accuracy_grid": [
+              [
+                1.0,
+                0.5,
+                1.0,
+                0.5,
+                0.5,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                0.5,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                0.5,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                0.5,
+                1.0,
+                1.0,
+                0.5,
+                1.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                0.5,
+                1.0,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                0.0,
+                0.5,
+                0.5,
+                0.5,
+                0.0,
+                0.0
+              ],
+              [
+                0.5,
+                1.0,
+                1.0,
+                0.5,
+                0.5,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                0.5,
+                1.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                0.5,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                0.5,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ]
+            ],
+            "offset_variance": 0.0093841552734375,
+            "offset_range_pp": 37.5,
+            "scope": "chunk-delayed remapping only",
+            "worst_lag_offset_range_pp": 100.0
+          },
+          "by_chunk_size": {
+            "1": {
+              "accuracy_by_offset": [
+                0.44921875
+              ],
+              "accuracy_by_lag": {
+                "1": 0.96875,
+                "2": 0.875,
+                "4": 0.78125,
+                "8": 0.5,
+                "16": 0.375,
+                "32": 0.09375,
+                "128": 0.0,
+                "512": 0.0
+              },
+              "accuracy_grid": [
+                [
+                  0.96875,
+                  0.875,
+                  0.78125,
+                  0.5,
+                  0.375,
+                  0.09375,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.0,
+              "offset_range_pp": 0.0,
+              "scope": "all tested offsets",
+              "worst_lag_offset_range_pp": 0.0
+            },
+            "4": {
+              "accuracy_by_offset": [
+                0.234375,
+                0.265625,
+                0.375,
+                0.46875
+              ],
+              "accuracy_by_lag": {
+                "1": 0.28125,
+                "2": 0.46875,
+                "4": 0.90625,
+                "8": 0.53125,
+                "16": 0.40625,
+                "32": 0.09375,
+                "128": 0.0,
+                "512": 0.0
+              },
+              "accuracy_grid": [
+                [
+                  0.125,
+                  0.0,
+                  0.875,
+                  0.25,
+                  0.625,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.875,
+                  0.75,
+                  0.25,
+                  0.25,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.875,
+                  1.0,
+                  0.625,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  1.0,
+                  0.875,
+                  0.5,
+                  0.25,
+                  0.125,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.00860595703125,
+              "offset_range_pp": 23.4375,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 100.0
+            },
+            "16": {
+              "accuracy_by_offset": [
+                0.0625,
+                0.0,
+                0.125,
+                0.0,
+                0.125,
+                0.1875,
+                0.0625,
+                0.125,
+                0.125,
+                0.1875,
+                0.125,
+                0.125,
+                0.5,
+                0.3125,
+                0.625,
+                0.6875
+              ],
+              "accuracy_by_lag": {
+                "1": 0.09375,
+                "2": 0.125,
+                "4": 0.25,
+                "8": 0.4375,
+                "16": 0.5625,
+                "32": 0.21875,
+                "128": 0.0,
+                "512": 0.0
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.5,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.5,
+                  0.5,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.5,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.5,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.5,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  0.5,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  0.5,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  0.5,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.04193115234375,
+              "offset_range_pp": 68.75,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 100.0
+            },
+            "32": {
+              "accuracy_by_offset": [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.125,
+                0.0,
+                0.125,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.25,
+                0.0,
+                0.125,
+                0.125,
+                0.0,
+                0.0,
+                0.125,
+                0.0,
+                0.125,
+                0.125,
+                0.0,
+                0.0,
+                0.0,
+                0.125,
+                0.25,
+                0.125,
+                0.5,
+                0.375,
+                0.625,
+                0.75
+              ],
+              "accuracy_by_lag": {
+                "1": 0.0625,
+                "2": 0.09375,
+                "4": 0.125,
+                "8": 0.1875,
+                "16": 0.15625,
+                "32": 0.3125,
+                "128": 0.0,
+                "512": 0.03125
+              },
+              "accuracy_grid": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  0.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "offset_variance": 0.0356292724609375,
+              "offset_range_pp": 75.0,
+              "scope": "chunk-delayed remapping only",
+              "worst_lag_offset_range_pp": 100.0
+            }
+          }
+        },
+        "stress": {
+          "no_revision": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.0,
+            "admission_accuracy": 0.407470703125,
+            "max_state_frob_norm": 2.967674493789673,
+            "distractor_mean_g": 0.6096270161290323,
+            "distractor_zero_fraction": 0.39037298387096775,
+            "mean_gate_at_fork": 0.71875
+          },
+          "two_hop_chain_oracle_depth_diagnostic": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0625,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.005208333333333333,
+            "admission_accuracy": 0.42431640625,
+            "max_state_frob_norm": 3.1607296466827393,
+            "distractor_mean_g": 0.5966717479674798,
+            "distractor_zero_fraction": 0.4033282520325204,
+            "mean_gate_at_fork": 0.90625
+          },
+          "intra_chunk_double_flip": {
+            "chunk_size": 16,
+            "S_ABA": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.015625,
+              "admission_accuracy": 0.41943359375,
+              "max_state_frob_norm": 2.984262228012085,
+              "distractor_mean_g": 0.5999745934959351,
+              "distractor_zero_fraction": 0.4000254065040651,
+              "mean_gate_at_fork": 0.9375,
+              "mean_second_gate": 0.90625
+            },
+            "W_ABA": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.010416666666666666,
+              "admission_accuracy": 0.41943359375,
+              "max_state_frob_norm": 2.984262228012085,
+              "distractor_mean_g": 0.5999745934959351,
+              "distractor_zero_fraction": 0.4000254065040651,
+              "mean_gate_at_fork": 0.9375,
+              "mean_second_gate": 0.90625
+            },
+            "disagreement_ABA": 0.4375,
+            "S_ABC": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.026041666666666664,
+              "admission_accuracy": 0.418701171875,
+              "max_state_frob_norm": 3.005234479904175,
+              "distractor_mean_g": 0.601880081300813,
+              "distractor_zero_fraction": 0.39811991869918706,
+              "mean_gate_at_fork": 0.96875,
+              "mean_second_gate": 0.9375
+            },
+            "W_ABC": {
+              "target_accuracy": 0.0,
+              "control_accuracy": 0.0,
+              "all_targets_both_worlds": 0.0,
+              "probe_accuracy": 0.015625,
+              "admission_accuracy": 0.418701171875,
+              "max_state_frob_norm": 2.9679172039031982,
+              "distractor_mean_g": 0.601880081300813,
+              "distractor_zero_fraction": 0.39811991869918706,
+              "mean_gate_at_fork": 0.96875,
+              "mean_second_gate": 0.9375
+            },
+            "disagreement_ABC": 0.28125
+          },
+          "correlated_keys": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.015625,
+            "admission_accuracy": 0.416259765625,
+            "max_state_frob_norm": 3.243278741836548,
+            "distractor_mean_g": 0.6018471659919028,
+            "distractor_zero_fraction": 0.39815283400809715,
+            "mean_gate_at_fork": 0.9375
+          },
+          "quoted_hypothetical_rejected": {
+            "target_accuracy": 0.03125,
+            "control_accuracy": 0.03125,
+            "all_targets_both_worlds": 0.03125,
+            "probe_accuracy": 0.020833333333333332,
+            "admission_accuracy": 0.417236328125,
+            "max_state_frob_norm": 3.0163702964782715,
+            "distractor_mean_g": 0.5990423387096774,
+            "distractor_zero_fraction": 0.40095766129032256,
+            "mean_gate_at_fork": 0.5625
+          },
+          "lexical_distractor": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.015625,
+            "admission_accuracy": 0.415283203125,
+            "max_state_frob_norm": 3.0033271312713623,
+            "distractor_mean_g": 0.6026062753036437,
+            "distractor_zero_fraction": 0.39739372469635625,
+            "mean_gate_at_fork": 0.90625
+          },
+          "unrelated_bindings": {
+            "target_accuracy": 0.0,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.008928571428571428,
+            "admission_accuracy": 0.423828125,
+            "max_state_frob_norm": 3.0212204456329346,
+            "distractor_mean_g": 0.5941295546558705,
+            "distractor_zero_fraction": 0.4058704453441296,
+            "mean_gate_at_fork": 0.96875,
+            "unflipped_per_world": 7,
+            "unflipped_control_accuracy": 0.008928571428571428,
+            "unflipped_revision_accuracy": 0.008928571428571428,
+            "all_unflipped_correct": 0.0
+          },
+          "global_rule_compatible": {
+            "target_accuracy": 0.90625,
+            "control_accuracy": 0.94140625,
+            "all_targets_both_worlds": 0.84375,
+            "probe_accuracy": 0.020833333333333332,
+            "admission_accuracy": 0.421142578125,
+            "max_state_frob_norm": 3.1520884037017822,
+            "distractor_mean_g": 0.5995934959349594,
+            "distractor_zero_fraction": 0.4004065040650407,
+            "mean_gate_at_fork": 0.90625,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 8.18707432659159e-08,
+            "min_rule_alignment": 0.9798031449317932,
+            "pre_write_old_accuracy": 0.9140625,
+            "post_write_new_accuracy": 0.9375,
+            "all_targets_crossed": 0.8125
+          },
+          "global_rule_incompatible_perm": {
+            "target_accuracy": 0.453125,
+            "control_accuracy": 0.984375,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.0,
+            "admission_accuracy": 0.4107666015625,
+            "max_state_frob_norm": 3.1651413440704346,
+            "distractor_mean_g": 0.6096290650406505,
+            "distractor_zero_fraction": 0.39037093495934966,
+            "mean_gate_at_fork": 0.90625,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 5.194116827271806e-08,
+            "min_rule_alignment": 0.9797961115837097,
+            "pre_write_old_accuracy": 0.984375,
+            "post_write_new_accuracy": 0.46875,
+            "all_targets_crossed": 0.0
+          },
+          "global_rule_plus_local_churn": {
+            "target_accuracy": 0.96875,
+            "control_accuracy": 0.96484375,
+            "all_targets_both_worlds": 0.90625,
+            "probe_accuracy": 0.38541666666666663,
+            "admission_accuracy": 0.8231201171875,
+            "max_state_frob_norm": 3.1337103843688965,
+            "distractor_mean_g": 0.6032608695652174,
+            "distractor_zero_fraction": 0.3967391304347826,
+            "mean_gate_at_fork": 0.96875,
+            "max_score_shift_rank": 1,
+            "second_singular_value_max": 8.866836855602323e-08,
+            "min_rule_alignment": 0.9797960519790649,
+            "pre_write_old_accuracy": 0.96875,
+            "post_write_new_accuracy": 0.96875,
+            "all_targets_crossed": 0.9375
+          },
+          "ood_aliases_templates": {
+            "target_accuracy": 0.03125,
+            "control_accuracy": 0.0,
+            "all_targets_both_worlds": 0.0,
+            "probe_accuracy": 0.010416666666666666,
+            "admission_accuracy": 0.362060546875,
+            "max_state_frob_norm": 3.0105199813842773,
+            "distractor_mean_g": 0.6581477732793523,
+            "distractor_zero_fraction": 0.3418522267206478,
+            "mean_gate_at_fork": 0.90625
+          }
+        },
+        "gate1_pass": {
+          "oracle_ge_99pct": true,
+          "blind_le_2pct": true,
+          "target_ge_95pct": false,
+          "stale_le_5pct": true,
+          "paired_both_correct_ge_90pct": false,
+          "unrelated_degradation_le_2pp": true,
+          "interchange_ge_90pct": false,
+          "offset_variation_le_5pp": false,
+          "rank_one_control": false,
+          "all": false
+        },
+        "scope": "chunk-delayed remapping only",
+        "admission": {
+          "fit_training_steps": 64,
+          "coordinate": 3,
+          "operator": ">",
+          "threshold": -0.8323484063148499,
+          "primary_tokens": 65536,
+          "balanced_accuracy": {
+            "train_stump_max": 0.6595293757891414,
+            "primary_stump_max": 0.6577857905982906,
+            "primary_selected_stump": 0.6520142754723348,
+            "primary_linear": 0.49973466318038684
+          },
+          "f1": {
+            "train_stump_max": 0.3683622828784119,
+            "primary_stump_max": 0.19795863550899812,
+            "primary_selected_stump": 0.09826820499565289,
+            "primary_linear": 0.0655298841878601
+          }
+        }
+      },
+      "seconds": 12.406973341014236
+    }
+  ],
+  "across_training_seeds": {
+    "step0_untrained": {
+      "oracle_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "blind_accuracy": {
+        "mean": 0.015625,
+        "sample_std": null
+      },
+      "target_page_accuracy": {
+        "mean": 0.01171875,
+        "sample_std": null
+      },
+      "control_page_accuracy": {
+        "mean": 0.015625,
+        "sample_std": null
+      },
+      "stale_page_rate": {
+        "mean": 0.015625,
+        "sample_std": null
+      },
+      "paired_both_correct": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "unrelated_control_accuracy": {
+        "mean": 0.009765625,
+        "sample_std": null
+      },
+      "unrelated_revision_accuracy": {
+        "mean": 0.009765625,
+        "sample_std": null
+      },
+      "unrelated_degradation_pp": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "D_target": {
+        "mean": 3.608371152755114e-07,
+        "sample_std": null
+      },
+      "D_collateral": {
+        "mean": 1.116761864128311e-08,
+        "sample_std": null
+      },
+      "key_gram_effective_rank": {
+        "mean": 7.530799115076661,
+        "sample_std": null
+      },
+      "mean_pairwise_key_cosine": {
+        "mean": -0.0010421890364926054,
+        "sample_std": null
+      },
+      "mean_absolute_key_cosine": {
+        "mean": 0.10254042783357623,
+        "sample_std": null
+      },
+      "admission_accuracy": {
+        "mean": 0.7459640502929688,
+        "sample_std": null
+      },
+      "distractor_mean_g": {
+        "mean": 0.007310829673957849,
+        "sample_std": null
+      },
+      "distractor_zero_fraction": {
+        "mean": 0.7569664094129555,
+        "sample_std": null
+      },
+      "overwrite_margin": {
+        "mean": 0.03295244679611642,
+        "sample_std": null
+      },
+      "routing_logit_margin": {
+        "mean": -0.0008541137208339933,
+        "sample_std": null
+      },
+      "max_state_frob_norm": {
+        "mean": 0.3647771179676056,
+        "sample_std": null
+      },
+      "positive_overwrite_fraction": {
+        "mean": 0.484375,
+        "sample_std": null
+      },
+      "state_frobenius_norm": {
+        "mean": 0.25710881903069094,
+        "sample_std": null
+      },
+      "interchange_success": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "interchange_target_page_flip_rate": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "interchange_stale_page_suppression": {
+        "mean": 0.984375,
+        "sample_std": null
+      },
+      "interchange_answer_flip_rate": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "interchange_unrelated_query_invariance": {
+        "mean": 0.994140625,
+        "sample_std": null
+      },
+      "state_interchange_success": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "state_interchange_target_page_flip_rate": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "state_interchange_stale_page_suppression": {
+        "mean": 0.984375,
+        "sample_std": null
+      },
+      "state_interchange_answer_flip_rate": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "state_interchange_unrelated_query_invariance": {
+        "mean": 0.994140625,
+        "sample_std": null
+      }
+    },
+    "trained": {
+      "oracle_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "blind_accuracy": {
+        "mean": 0.015625,
+        "sample_std": null
+      },
+      "target_page_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "control_page_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "stale_page_rate": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "paired_both_correct": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "unrelated_control_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "unrelated_revision_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "unrelated_degradation_pp": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "D_target": {
+        "mean": 8.360353365142881,
+        "sample_std": null
+      },
+      "D_collateral": {
+        "mean": 0.026733380204727826,
+        "sample_std": null
+      },
+      "key_gram_effective_rank": {
+        "mean": 7.545821279287338,
+        "sample_std": null
+      },
+      "mean_pairwise_key_cosine": {
+        "mean": 0.0049040756481498905,
+        "sample_std": null
+      },
+      "mean_absolute_key_cosine": {
+        "mean": 0.10083330666136751,
+        "sample_std": null
+      },
+      "admission_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "distractor_mean_g": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "distractor_zero_fraction": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "overwrite_margin": {
+        "mean": 0.9890236100181937,
+        "sample_std": null
+      },
+      "routing_logit_margin": {
+        "mean": 9.090518919751048,
+        "sample_std": null
+      },
+      "max_state_frob_norm": {
+        "mean": 2.8406412601470947,
+        "sample_std": null
+      },
+      "positive_overwrite_fraction": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "state_frobenius_norm": {
+        "mean": 2.7554033254273236,
+        "sample_std": null
+      },
+      "interchange_success": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "interchange_target_page_flip_rate": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "interchange_stale_page_suppression": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "interchange_answer_flip_rate": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "interchange_unrelated_query_invariance": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "state_interchange_success": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "state_interchange_target_page_flip_rate": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "state_interchange_stale_page_suppression": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "state_interchange_answer_flip_rate": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "state_interchange_unrelated_query_invariance": {
+        "mean": 1.0,
+        "sample_std": null
+      }
+    },
+    "analytic_init_control": {
+      "oracle_accuracy": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "blind_accuracy": {
+        "mean": 0.015625,
+        "sample_std": null
+      },
+      "target_page_accuracy": {
+        "mean": 0.09375,
+        "sample_std": null
+      },
+      "control_page_accuracy": {
+        "mean": 0.0390625,
+        "sample_std": null
+      },
+      "stale_page_rate": {
+        "mean": 0.03125,
+        "sample_std": null
+      },
+      "paired_both_correct": {
+        "mean": 0.00390625,
+        "sample_std": null
+      },
+      "unrelated_control_accuracy": {
+        "mean": 0.08333333333333333,
+        "sample_std": null
+      },
+      "unrelated_revision_accuracy": {
+        "mean": 0.08333333333333333,
+        "sample_std": null
+      },
+      "unrelated_degradation_pp": {
+        "mean": 0.0,
+        "sample_std": null
+      },
+      "D_target": {
+        "mean": 0.0021460165135559575,
+        "sample_std": null
+      },
+      "D_collateral": {
+        "mean": 2.6980729793832563e-15,
+        "sample_std": null
+      },
+      "key_gram_effective_rank": {
+        "mean": 8.000000022351742,
+        "sample_std": null
+      },
+      "mean_pairwise_key_cosine": {
+        "mean": -2.840127371379302e-09,
+        "sample_std": null
+      },
+      "mean_absolute_key_cosine": {
+        "mean": 9.405592368442024e-08,
+        "sample_std": null
+      },
+      "admission_accuracy": {
+        "mean": 0.745391845703125,
+        "sample_std": null
+      },
+      "distractor_mean_g": {
+        "mean": 0.00734213790724333,
+        "sample_std": null
+      },
+      "distractor_zero_fraction": {
+        "mean": 0.7572431680161943,
+        "sample_std": null
+      },
+      "overwrite_margin": {
+        "mean": 0.0489506542289746,
+        "sample_std": null
+      },
+      "routing_logit_margin": {
+        "mean": 0.05922841681604041,
+        "sample_std": null
+      },
+      "max_state_frob_norm": {
+        "mean": 0.3728090822696686,
+        "sample_std": null
+      },
+      "positive_overwrite_fraction": {
+        "mean": 0.50390625,
+        "sample_std": null
+      },
+      "state_frobenius_norm": {
+        "mean": 0.2594118320848793,
+        "sample_std": null
+      },
+      "interchange_success": {
+        "mean": 0.00390625,
+        "sample_std": null
+      },
+      "interchange_target_page_flip_rate": {
+        "mean": 0.044921875,
+        "sample_std": null
+      },
+      "interchange_stale_page_suppression": {
+        "mean": 0.96875,
+        "sample_std": null
+      },
+      "interchange_answer_flip_rate": {
+        "mean": 0.044921875,
+        "sample_std": null
+      },
+      "interchange_unrelated_query_invariance": {
+        "mean": 1.0,
+        "sample_std": null
+      },
+      "state_interchange_success": {
+        "mean": 0.00390625,
+        "sample_std": null
+      },
+      "state_interchange_target_page_flip_rate": {
+        "mean": 0.044921875,
+        "sample_std": null
+      },
+      "state_interchange_stale_page_suppression": {
+        "mean": 0.96875,
+        "sample_std": null
+      },
+      "state_interchange_answer_flip_rate": {
+        "mean": 0.044921875,
+        "sample_std": null
+      },
+      "state_interchange_unrelated_query_invariance": {
+        "mean": 1.0,
+        "sample_std": null
+      }
+    }
+  },
+  "max_frob_norm": 8.0,
+  "d_ctx": 16,
+  "training_schedule": {
+    "warmup_stream_len": 64,
+    "warmup_steps": 64,
+    "optimizer": "AdamW",
+    "lr": 0.02,
+    "gamma_lr": 0.2,
+    "schedule": "cosine",
+    "weight_decay": 0.0
+  },
+  "gate1_pass": {
+    "oracle_ge_99pct": true,
+    "blind_le_2pct": true,
+    "target_ge_95pct": true,
+    "stale_le_5pct": true,
+    "paired_both_correct_ge_90pct": true,
+    "unrelated_degradation_le_2pp": true,
+    "interchange_ge_90pct": true,
+    "offset_variation_le_5pp": true,
+    "rank_one_control": true,
+    "all": true
+  },
+  "primary_protocol_complete": false,
+  "gate1_initial_3seed_passed": false,
+  "gate1_confirmed": false,
+  "seconds": 15.392184210009873
+}
