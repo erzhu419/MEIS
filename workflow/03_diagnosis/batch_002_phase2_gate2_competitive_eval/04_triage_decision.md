@@ -1,0 +1,20 @@
+# Batch 002 — Neon Triage Decision (Tier-L Pre-Pilot Forensic Audit)
+
+**Date**: 2026-12-27  
+**Audit Source**: `workflow/03_diagnosis/batch_002_phase2_gate2_competitive_eval/02_codex_audit.md` (`FAIL`, `P0=3, P1=5`).
+
+## Triage Summary — Every Finding Verified & Adopted
+
+| ID | Finding | Disposition | Action |
+|---|---|---|---|
+| **P0-01** | Payload bytes at archive offsets 4–7 leak into page addresses `a_b` via Block-1 contextualization & full-page pooling (up to 128/128 pages change on 1-byte swap). | **ADOPT (P0)** | Compute `archive.addresses` (`a_b`) from a dedicated payload-masked prefix representation (zeroing payload byte tokens `256..511` before address extraction) so arbitrary payload replacement causes **exact `0.0` routing-logit change** across ALL 6 arms! Verify via strict unit test. |
+| **P0-02** | Modality-blind last-write solver gets 100% (fixed 11th-clause fork + only invalid clauses after); destination-frequency heuristic gets 98.8%–99.5% on revision world; `RULE_OPEN` is a 1-token positive cue; Gate 2 scored revision-only accuracy instead of paired accuracy. | **ADOPT (P0)** | (1) Randomize valid/invalid clause order & counts before and after fork; (2) balance record-ID mention frequencies across `old`, `new`, and distractors in BOTH worlds; (3) add modality-only counterfactual pairs; (4) use `RULE_OPEN` in both valid & invalid rule clauses; (5) score Gate 2 on **paired counterfactual exact 32-bit payload accuracy (`paired_both_correct`)**; (6) assert modality-blind & frequency solvers strictly FAIL in `test_phase2.py`! |
+| **P0-03** | `swap_post_fork_kv` included current query token's self-KV; distant fork made `swap_post_fork_kv` vacuous on A4; identical probes conflated state vs. correction swaps. | **ADOPT (P0)** | Exclude current query token from `swap_post_fork_kv` (`fork <= pos < query_pos`); add dedicated **near-fork commitment** & **asymmetric-probe** intervention controls; log exact swapped-input L2 diff for every intervention. |
+| **P1-01** | `A2` (`laNSA` GDN) & `A7` (Slots) suffered 15–16 orders of magnitude long-range gradient vanishing at 16K (`6.5e-20`, `4.8e-21` vs `A4`'s `4.4e-5`) due to fast initial decay / high initial slot write rate. | **ADOPT (P1 — CRITICAL FOR FAIRNESS)** | Fix `A2` GDN decay initialization to standard long-horizon retention ($a_t \in [0.995, 0.9998]$, e.g., `log_rate` uniform in `[-10, -6]`) and `A7` slot write bias (`bias = -5.0`) so `A2`, `A3`, `A4`, `A7` all have healthy, comparable 4K/16K gradient flow at initialization! Add an explicit long-range gradient-parity check in `test_phase2.py`. |
+| **P1-02** | 4-byte copying learnability within pilot budget unproven (hard `argmax` blocks payload gradient into routing). | **ADOPT (P1)** | Add an **oracle-page copying positive control** + short-to-4K fast convergence check verifying `A2 / A3 / A4` genuinely learn exact 4-byte copying & routing (`> 90%` oracle copying) before scaling! |
+| **P1-03** | Default cached `prefill()` dropped 1 archive page when prefilling `L - 1` tokens. | **ADOPT (P1)** | Require/propagate explicit `num_pages` (defaulting cleanly from exact archive boundary) and add regression test for `L - 1` prefill. |
+| **P1-04** | Gate 2 could emit `PASS_16K` / `STOP` on 3 seeds × 512 pairs without 5-seed confirmation or prior 4K pass. | **ADOPT (P1)** | Distinguish `pilot_3seed_4k` exploratory signal from formal `gate2_confirmed` (strictly requiring `>= 5` seeds, `>= 2048` pairs, and 4K + 16K confirmation). |
+| **P1-05** | Missing Phase-II stress slices (`two_hop_chain`, `correlated_keys`, `global_rule_plus_local_churn`, `offset_and_lag_sweep`, object-only pairs). | **ADOPT (P1)** | Add the full stress slice set to `phase2_benchmark.py` and `phase2_experiment.py`. |
+
+## Next Action
+Dispatch Cycle-1 remediation to Codex `gpt-6.3-astra @ ultra` (`05_p0_fix_harness_prompt.md`), pass fresh `read-only` confirmation (`P0=0, P1=0`), commit & push, and THEN run the live 3-seed 4K Phase II competitive pilot (`A0 / A1 / A2 laNSA / A3 / A4 ReMapKV / A7`)!
