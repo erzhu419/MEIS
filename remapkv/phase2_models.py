@@ -574,7 +574,8 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
         return self.mix(mixed.flatten(-2))
 
     def forward(self, x, positions, kv, archive, correction=None, *, full=False, decode=False,
-                oracle_pages=None, soft_routing=False, return_local_attention=False):
+                oracle_pages=None, soft_routing=False, return_local_attention=False,
+                local_query=None):
         if soft_routing and (not self.training or oracle_pages is not None):
             raise ValueError("Soft routing requires training with no oracle")
         if oracle_pages is not None:
@@ -583,7 +584,8 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
                 | ((oracle_pages + 1) * self.page_size > positions + 1)
             ).any():
                 raise ValueError("Oracle pages must be complete and visible at each query")
-        local = self.local(x, positions, kv, full=full, decode=decode,
+        local = self.local(x if local_query is None else local_query, positions, kv,
+                           full=full, decode=decode,
                            return_attention=return_local_attention)
         if return_local_attention:
             local, weights = local
@@ -620,6 +622,7 @@ class Phase2Output(NamedTuple):
     local_output: Tensor
     intervention_input_l2_diff: Tensor  # [batch, query], zero for the host
     oracle_attention_logits: Tensor | None = None
+    query_context: Tensor | None = None  # Detached residual-arm input to first_ffn at query rows
 
 
 @dataclass
@@ -774,15 +777,18 @@ class Phase2Model(_SharedReader):
     def __init__(self, arm, *, d_model=128, n_heads=4, ffn_hidden=256,
                  local_window=128, page_size=16, chunk_size=16,
                  num_local_prefix_blocks=0, local_probe=False, full_admission: bool = True,
-                 use_read_norm: bool = True):
+                 use_read_norm: bool = True, isolate_local_qkv: bool = False):
         if arm not in ARMS:
             raise ValueError(f"Unknown arm {arm!r}")
+        if isolate_local_qkv and arm != "A3":
+            raise ValueError("Local QKV isolation requires A3")
         if min(d_model, n_heads, ffn_hidden, local_window, page_size, chunk_size) < 1:
             raise ValueError("All model dimensions must be positive")
         if d_model % (2*n_heads) or num_local_prefix_blocks < 0:
             raise ValueError("RoPE needs even head width and prefix depth must be nonnegative")
         super().__init__(d_model, n_heads, ffn_hidden, local_window, page_size)
         self.arm, self.chunk = arm, chunk_size
+        self.isolate_local_qkv = isolate_local_qkv
         self.full_admission, self.use_read_norm = full_admission, use_read_norm
         self.serial = arm not in ("A0", "A1")
         self.blocks = nn.ModuleList(
@@ -834,12 +840,19 @@ class Phase2Model(_SharedReader):
         if self.memory is not None:
             source = self.first_norm(x) if self.serial else self.second_norm(x)
             delta, event, other, recurrent = self.memory(source, swap, cache.recurrent if cache else None)
+        query_context = None
         if self.serial:
-            first = self.first_ffn(x if self.arm == "A4" else x + delta)
+            first_input = x if self.arm == "A4" else x + delta
+            first = self.first_ffn(first_input)
+            if self.arm != "A4" and not (prefill or cache):
+                query_context = select(first_input.detach())
         else:
             first = x
         z = self.second_norm(first)
-        kv = self.reader.local.keys_values(z, all_pos)
+        # The diagnostic changes only local Q/K/V. Keep z for the original
+        # archive and remote query, including under recurrent interventions.
+        z_local = self.second_norm(self.first_ffn(x)) if self.isolate_local_qkv else z
+        kv = self.reader.local.keys_values(z_local, all_pos)
         if cache:
             archive = cache.archive
             kv = tuple(torch.cat((a, b), 2) for a, b in zip(cache.reader_kv, kv))
@@ -851,17 +864,21 @@ class Phase2Model(_SharedReader):
             next_cache = DecodeCache(offset + length, local, recurrent, _tail(kv, self.window), archive)
         if prefill:
             return {}, next_cache
+        local_query = select(z_local) if self.isolate_local_qkv else None
 
         def finish(shift, contextual_kv, *, change_residual=False, input_diff=None):
+            context = query_context
             if change_residual:
-                residual = self.first_ffn(select(x) + shift)
+                changed = select(x) + shift
+                residual = self.first_ffn(changed)
+                context = changed.detach()
                 query = self.second_norm(residual)
             else:
                 residual, query = select(first), select(z)
             output, scores, local_out, *oracle = self.reader(
                 query, positions, contextual_kv, archive,
                 shift if self.arm == "A4" else None, full=full, decode=cache is not None,
-                oracle_pages=oracle_pages, soft_routing=soft_routing,
+                oracle_pages=oracle_pages, soft_routing=soft_routing, local_query=local_query,
             )
             if self.arm == "A1":
                 output = output + shift
@@ -871,7 +888,7 @@ class Phase2Model(_SharedReader):
                 self.local_head(hidden) if self.local_head is not None else None,
                 event, archive.addresses, shift, local_out,
                 scores.new_zeros(scores.shape[:2]) if input_diff is None else input_diff,
-                oracle[0] if oracle else None,
+                oracle[0] if oracle else None, context,
             )
 
         shift = select(delta)

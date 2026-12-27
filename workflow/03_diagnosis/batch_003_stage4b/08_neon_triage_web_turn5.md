@@ -1,0 +1,19 @@
+# Neon Triage Decision — Turn-5 ChatGPT Web (`6.3 Astra Pro`) Review
+
+- **Source Review**: `workflow/03_diagnosis/batch_003_stage4b/07_web_turn5_diagnosis.md` (`model_downgrade_suspected=false`, `275.4s`, `23,293 chars`, verified against pushed `HEAD = 6c9a17b`).
+- **Verdict**: **`CONDITIONAL GO`** for the **3-seed 4K Pilot** (`seeds 11, 12, 13`, `3,000` fresh cosine steps, `B=4`, all 6 arms `A0, A1, A2, A3, A4, A7`, both `standard_revision` C1 and `residual_contention` C1B $\eta=1$) after two targeted harness fixes; **`HOLD`** on 5-seed confirmation until pilot + 16K `B=4` preflight + clean post-repair `read-only` audit pass.
+
+## Accepted Actions (Routed to Codex `gpt-6.3-astra @ ultra`)
+1. **`P0-PILOT-01` (ACCEPTED)**: Wire Stage 4B dev checkpoints (`500, 1000, 1500, 2000, 2500, 2750, 3000` on fixed 1,024-pair dev split), 2-interval plateau screening (`<2 pp` & `<0.05` route CE + `<1 pp` diagnostic), `initial_state_sha256`, nuisance-write mass per sequence, and effective Triton/fallback backend telemetry into `phase2_experiment.py:run_arm()` + checkpoint/resume persistence.
+2. **`P0-CONFIRM-01` (ACCEPTED)**: Enforce absolute contention validity gate in `gate2()` / `merge_shards()` / `load_prior()` for `residual_contention`: `eta == 1`, `C1B`, and `min_{a,s,w} A_local >= 0.90` across eligible serial arms (returning `HOLD_INVALID_CONTENTION` on violation, preventing chance-level local accuracy or `eta=0` from passing confirmation). Also enforce Fréchet bounds `max(0, p_c + p_r - 1) <= p_paired <= min(p_c, p_r)` and mandatory collateral marginals in `_validate_primary(check_marginals=True)`, and add `A1` to `_TRANSFER_ARMS` / `_transfer_checks()`.
+3. **Mechanistic Ablation Readiness (`§3.1`, `§3.2`, `§3.3`, ACCEPTED)**:
+   - Add independent `--local-lr-scale` CLI flag (defaulting to `reader_lr_scale` when `calibrate_local=True`, else `1.0`, preserving 100% backward compatibility) and wire into `_protocol`, checkpoint identity, output naming, and `load_prior()` so we can run the 4-cell Init × Local-LR factorial (`B1..B4`) cleanly.
+   - Add two clean opt-in diagnostic switches (default `False`, zero impact on standard arms or existing tests, explicitly marked diagnostic/non-confirmable in `_protocol` and `gate2`):
+     - `--isolate-local-qkv` (for `A3` diagnostic control: local Q/K/V computed from $z_0 = N(F(x))$ while remote Q still comes from $z_\delta = N(F(x+\delta))$),
+     - `--centered-va-loss` (for residual arms `A2/A3/A7`: evaluates $F_Q(x+\delta) - F_Q(x)$ at the query context instead of $F_Q(\delta)$ in `lexical_alignment_losses`).
+4. **Trained-Checkpoint Triton Parity Test (`P1`, ACCEPTED)**: Add a regression test verifying Triton vs `REMAPKV_DISABLE_TRITON=1` parity AFTER 20 steps of optimization (not only at random initialization) on outputs, write gates, gradients, and selected pages.
+5. **16K `B=4` End-to-End Preflight (`Q4`, ACCEPTED)**: After committing and pushing the harness upgrades, run a real end-to-end 16K `B=4` preflight across `A2, A3, A4, A7` on `jtl110gpu2` (RTX 3080 Ti) measuring peak allocated/reserved VRAM, wall-clock, swaps, stress, decode, and verified Triton execution before committing to `B=4` vs `B=2` for 16K confirmation.
+
+## Scientific Framing Adjustments (Accepted Immediately)
+- Withhold claiming "active multitask contention" caused the `A4 vs A3` gap (since $I_{4,3} = -3.61\text{ pp}$ while $I_{4,7} = +25.98\text{ pp}$); frame our testable hypothesis honestly as **two-regime comparison**: original primary `standard_revision` (`C1`) + separately declared conditional hypothesis `residual_contention` (`C1B`, $\eta=1$, integration with a jointly calibrated contextual reader), backed by the `B1..B4` Init × Local-LR + isolated-local-QKV + centered-$L_{VA}$ diagnostics.
+- Report `global_rule_compatible` honestly (`0/64` `all_payloads_both_worlds` across all 15 Stage 4B runs) without prematurely attributing it solely to missing concentric shells.

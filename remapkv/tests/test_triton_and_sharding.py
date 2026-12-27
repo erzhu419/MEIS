@@ -11,9 +11,10 @@ import torch.nn.functional as F
 
 from remapkv import phase2_experiment as experiment
 from remapkv import phase2_models as models
+from remapkv import stage4b_canary
 from remapkv import triton_scans as scans
 from remapkv.core import (deadzone_gate, gram_support_cholesky,
-                          guarded_directional_innovation, mode_w_chunk_wy)
+                          guarded_directional_innovation, mode_w_chunk_wy, signed_norm)
 from remapkv.scripts import build_pilot_manifest as manifest
 
 
@@ -63,6 +64,65 @@ def test_mixer_outputs_and_all_gradients(monkeypatch, arm, dim, chunk):
     outputs = run()
     assert scans.launch_counts()[FAMILIES[arm]] == before + 1
     _compare_vjp(outputs, expected, (x, *mixer.parameters()))
+
+
+@pytest.fixture(scope="module")
+def joint_reader():
+    # Share one real C1B initialization across the four trained checkpoints.
+    state, report = experiment.standalone_joint_reader_warmup("cuda", 0)
+    assert set(report["step0_transfer"]) == set(models.ARMS)
+    assert experiment._valid_reader_check(report, True)
+    return state
+
+
+@cuda
+@pytest.mark.parametrize("arm", experiment.SERIAL)
+def test_trained_checkpoint_triton_parity(monkeypatch, tmp_path, arm, joint_reader):
+    monkeypatch.delenv("REMAPKV_DISABLE_TRITON", raising=False)
+    args = stage4b_canary._settings("matched_eta1")
+    args.seq_len, args.steps = 512, 20
+    args.ckpt_dir, args.ckpt_every = str(tmp_path), args.steps
+    torch.manual_seed(args.seed)
+    model = models.Phase2Model(arm, local_probe=True, use_read_norm=False).cuda()
+    models.load_shared_reader_state_dict(model, joint_reader)
+    family = FAMILIES[arm]
+    before = scans.launch_counts()[family]
+    experiment.train(model, args, args.regime, stage4b_canary.TRAIN_SEED)
+    assert scans.launch_counts()[family] > before
+    checkpoint = torch.load(next(tmp_path.glob("ckpt_*.pt")), map_location="cpu", weights_only=True)
+    assert checkpoint["step"] == args.steps
+    model.load_state_dict(checkpoint["model_state"])
+    batch = experiment.generate_batch(args.batch_size, seq_len=args.seq_len,
+                                      seed=stage4b_canary.FINAL_SEED, regime=args.regime, device="cuda")
+    optimizer = experiment._train_optimizer(model, args)
+
+    def run():
+        # Compare the full Path C objective, including the lexical losses.
+        outputs, projections = [], []
+        with (model.register_forward_hook(lambda m, inputs, out: outputs.append(out)),
+              model.memory.qkv.register_forward_hook(lambda m, inputs, out: projections.append(out))):
+            loss, _ = experiment._train_backward(model, args, optimizer, batch, capture=False, soft=False)
+        out, = outputs
+        values = {k: v.detach() for k, v in out._asdict().items() if v is not None}
+        if model.memory.editable:
+            _, k, v = projections[0].detach().unflatten(-1, (3, model.heads, -1)).unbind(-3)
+            values["alpha"] = deadzone_gate(values["event_logits"], tau=.4,
+                                           valid_k=signed_norm(k)[1], valid_v=signed_norm(v)[1])
+        else:
+            values["alpha"] = values["event_logits"].sigmoid()
+        values["loss"] = loss
+        grads = {name: p.grad.detach().clone() for name, p in model.named_parameters()}
+        return values, grads
+
+    before = scans.launch_counts()[family]
+    actual, gradients = run()
+    assert scans.launch_counts()[family] == before + 1
+    monkeypatch.setenv("REMAPKV_DISABLE_TRITON", "1")
+    expected, reference = run()
+    assert scans.launch_counts()[family] == before + 1
+    assert torch.equal(actual["route_logits"].argmax(-1), expected["route_logits"].argmax(-1))
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=3e-5)
+    torch.testing.assert_close(gradients, reference, atol=3e-5, rtol=5e-5)
 
 
 def _editable_reference(m, g, q, k, v, valid, x, w, out, bias, *, C, max_frob_norm=16.):
@@ -319,13 +379,45 @@ def test_unavailable_backward_compiler_uses_reference(monkeypatch):
 
     monkeypatch.setattr(scans, "_precompile", fail)
     before = scans.launch_counts()
+    args = experiment.parse_args(["--smoke", "--device", "cuda"])
+    progress = experiment._TrainingProgress(args, "standard_revision", "A4", 0, 123)
     with pytest.warns(RuntimeWarning, match="compiler unavailable"):
         read = mixer(x)[0]
     read.sum().backward()
     assert torch.isfinite(x.grad).all()
+    assert torch.equal(read, mixer(x)[0])  # The failed specialization is cached.
+    backend = progress.scan_backend()
+    assert backend["fallback_count_delta"] == backend["fallbacks_delta"]["editable"] == 2
+    assert len(backend["fallback_keys"]) == progress.identity["triton_fallback_count"] == 1
+    assert "editable" in backend["fallback_keys"][0]
     monkeypatch.setenv("REMAPKV_DISABLE_TRITON", "1")
     assert torch.equal(read, mixer(x)[0])
     assert scans.launch_counts() == before
+
+
+@cuda
+def test_jit_fallback_is_persisted_and_cannot_silently_flip_on_resume(monkeypatch, tmp_path):
+    monkeypatch.delenv("REMAPKV_DISABLE_TRITON", raising=False)
+    monkeypatch.setattr(scans, "_unavailable", set())
+    args = experiment.parse_args(["--smoke", "--device", "cuda", "--seq-len", "512",
+                                  "--steps", "2", "--ckpt-dir", str(tmp_path)])
+    model = models.Phase2Model("A2").cuda()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("test fallback")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scans, "_precompile", fail)
+        with pytest.warns(RuntimeWarning, match="test fallback"):
+            experiment.train(model, args, "standard_revision", 100_000_000)
+    saved = torch.load(next(tmp_path.glob("ckpt_*.pt")), map_location="cpu", weights_only=True)
+    assert saved["triton_fallback_count"] == 1
+    assert saved["scan_backend"]["fallbacks_delta"]["gdn"] == 2
+    assert saved["scan_backend"]["fallback_keys"] == saved["triton_fallback_keys"]
+    scans._unavailable.clear()  # Simulate a fresh interpreter that could retry the JIT.
+    args.resume_from = str(tmp_path)
+    with pytest.raises(ValueError, match="Checkpoint does not match"):
+        experiment.train(model, args, "standard_revision", 100_000_000)
 
 
 def test_reference_dispatch_and_transient_buffers():
@@ -371,6 +463,95 @@ def test_eval_cache_is_bounded_private_and_rng_neutral(monkeypatch):
     cache.cache_clear()
 
 
+@pytest.mark.parametrize("joint,scale", [(False, 1.), (False, .15), (True, 1.), (True, .15)],
+                         ids=["B1", "B2", "B3", "B4"])
+def test_local_lr_factorial(joint, scale):
+    flags = ["--smoke", "--device", "cpu", "--regime", "residual_contention",
+             "--reader-warmup", "--reader-lr-scale", ".15", "--local-loss-weight", "0"]
+    if joint:
+        flags.append("--calibrate-local")
+    args = experiment.parse_args([*flags, "--local-lr-scale", str(scale)])
+    model = models.Phase2Model("A3", local_probe=True)
+    optimizer = experiment._train_optimizer(model, args)
+    rates = {p: group["lr"] for group in optimizer.param_groups for p in group["params"]}
+    for name, param in model.named_parameters():
+        expected = (scale if name.startswith(("reader.local.", "local_head.")) else
+                    .15 if name.startswith(experiment._WARM_READER_PREFIXES) else 1.)
+        assert rates[param] == args.lr * expected, name
+    assert experiment._protocol(vars(args))["local_lr_scale"] == scale
+
+
+@torch.no_grad()
+def test_isolated_a3_uses_clean_local_qkv_and_original_archive_and_remote_query():
+    for arm in set(models.ARMS) - {"A3"}:
+        with pytest.raises(ValueError):
+            models.Phase2Model(arm, isolate_local_qkv=True)
+    torch.manual_seed(13)
+    model = models.Phase2Model("A3", isolate_local_qkv=True).eval()
+    ordinary = models.Phase2Model("A3").eval()
+    ordinary.load_state_dict(model.state_dict())
+    batch = experiment.generate_batch(1, seq_len=512, seed=21, regime="residual_contention")
+    args = batch.tokens, batch.query_positions
+
+    def perturb(module, inputs, output):
+        return (output[0] + 1., *output[1:])
+
+    base = model(*args)
+    with model.memory.register_forward_hook(perturb), ordinary.memory.register_forward_hook(perturb):
+        changed = model(*args)
+        reference = ordinary(*args)
+    assert not torch.equal(base.route_logits, changed.route_logits)
+    assert torch.equal(base.local_output, changed.local_output)
+    assert not torch.equal(reference.local_output, changed.local_output)
+    assert torch.equal(reference.addresses, changed.addresses)
+    assert torch.equal(reference.route_logits, changed.route_logits)
+    with ordinary.memory.register_forward_hook(
+            lambda m, inputs, out: (torch.zeros_like(out[0]), *out[1:])):
+        clean = ordinary(*args)
+    assert torch.equal(clean.local_output, changed.local_output)
+
+
+@pytest.mark.parametrize("arm", ["A2", "A3", "A7"])
+def test_centered_va_uses_detached_observed_context_and_has_finite_gradients(arm):
+    torch.manual_seed(24)
+    model = models.Phase2Model(arm, local_probe=True, use_read_norm=False)
+    batch = experiment.generate_batch(2, seq_len=512, seed=17, regime="residual_contention")
+    observed, inputs = [], []
+    with (model.memory.qkv.register_forward_hook(lambda m, args, out: observed.append(out)),
+          model.first_ffn.register_forward_pre_hook(lambda m, args: inputs.append(args[0]))):
+        out = model(batch.tokens, batch.query_positions)
+    assert not out.query_context.requires_grad
+    assert torch.equal(out.query_context, inputs[0][:, batch.query_positions])
+    original = experiment.lexical_alignment_losses(model, batch, out, observed[0])
+    contexts = []
+    with model.first_ffn.register_forward_pre_hook(lambda m, args: contexts.append(args[0])):
+        centered = experiment.lexical_alignment_losses(model, batch, out, observed[0], centered_va=True)
+    assert torch.equal(contexts[1], out.query_context.mean(1, keepdim=True))
+    assert torch.equal(centered["qk"], original["qk"])
+    assert not torch.equal(centered["va"], original["va"])
+    centered["va"].backward()
+    for module in (model.memory.qkv, model.reader.remote_q, model.memory.out):
+        grad = module.weight.grad
+        assert torch.isfinite(grad).all() and grad.norm() > 0
+
+
+@pytest.mark.parametrize("flag", ["--isolate-local-qkv", "--centered-va-loss"])
+def test_mechanistic_diagnostics_cannot_confirm(flag):
+    options = ["--arms", "A3", "--aux-supervision", "path_c", "--shard-out", "part.json",
+               "--regime", "residual_contention", "--reader-warmup", "--calibrate-local", flag]
+    name = flag[2:].replace("-", "_")
+    assert getattr(experiment.parse_args(["--pilot", *options]), name)
+    with pytest.raises(SystemExit):
+        experiment.parse_args(["--confirm", *options])
+    prior = None
+    for length in (4096, 16384):
+        shards = list(_contention_shards(length))
+        args = {**shards[0]["arguments"], name: True}
+        prior = experiment.gate2([s["runs"][0] for s in shards], seq_len=length, eval_pairs=2048,
+                                 arguments=args, prior_4k=prior)
+        assert not prior["eligible_at_length"] and prior["status"] != "GATE2_CONFIRMED_PASS"
+
+
 def _reader_fixture(joint):
     state = {"embedding.weight": torch.arange(16.)}
     report = dict(seed=2, shared_reader_sha256=models.shared_reader_sha256(state), passed=True,
@@ -378,7 +559,7 @@ def _reader_fixture(joint):
                   steps=experiment._JOINT_STEPS if joint else 240, archives_per_batch=16)
     if joint:
         transfer = {arm: dict(remote_copy_exact=.995, shared_reader_sha256=report["shared_reader_sha256"])
-                    for arm in ("A0", "A2", "A3", "A4", "A7")}
+                    for arm in ("A0", "A1", "A2", "A3", "A4", "A7")}
         report.update(remote_copy_exact=1., local_control_accuracy=.99, local_revision_accuracy=.99,
                       local_eval_pairs=256, local_eval_seq_len=4096, step0_transfer=transfer)
     return state, report
@@ -399,7 +580,7 @@ def test_reader_cache_verifies_hash_even_on_hit(monkeypatch, tmp_path, joint):
         experiment._cached_reader("cpu", 2, tmp_path, calibrate_local=joint)
 
 
-@pytest.mark.parametrize("fault", ["missing", "A0", "A2", "A3", "A4", "A7", "failing", "hash", "remote_mismatch"])
+@pytest.mark.parametrize("fault", ["missing", *models.ARMS, "failing", "hash", "remote_mismatch"])
 def test_joint_reader_rechecks_step0_transfers(tmp_path, fault):
     state, report = _reader_fixture(True)
     transfer = report["step0_transfer"]
@@ -440,7 +621,8 @@ def test_primary_and_joint_prereq_consistency_guards():
         })
 
 
-@pytest.mark.parametrize("field", ["hardware", "torch_version", "triton_version", "triton_disabled"])
+@pytest.mark.parametrize("field", ["hardware", "torch_version", "triton_version", "triton_disabled",
+                                   "triton_fallback_count"])
 def test_checkpoint_rejects_changed_runtime(tmp_path, field):
     args = experiment.parse_args(["--smoke", "--device", "cpu"])
     identity = experiment._TrainingProgress(args, "standard_revision", "A4", 0, 123).identity
@@ -510,6 +692,75 @@ def test_interrupted_resume_is_exact(tmp_path, monkeypatch, capsys, device):
         torch.set_deterministic_debug_mode(previous)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+def test_run_arm_resumes_dev_panel_and_scan_provenance(tmp_path, monkeypatch, capsys, device):
+    monkeypatch.delenv("REMAPKV_DISABLE_TRITON", raising=False)
+    options = ["--smoke", "--device", device, "--seq-len", "512", "--seeds", "3", "--arms", "A4",
+               "--steps", "4", "--dev-checkpoints", "1,2,4", "--dev-pairs", "3",
+               "--eval-batch-size", "2", "--eval-pairs", "3", "--stress-pairs", "1", "--sweep-pairs", "1",
+               "--reader-warmup", "--calibrate-local", "--no-cuda-graph"]
+    torch.manual_seed(1)
+    shared = models.shared_reader_state_dict(models.StandaloneCopyReader(local_probe=True))
+    torch.manual_seed(3)
+    initial = models.Phase2Model("A4", local_probe=True)
+    models.load_shared_reader_state_dict(initial, shared)
+    digest = models.shared_reader_sha256(initial.state_dict())
+
+    def run():
+        args = experiment.parse_args(options)
+        return experiment.run_arm(args, args.regime, "A4", 3, shared)
+
+    def interrupt(step, model):
+        if step == 2:
+            raise InterruptedError
+
+    expected = run()
+    options += ["--ckpt-dir", str(tmp_path), "--ckpt-every", "4"]
+    train = experiment.train
+    with monkeypatch.context() as patch:
+        patch.setattr(experiment, "train", lambda *a, **kw: train(*a, **kw, on_step=interrupt))
+        with pytest.raises(InterruptedError):
+            run()
+    saved = torch.load(next(tmp_path.glob("ckpt_*.pt")), map_location="cpu", weights_only=True)
+    assert saved["step"] == 2 and saved["dev_panel"] == expected["dev_panel"][:2]
+    assert saved["triton_fallback_count"] == 0
+    capsys.readouterr()
+    options += ["--resume-from", str(tmp_path)]
+    resumed = run()
+    lines = [line for line in capsys.readouterr().out.splitlines() if "dev step" in line]
+    assert len(lines) == 1 and all(key in lines[0] for key in (
+        "dev step 4", "P(H)", "P(Y|H)", "P(Y)", "route_ce", "local"))
+    for key in ("training", "dev_panel", "plateau", "nuisance_write_mass_per_seq", "scan_backend"):
+        assert resumed[key] == expected[key]
+    assert saved["initial_state_sha256"] == resumed["initial_state_sha256"] == digest
+    assert resumed["data_seeds"]["dev"] == 415_000_000
+    assert [row["step"] for row in resumed["dev_panel"]] == [1, 2, 4]
+    assert all(row["route_ce"] > 0 and row["pair_count"] == 3 for row in resumed["dev_panel"])
+    assert {"passed", "strict_1pp_passed"} <= resumed["plateau"].keys()
+    mass = resumed["nuisance_write_mass_per_seq"]
+    assert mass["valid_event"] >= 0
+    assert mass["nuisance_total"] == mass["archive_header"] + mass["filler"] + mass["rejected_clause"]
+    experiment._validate_primary(resumed, 3, check_marginals=True)
+    backend = resumed["scan_backend"]
+    assert backend["triton_disabled"] is False
+    assert backend["fallback_count_delta"] == 0 and backend["fallback_keys"] == []
+    assert (backend["launches_delta"]["editable"] > 0) == (device == "cuda")
+    assert backend["launches_delta"]["gdn"] == backend["launches_delta"]["slots"] == 0
+
+
+@pytest.mark.parametrize("dy,dce,passed,strict", [
+    (.009, .049, True, True), (.01, 0., True, False),
+    (.02, 0., False, False), (0., .05, False, False),
+])
+def test_dev_plateau_uses_both_final_intervals(dy, dce, passed, strict):
+    for index in (1, 3):
+        panel = [dict(step=i, paired_both_correct=0., route_ce=0.) for i in range(4)]
+        panel[0].update(paired_both_correct=1., route_ce=5.)  # Outside the last two intervals.
+        panel[index].update(paired_both_correct=dy, route_ce=dce)
+        result = experiment._plateau(panel)
+        assert result["passed"] is passed and result["strict_1pp_passed"] is strict
+
+
 def test_completed_shard_resume_and_cli_merge(tmp_path, monkeypatch):
     path = tmp_path / "shard.json"
     output = tmp_path / "merged.json"
@@ -521,6 +772,9 @@ def test_completed_shard_resume_and_cli_merge(tmp_path, monkeypatch):
     report = json.loads(path.read_text())
     assert report["complete"] is True
     assert len(report["runs"]) == 1
+    run = report["runs"][0]
+    assert run["nuisance_write_mass_per_seq"] is None and run["dev_panel"] == []
+    assert run["plateau"] is None and "dev" not in run["data_seeds"]
     checkpoint = torch.load(next(tmp_path.glob("ckpt*.pt")), map_location="cpu", weights_only=True)
     assert checkpoint["initial_metrics"] == report["runs"][0]["step0_untrained"]["primary"]
     monkeypatch.setattr(experiment, "run_arm", lambda *a: pytest.fail("retrained a complete shard"))
@@ -537,7 +791,8 @@ def _primary(outcomes):
     digits = torch.tensor(list(map(int, outcomes)))
     metrics = experiment._aggregate([{"paired_pages_both_correct": digits >= 2,
                                       "paired_both_correct": digits % 2 == 1}], retain_pairs=True)
-    return {**metrics, "unrelated_degradation_pp": 0.}
+    return {**metrics, "unrelated_degradation_pp": 0., "unrelated_control_accuracy": 1.,
+            "unrelated_revision_accuracy": 1.}
 
 
 def _shard(seed, arm, length, *, pilot=False):
@@ -569,6 +824,124 @@ def _part_files(directory, length, seeds=range(5), arms=("A2", "A3", "A4", "A7")
             path = directory / f"part_{length}_{seed}_{arm}.json"
             path.write_text(json.dumps(_shard(seed, arm, length, pilot=pilot)))
     return str(directory / f"part_{length}_*.json")
+
+
+@pytest.mark.parametrize("marginals", [
+    ("control_payload_accuracy", "payload_exact_accuracy"),
+    ("control_page_accuracy", "target_page_accuracy"),
+])
+def test_frechet_bounds_on_primary_pairs(marginals):
+    primary = _primary("30" * 5)
+    run = {"eval_pairs": 10, "trained": {"primary": primary}}
+    for control, revision in ((.9, .9), (.4, .9), (.9, .4)):
+        primary.update(zip(marginals, (control, revision)))
+        with pytest.raises(ValueError, match="primary"):
+            experiment._validate_primary(run, 10, check_marginals=True)
+    # Both bounds are inclusive.
+    for control, revision in ((.6, .9), (.5, .9)):
+        primary.update(zip(marginals, (control, revision)))
+        experiment._validate_primary(run, 10, check_marginals=True)
+
+
+@pytest.mark.parametrize("missing", ["unrelated_control_accuracy", "unrelated_revision_accuracy",
+                                    "unrelated_degradation_pp"])
+def test_collateral_marginals_are_required_on_merge(tmp_path, missing):
+    shard = _shard(0, "A4", 4096)
+    del shard["runs"][0]["trained"]["primary"][missing]
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(shard))
+    with pytest.raises(ValueError, match="unrelated"):
+        experiment.merge_shards(path, tmp_path / "out.json")
+
+
+def _contention_shards(length, local=.90, eta=1.):
+    """Turn-5 counterexample with 1,650 vs 1,450 successes and matched budgets."""
+    for seed in range(5):
+        for arm in experiment.SERIAL:
+            shard = _shard(seed, arm, length)
+            shard["regime"] = "residual_contention"
+            shard["arguments"].update(regime=shard["regime"], calibrate_local=True,
+                                      local_loss_weight=eta)
+            _, reader = _reader_fixture(True)
+            reader["seed"] = seed
+            shard["reader_warmups"] = [reader]
+            run = shard["runs"][0]
+            run.update(regime=shard["regime"], shared_reader_sha256=reader["shared_reader_sha256"])
+            successes = 1650 if arm == "A4" else 1450
+            primary = _primary("3" * successes + "0" * (2048 - successes))
+            primary.update(local_probe_accuracy=local, local_control_accuracy=local)
+            run["trained"]["primary"] = primary
+            yield shard
+
+
+def _assert_invalid_contention(gate, minimum):
+    assert gate["status"] == "HOLD_INVALID_CONTENTION" and gate["reason"]
+    assert gate["min_serial_local_accuracy"] == minimum
+    for key in ("contention_valid", "eligible_at_length", "quality_route", "efficiency_route"):
+        assert gate[key] is False
+
+
+@pytest.mark.parametrize("local,eta", [(1 / 64, 1.), (1., 0.), (.9, 1.)])
+def test_contention_counterexample_gate_and_merge(tmp_path, local, eta):
+    prior = None
+    for length in (4096, 16384):
+        shards = list(_contention_shards(length, local, eta))
+        runs = [s["runs"][0] for s in shards]
+        gate = experiment.gate2(runs, seq_len=length, eval_pairs=2048, prior_4k=prior,
+                                arguments=shards[0]["arguments"])
+        for i, shard in enumerate(shards):
+            (tmp_path / f"part_{length}_{i}.json").write_text(json.dumps(shard))
+        path = tmp_path / f"{length}.json"
+        prior_path = tmp_path / "4096.json" if prior else None
+        pattern = str(tmp_path / f"part_{length}_*.json")
+        if local < .9 or eta != 1.:
+            _assert_invalid_contention(gate, local)
+            merged = experiment.merge_shards(pattern, path)
+            _assert_invalid_contention(merged["gate2"], local)
+            if prior_path:
+                with pytest.raises(ValueError):
+                    experiment.merge_shards(pattern, path, prior_4k=prior_path)
+        else:
+            merged = experiment.merge_shards(pattern, path, prior_4k=prior_path)
+            for report in (gate, merged["gate2"]):
+                assert report["contention_valid"] and report["eligible_at_length"]
+                assert report["quality_route"] and report["min_serial_local_accuracy"] == .9
+                if prior:
+                    assert report["status"] == "GATE2_CONFIRMED_PASS"
+        prior = gate
+
+
+@pytest.mark.parametrize("field,value", [("local_control_accuracy", .8999),
+                                         ("local_probe_accuracy", .8999),
+                                         ("local_loss_weight", 0.), ("reader_warmup", False),
+                                         ("calibrate_local", False)])
+def test_contention_checks_every_seed_and_world(field, value):
+    runs = [shard["runs"][0] for shard in _contention_shards(4096)]
+    run = runs[-1]  # Last competitor, last seed
+    observed = field.endswith("_accuracy")
+    (run["trained"]["primary"] if observed else run)[field] = value
+    gate = experiment.gate2(runs, eval_pairs=2048)
+    _assert_invalid_contention(gate, value if observed else .9)
+
+
+def test_trial_backed_pilot_requires_control_world_local_evidence():
+    runs = [s["runs"][0] for s in _contention_shards(4096) if s["runs"][0]["seed"] < 3]
+    del runs[-1]["trained"]["primary"]["local_control_accuracy"]
+    _assert_invalid_contention(experiment.gate2(runs, eval_pairs=2048), None)
+
+
+@pytest.mark.parametrize("fault", ["local_lr_scale", "dev_panel"])
+def test_shard_must_match_declared_local_lr_and_dev_schedule(fault):
+    shard = _shard(0, "A3", 4096, pilot=True)
+    args, run = shard["arguments"], shard["runs"][0]
+    if fault == "local_lr_scale":
+        run["local_lr_scale"] = .15
+    else:
+        args["dev_checkpoints"] = [1]
+        run["data_seeds"]["dev"] = 115_000_000
+        run["dev_panel"] = []
+    with pytest.raises(ValueError):
+        experiment._validate_shard(shard)
 
 
 @pytest.mark.parametrize("field", [
@@ -634,7 +1007,8 @@ def test_merged_confirmation_recomputes_both_lengths_and_checks_prior(tmp_path):
 
 @pytest.mark.parametrize("fault", [
     "unmarked", "incomplete", "missing_seed", "extra_seed", "architecture", "num_pages",
-    "optimizer", "dtype", "conventions", "torch_version", "hardware",
+    "optimizer", "dtype", "conventions", "torch_version", "hardware", "local_lr_scale",
+    "isolate_local_qkv", "centered_va_loss",
 ])
 def test_merge_rejects_incompatible_or_incomplete_prior(tmp_path, fault):
     path = tmp_path / "4k.json"
@@ -657,6 +1031,8 @@ def test_merge_rejects_incompatible_or_incomplete_prior(tmp_path, fault):
         prior["dtype"] = "float16"
     elif fault == "conventions":
         prior["conventions"]["accuracy"] = "partial"
+    elif fault in ("local_lr_scale", "isolate_local_qkv", "centered_va_loss"):
+        prior["arguments"][fault] = .15 if fault == "local_lr_scale" else True
     else:
         prior[fault]["3"] = "different"
     path.write_text(json.dumps(prior))
@@ -704,9 +1080,10 @@ def test_monolithic_completion_marker_and_regime(monkeypatch):
     monkeypatch.setattr(experiment, "run_arm", run_arm)
     monkeypatch.setattr(experiment, "_write_report", lambda path, report: saved.append((path, copy.deepcopy(report))))
     experiment.main(["--smoke", "--device", "cpu", "--arms", "A0,A1", "--seeds", "1,2",
-                     "--steps", "1", "--local-loss-weight", "1.000001"])
+                     "--steps", "1", "--local-loss-weight", "1.000001", "--local-lr-scale", ".15"])
     assert [report["complete"] for _, report in saved] == [False, False, False, True]
     assert "_eta1.000001_" in saved[-1][0].name
+    assert "_local_lr0.15_" in saved[-1][0].name
     for _, report in saved:
         experiment._validate_shard(report, partial=not report["complete"])
 
@@ -768,9 +1145,10 @@ def test_manifest_jobs_have_unique_outputs_and_pair_hardware(tmp_path, monkeypat
     path = tmp_path / "jobs.jsonl"
     manifest.main(["--out", str(path)])
     jobs = [json.loads(line) for line in path.read_text().splitlines()]
-    assert len(jobs) == len({j["result_dir"] for j in jobs}) == len({j["ckpt_dir"] for j in jobs}) == 30
+    assert len(jobs) == 36
     machines = {}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    cells = set()
     for job in jobs:
         command = shlex.split(job["cmd"])
         assert command[0].endswith("/MEIS/remapkv/scripts/cluster_env.sh")
@@ -780,6 +1158,34 @@ def test_manifest_jobs_have_unique_outputs_and_pair_hardware(tmp_path, monkeypat
         assert args.shard_out == job["result_dir"] + "/shard.json"
         assert args.reader_cache_dir and args.reader_warmup and len(args.seeds) == len(args.arms) == 1
         assert machines.setdefault(args.seeds[0], job["require_node"]) == job["require_node"]
+        assert args.pilot and (args.seq_len, args.steps, args.batch_size) == (4096, 3000, 4)
+        assert args.dev_checkpoints == [500, 1000, 1500, 2000, 2500, 2750, 3000]
+        assert (args.dev_pairs, args.stress_pairs, args.local_loss_weight) == (1024, 256, 1.)
+        assert args.calibrate_local == (args.regime == "residual_contention")
+        assert args.local_lr_scale == (.15 if args.calibrate_local else 1.)
+        cells.add((args.regime, args.seeds[0], args.arms[0]))
+    assert cells == {(r, s, a) for r in manifest.REGIMES for s in (11, 12, 13) for a in models.ARMS}
+
+    flags = ["--regime", "residual_contention", "--local-loss-weight", "0"]
+    for joint in (False, True):
+        for scale in (1., .15):
+            calibration = "--calibrate-local" if joint else "--no-calibrate-local"
+            cell = [*flags, "--arms", "A3,A4", calibration, "--local-lr-scale", str(scale)]
+            ablations = list(manifest.jobs(manifest.parse_args(cell)))
+            assert len(ablations) == 6
+            for job in ablations:
+                args = experiment.parse_args(shlex.split(job["cmd"])[3:])
+                assert (args.calibrate_local, args.local_lr_scale, args.local_loss_weight) == (joint, scale, 0.)
+            jobs.extend(ablations)
+    flags.extend(["--seeds", "11", "--arms", "A3"])
+    for extra in ([], ["--centered-va-loss"], ["--isolate-local-qkv"]):
+        job, = manifest.jobs(manifest.parse_args([*flags, *extra]))
+        args = experiment.parse_args(shlex.split(job["cmd"])[3:])
+        assert args.isolate_local_qkv == ("--isolate-local-qkv" in extra)
+        assert args.centered_va_loss == ("--centered-va-loss" in extra)
+        jobs.append(job)
+    for field in ("ckpt_dir", "result_dir", "local_result_dir", "signature"):
+        assert len({job[field] for job in jobs}) == len(jobs)
 
 
 def test_manifest_preserves_loss_weights_and_excludes_live_reader_files():

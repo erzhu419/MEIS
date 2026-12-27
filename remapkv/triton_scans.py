@@ -8,6 +8,7 @@ tensor. The Gram and write activity checks run entirely on the device.
 
 import os
 import warnings
+from collections import Counter
 
 import torch
 
@@ -20,11 +21,18 @@ except (ImportError, OSError, RuntimeError):
 
 _launches = dict(editable=0, slots=0, gdn=0)
 _unavailable = set()
+_fallbacks = Counter()
 
 
 def launch_counts():
     """Successful dispatches, excluding graph replays (which bypass Python)."""
     return _launches.copy()
+
+
+def backend_snapshot(family=None):
+    """Python dispatch counters and failed JIT keys relevant to a restart."""
+    failed = sorted(str(key) for key in _unavailable if family is None or key[0] == family)
+    return launch_counts(), _fallbacks.copy(), failed
 
 
 def supported(q, C):
@@ -58,6 +66,7 @@ def _dispatch(family, function, inputs, C, *options):
     training = torch.is_grad_enabled() and any(t.requires_grad for t in inputs)
     key = (family, q.device, q.shape, C, training, *options)
     if key in _unavailable:
+        _fallbacks[key] += 1
         return None
     args = [t.contiguous() for t in inputs]
     with torch.cuda.device(q.device):
@@ -71,6 +80,7 @@ def _dispatch(family, function, inputs, C, *options):
             # to a custom autograd node. Don't retry a broken specialization
             # on every step, or silently benchmark it as a fused scan.
             _unavailable.add(key)
+            _fallbacks[key] += 1
             warnings.warn(f"Falling back to PyTorch for {key}: {error}", RuntimeWarning)
             return None
     _launches[family] += 1
