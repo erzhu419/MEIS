@@ -683,7 +683,8 @@ def evaluate(model, args, regime, seed, pairs, condition=PRIMARY, *, swaps=False
     rows = []
     interventions = {}
     graph = None
-    if not swaps and not oracle and pairs >= args.eval_batch_size and _use_cuda_graph(args):
+    if (not swaps and not oracle and getattr(model, "chunk", 16) > 1
+            and pairs >= args.eval_batch_size and _use_cuda_graph(args)):
         graph = _sweep_graph or _BatchGraph(args.device)
 
     def forward(batch):
@@ -789,7 +790,7 @@ def offset_and_lag_sweep(model, args, regime, seed):
             grid = [(0, 1), (min(15, chunk - 1), 32)]
         # Most cells are a single minibatch. Reuse the graph only while the
         # model, chunk size and query count stay fixed.
-        graph = (_BatchGraph(args.device) if args.sweep_pairs >= args.eval_batch_size
+        graph = (_BatchGraph(args.device) if chunk > 1 and args.sweep_pairs >= args.eval_batch_size
                  and _use_cuda_graph(args) else None)
         for offset, lag in grid:
             stats, _ = evaluate(replay, args, regime, seed + (8*offset + LAGS.index(lag))*2048,
