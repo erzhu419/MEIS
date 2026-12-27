@@ -173,10 +173,26 @@ class _BatchGraph:
         return self.result
 
 
+_WARM_READER_PREFIXES = (
+    "reader.semantic_kv", "reader.role", "reader.remote_q", "reader.fuse",
+    "reader.mix", "second_ffn.", "final.", "payload.", "second_norm.",
+)
+
+
 def train(model, args, regime, seed):
     model.train()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01,
-                                  fused=args.device.startswith("cuda"))
+    reader_lr_scale = getattr(args, "reader_lr_scale", 1.0)
+    if reader_lr_scale != 1.0:
+        fast, slow = [], []
+        for name, param in model.named_parameters():
+            (slow if name.startswith(_WARM_READER_PREFIXES) else fast).append(param)
+        groups = [g for g in ({"params": fast, "lr": args.lr},
+                              {"params": slow, "lr": args.lr * reader_lr_scale}) if g["params"]]
+        optimizer = torch.optim.AdamW(groups, weight_decay=0.01,
+                                      fused=args.device.startswith("cuda"))
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01,
+                                      fused=args.device.startswith("cuda"))
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.steps)
     capture = _use_cuda_graph(args) and args.batch_size <= 4 and args.steps >= 10
     graphs = {}
@@ -1101,6 +1117,8 @@ def parse_args(argv=None):
     parser.add_argument("--eval-mode-s", action="store_true",
                         help="Also replay A3/A4 double flips at C=1 with the trained weights")
     parser.add_argument("--lr", type=float)
+    parser.add_argument("--reader-lr-scale", type=float, default=1.0,
+                        help="Optional shared LR multiplier for Stage C1 warmed reader weights")
     parser.add_argument("--lambda-r", type=float, default=1.0)
     parser.add_argument("--lambda-e", type=float, default=0.5)
     parser.add_argument("--lambda-a", type=float, default=1.0)
@@ -1162,7 +1180,7 @@ def parse_args(argv=None):
     if args.sweep_pairs is None:
         args.sweep_pairs = 2 if args.smoke else min(args.stress_pairs, 8)
     if min(args.steps, args.batch_size, args.eval_batch_size, args.eval_pairs, args.stress_pairs,
-           args.sweep_pairs, args.lr, args.lambda_r, args.lambda_e) <= 0:
+           args.sweep_pairs, args.lr, args.reader_lr_scale, args.lambda_r, args.lambda_e) <= 0:
         parser.error("Counts, rates and loss weights must be positive")
     if args.pilot and (args.seq_len not in (4096, 16384) or args.eval_pairs < 512
                        or len(args.seeds) < 3):
@@ -1188,8 +1206,8 @@ def load_prior(args, hardware):
     fields = ("steps", "aux_supervision", "batch_size", "num_local_prefix_blocks",
               "lr", "lambda_r", "lambda_e")
     defaults = {"full_admission": True, "use_read_norm": True, "reader_warmup": False,
-                "lambda_a": 1., "lexical_align": False, "soft_fraction": 0.,
-                "stratified_event": False}
+                "reader_lr_scale": 1.0, "lambda_a": 1., "lexical_align": False,
+                "soft_fraction": 0., "stratified_event": False}
     if (prior["run_type"] != "confirmation" or config["seq_len"] != 4096
             or prior["hardware"] != hardware or prior["regime"] != args.regime
             or any(config[k] != getattr(args, k) for k in fields)

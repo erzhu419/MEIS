@@ -1,0 +1,978 @@
+{
+  "stage2_reader_warmup": {
+    "seed": 0,
+    "steps": 240,
+    "lr": 0.004,
+    "cosine_decay_steps": 80,
+    "role_lr": 0.02,
+    "remote_q_lr": 0.001,
+    "archives_per_batch": 16,
+    "records_per_archive": 16,
+    "training_examples": 61440,
+    "warmup_byte_alignment_steps": 50,
+    "perturbation_scale": 1.0,
+    "evaluation_seed": 170000000,
+    "held_out_examples": 256,
+    "payload_exact_accuracy": 1.0,
+    "byte_accuracy": 1.0,
+    "shared_reader_sha256": "3e65763ba4d5bd9f321167f5fd543bf0731351f096f893f4e0d96eb7be995251",
+    "passed": true
+  },
+  "stage1_parity_factorial": [
+    {
+      "label": "S1_A4_original",
+      "arm": "A4",
+      "seconds": 26.726040357985767,
+      "config": {
+        "full_admission": false,
+        "use_read_norm": false,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 3.7170796394348145,
+        "route": 1.3730047941207886,
+        "event": 0.320904940366745,
+        "qk": 0.11496096849441528,
+        "va": 0.08107053488492966
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.2890625,
+        "control_payload_accuracy": 0.48828125,
+        "byte_accuracy": 0.3046875,
+        "target_page_accuracy": 0.3046875,
+        "control_page_accuracy": 0.5078125,
+        "paired_both_correct": 0.1328125,
+        "paired_pages_both_correct": 0.1484375,
+        "stale_page_rate": 0.29296875,
+        "routing_logit_margin": 0.2825922982301563,
+        "unrelated_control_accuracy": 0.55859375,
+        "unrelated_revision_accuracy": 0.5546875,
+        "unrelated_degradation_pp": 0.390625,
+        "unrelated_page_accuracy": 0.5625,
+        "unrelated_page_degradation_pp": 0.78125,
+        "D_target": 0.4205739107005057,
+        "D_collateral": 0.06949409267718322,
+        "same_binding_key_cosine": 0.7334222658537328,
+        "different_binding_key_cosine": 0.41681483630964067,
+        "initial_key_gram_effective_rank": 5.852181086316705,
+        "initial_key_collision_rate": 3.487723370199092e-05,
+        "pair_count": 256,
+        "paired_page_hits": 38,
+        "paired_copy_hits": 34,
+        "conditional_copy_given_paired_pages": 0.8947368421052632
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.013574428739957511,
+          "filler": 0.004698408210379446,
+          "rejected_clause": 0.0983649757588545,
+          "post_revision_distractor": 0.005642993386507681,
+          "valid_event": 0.5675143254267705
+        },
+        "total_mass_per_seq": {
+          "archive_header": 3.475053757429123,
+          "filler": 1.0994275212287903,
+          "rejected_clause": 0.9805758520960808,
+          "post_revision_distractor": 0.7644933462142944,
+          "valid_event": 6.8279067277908325
+        }
+      }
+    },
+    {
+      "label": "S1_A4_width_only",
+      "arm": "A4",
+      "seconds": 25.884957120986655,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": false,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 2.0314338207244873,
+        "route": 0.6379361748695374,
+        "event": 0.030525634065270424,
+        "qk": 0.09579203277826309,
+        "va": 0.10049594193696976
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.7578125,
+        "control_payload_accuracy": 0.6328125,
+        "byte_accuracy": 0.763671875,
+        "target_page_accuracy": 0.765625,
+        "control_page_accuracy": 0.63671875,
+        "paired_both_correct": 0.48828125,
+        "paired_pages_both_correct": 0.5,
+        "stale_page_rate": 0.08984375,
+        "routing_logit_margin": 3.2641590803395957,
+        "unrelated_control_accuracy": 0.6171875,
+        "unrelated_revision_accuracy": 0.609375,
+        "unrelated_degradation_pp": 0.78125,
+        "unrelated_page_accuracy": 0.609375,
+        "unrelated_page_degradation_pp": 0.78125,
+        "D_target": 2.152833496751539,
+        "D_collateral": 0.19629218990773697,
+        "same_binding_key_cosine": 0.7812449827906676,
+        "different_binding_key_cosine": 0.3443414675202803,
+        "initial_key_gram_effective_rank": 6.300695683807135,
+        "initial_key_collision_rate": 0.0,
+        "pair_count": 256,
+        "paired_page_hits": 128,
+        "paired_copy_hits": 125,
+        "conditional_copy_given_paired_pages": 0.9765625
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.00012034145947836805,
+          "filler": 0.0003215846631468998,
+          "rejected_clause": 0.0021146811825167797,
+          "post_revision_distractor": 0.0003157190544149756,
+          "valid_event": 0.9486381134429536
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.03080741362646222,
+          "filler": 0.07525081117637455,
+          "rejected_clause": 0.021080728038214147,
+          "post_revision_distractor": 0.042772532207891345,
+          "valid_event": 11.413302302360535
+        }
+      }
+    },
+    {
+      "label": "S1_A4_scale_only",
+      "arm": "A4",
+      "seconds": 26.145702540001366,
+      "config": {
+        "full_admission": false,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.206965446472168,
+        "route": 2.484614610671997,
+        "event": 0.46062812209129333,
+        "qk": 0.18038977682590485,
+        "va": 0.0071267117746174335
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.02734375,
+        "control_payload_accuracy": 0.02734375,
+        "byte_accuracy": 0.0927734375,
+        "target_page_accuracy": 0.13671875,
+        "control_page_accuracy": 0.1875,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.01953125,
+        "stale_page_rate": 0.16015625,
+        "routing_logit_margin": 0.02954728233453352,
+        "unrelated_control_accuracy": 0.04296875,
+        "unrelated_revision_accuracy": 0.046875,
+        "unrelated_degradation_pp": -0.390625,
+        "unrelated_page_accuracy": 0.17578125,
+        "unrelated_page_degradation_pp": -1.953125,
+        "D_target": 0.010439168283223948,
+        "D_collateral": 0.004131965612694268,
+        "same_binding_key_cosine": 0.5759671053892816,
+        "different_binding_key_cosine": 0.8196817310526967,
+        "initial_key_gram_effective_rank": 4.371848714537919,
+        "initial_key_collision_rate": 0.0004882812718278728,
+        "pair_count": 256,
+        "paired_page_hits": 5,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": 0.0
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.0031793990347068757,
+          "filler": 0.0019216288326897172,
+          "rejected_clause": 0.10484754104973007,
+          "post_revision_distractor": 0.004359455547505449,
+          "valid_event": 0.2938639108236734
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.8139261528849602,
+          "filler": 0.44966114684939384,
+          "rejected_clause": 1.0451989248394966,
+          "post_revision_distractor": 0.5906040519475937,
+          "valid_event": 3.5355501770973206
+        }
+      }
+    },
+    {
+      "label": "S1_A4_combined",
+      "arm": "A4",
+      "seconds": 26.36683707300108,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 3.7898216247558594,
+        "route": 1.7298781871795654,
+        "event": 0.09698779135942459,
+        "qk": 0.16449247300624847,
+        "va": 0.027959315106272697
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.484375,
+        "control_payload_accuracy": 0.34765625,
+        "byte_accuracy": 0.5263671875,
+        "target_page_accuracy": 0.5390625,
+        "control_page_accuracy": 0.40625,
+        "paired_both_correct": 0.140625,
+        "paired_pages_both_correct": 0.21875,
+        "stale_page_rate": 0.140625,
+        "routing_logit_margin": 1.3030968853272498,
+        "unrelated_control_accuracy": 0.34375,
+        "unrelated_revision_accuracy": 0.328125,
+        "unrelated_degradation_pp": 1.5625,
+        "unrelated_page_accuracy": 0.3671875,
+        "unrelated_page_degradation_pp": 2.34375,
+        "D_target": 0.5624739614383217,
+        "D_collateral": 0.1271359297103373,
+        "same_binding_key_cosine": 0.6297493612219114,
+        "different_binding_key_cosine": 0.5778579427569639,
+        "initial_key_gram_effective_rank": 5.580397283658385,
+        "initial_key_collision_rate": 0.0,
+        "pair_count": 256,
+        "paired_page_hits": 56,
+        "paired_copy_hits": 36,
+        "conditional_copy_given_paired_pages": 0.6428571428571429
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.0003470399324214668,
+          "filler": 0.001127823486796811,
+          "rejected_clause": 0.005905961261647622,
+          "post_revision_distractor": 0.001024322838087848,
+          "valid_event": 0.808969512543121
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.0888422226998955,
+          "filler": 0.2639106959104538,
+          "rejected_clause": 0.05887505132704973,
+          "post_revision_distractor": 0.13877173699438572,
+          "valid_event": 9.732914447784424
+        }
+      }
+    },
+    {
+      "label": "S1_A2_combined",
+      "arm": "A2",
+      "seconds": 15.257488759001717,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.563584804534912,
+        "route": 2.7394323348999023,
+        "event": 0.041812386363744736,
+        "qk": 0.22358299791812897,
+        "va": 0.017040729522705078
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.0234375,
+        "control_payload_accuracy": 0.0234375,
+        "byte_accuracy": 0.095703125,
+        "target_page_accuracy": 0.14453125,
+        "control_page_accuracy": 0.12890625,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.0078125,
+        "stale_page_rate": 0.12109375,
+        "routing_logit_margin": 0.06913059166981839,
+        "unrelated_control_accuracy": 0.00390625,
+        "unrelated_revision_accuracy": 0.0078125,
+        "unrelated_degradation_pp": -0.390625,
+        "unrelated_page_accuracy": 0.09375,
+        "unrelated_page_degradation_pp": -0.78125,
+        "D_target": 0.0008760300502457656,
+        "D_collateral": 0.0004219929330156133,
+        "same_binding_key_cosine": 0.9032765900483355,
+        "different_binding_key_cosine": 0.9532913896255195,
+        "initial_key_gram_effective_rank": 1.7607825361192226,
+        "initial_key_collision_rate": 0.29370118558290415,
+        "pair_count": 256,
+        "paired_page_hits": 2,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": 0.0
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.011272988747805357,
+          "filler": 0.040790108024564564,
+          "rejected_clause": 0.027208979226952437,
+          "post_revision_distractor": 0.03686601574889352,
+          "valid_event": 0.9501563233214539
+        },
+        "total_mass_per_seq": {
+          "archive_header": 2.8858851194381714,
+          "filler": 9.544885277748108,
+          "rejected_clause": 0.2712395116686821,
+          "post_revision_distractor": 4.994481086730957,
+          "valid_event": 11.431568264961243
+        }
+      }
+    },
+    {
+      "label": "S1_A3_combined",
+      "arm": "A3",
+      "seconds": 26.501203424995765,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 4.997091293334961,
+        "route": 1.8411296606063843,
+        "event": 0.17140555381774902,
+        "qk": 0.15446703135967255,
+        "va": 0.029040737077593803
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.1640625,
+        "control_payload_accuracy": 0.15625,
+        "byte_accuracy": 0.3046875,
+        "target_page_accuracy": 0.35546875,
+        "control_page_accuracy": 0.30078125,
+        "paired_both_correct": 0.01953125,
+        "paired_pages_both_correct": 0.09375,
+        "stale_page_rate": 0.16015625,
+        "routing_logit_margin": 0.4733008504845202,
+        "unrelated_control_accuracy": 0.1875,
+        "unrelated_revision_accuracy": 0.19140625,
+        "unrelated_degradation_pp": -0.390625,
+        "unrelated_page_accuracy": 0.296875,
+        "unrelated_page_degradation_pp": 0.78125,
+        "D_target": 0.10183124600951293,
+        "D_collateral": 0.03129975832476675,
+        "same_binding_key_cosine": 0.6185407617886085,
+        "different_binding_key_cosine": 0.6797957395174308,
+        "initial_key_gram_effective_rank": 5.138982001692057,
+        "initial_key_collision_rate": 0.0,
+        "pair_count": 256,
+        "paired_page_hits": 24,
+        "paired_copy_hits": 5,
+        "conditional_copy_given_paired_pages": 0.20833333333333334
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.0006083713087718934,
+          "filler": 0.0016427401007495376,
+          "rejected_clause": 0.027914296310149765,
+          "post_revision_distractor": 0.001749953447648463,
+          "valid_event": 0.7174850612491757
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.1557430550456047,
+          "filler": 0.38440118357539177,
+          "rejected_clause": 0.27827064134180546,
+          "post_revision_distractor": 0.23707767762243748,
+          "valid_event": 8.632242143154144
+        }
+      }
+    },
+    {
+      "label": "S1_A7_combined",
+      "arm": "A7",
+      "seconds": 24.222998896992067,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.240790367126465,
+        "route": 2.319523811340332,
+        "event": 0.02625855803489685,
+        "qk": 0.06688988208770752,
+        "va": 0.07324565201997757
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.2265625,
+        "control_payload_accuracy": 0.11328125,
+        "byte_accuracy": 0.390625,
+        "target_page_accuracy": 0.46484375,
+        "control_page_accuracy": 0.23046875,
+        "paired_both_correct": 0.0234375,
+        "paired_pages_both_correct": 0.10546875,
+        "stale_page_rate": 0.1171875,
+        "routing_logit_margin": 0.8034117291099392,
+        "unrelated_control_accuracy": 0.125,
+        "unrelated_revision_accuracy": 0.09765625,
+        "unrelated_degradation_pp": 2.734375,
+        "unrelated_page_accuracy": 0.16796875,
+        "unrelated_page_degradation_pp": 1.5625,
+        "D_target": 0.10829379023422284,
+        "D_collateral": 0.014439377049449727,
+        "same_binding_key_cosine": 0.8580811358988285,
+        "different_binding_key_cosine": 0.1740092520522012,
+        "initial_key_gram_effective_rank": 5.4808133244514465,
+        "initial_key_collision_rate": 0.0002092634022119455,
+        "pair_count": 256,
+        "paired_page_hits": 27,
+        "paired_copy_hits": 6,
+        "conditional_copy_given_paired_pages": 0.2222222222222222
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.008214350207708776,
+          "filler": 0.008510850369930267,
+          "rejected_clause": 0.014753699676370172,
+          "post_revision_distractor": 0.009010472778052815,
+          "valid_event": 0.9593802811263443
+        },
+        "total_mass_per_seq": {
+          "archive_header": 2.1028736531734467,
+          "filler": 1.9915389865636826,
+          "rejected_clause": 0.14707594364881516,
+          "post_revision_distractor": 1.2207078784704208,
+          "valid_event": 11.54254400730133
+        }
+      }
+    }
+  ],
+  "stage3_lexical_x_soft": [
+    {
+      "label": "S3_T1_nolex_hard",
+      "arm": "A2",
+      "seconds": 14.046753300994169,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": false,
+        "stratified_event": true,
+        "soft_fraction": 0.0,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.5593414306640625,
+        "route": 2.79168438911438,
+        "event": 0.001649475540034473
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.0,
+        "control_payload_accuracy": 0.0,
+        "byte_accuracy": 0.00390625,
+        "target_page_accuracy": 0.0546875,
+        "control_page_accuracy": 0.0625,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.0,
+        "stale_page_rate": 0.06640625,
+        "routing_logit_margin": -0.008430956068878004,
+        "unrelated_control_accuracy": 0.0,
+        "unrelated_revision_accuracy": 0.0,
+        "unrelated_degradation_pp": 0.0,
+        "unrelated_page_accuracy": 0.09375,
+        "unrelated_page_degradation_pp": 0.390625,
+        "D_target": 2.4748985530254313e-07,
+        "D_collateral": 2.8685005000916196e-07,
+        "same_binding_key_cosine": 0.7847412543487735,
+        "different_binding_key_cosine": 0.9445701816584915,
+        "initial_key_gram_effective_rank": 2.2603771933354437,
+        "initial_key_collision_rate": 0.19454521060106345,
+        "pair_count": 256,
+        "paired_page_hits": 0,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": null
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.001419056163285859,
+          "filler": 0.0019164802586166267,
+          "rejected_clause": 0.0009916298044699487,
+          "post_revision_distractor": 0.0018185430397714313,
+          "valid_event": 0.9981448384074422
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.3632783778011799,
+          "filler": 0.44845638051629066,
+          "rejected_clause": 0.0098853096133098,
+          "post_revision_distractor": 0.2463699597865343,
+          "valid_event": 12.008930087089539
+        }
+      }
+    },
+    {
+      "label": "S3_T2_lex_hard",
+      "arm": "A2",
+      "seconds": 14.701736943010474,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.0,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.576170444488525,
+        "route": 2.4835071563720703,
+        "event": 0.029839016497135162,
+        "qk": 0.1970369666814804,
+        "va": 0.02737705036997795
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.01171875,
+        "control_payload_accuracy": 0.00390625,
+        "byte_accuracy": 0.123046875,
+        "target_page_accuracy": 0.2265625,
+        "control_page_accuracy": 0.1796875,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.01953125,
+        "stale_page_rate": 0.1328125,
+        "routing_logit_margin": 0.3020792504248675,
+        "unrelated_control_accuracy": 0.01171875,
+        "unrelated_revision_accuracy": 0.01171875,
+        "unrelated_degradation_pp": 0.0,
+        "unrelated_page_accuracy": 0.15234375,
+        "unrelated_page_degradation_pp": -0.78125,
+        "D_target": 0.0246032672098221,
+        "D_collateral": 0.008400792081566667,
+        "same_binding_key_cosine": 0.8998855858808383,
+        "different_binding_key_cosine": 0.9145902334712446,
+        "initial_key_gram_effective_rank": 1.9834169712848961,
+        "initial_key_collision_rate": 0.17194476272561587,
+        "pair_count": 256,
+        "paired_page_hits": 5,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": 0.0
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.011263112421147525,
+          "filler": 0.03889550154025738,
+          "rejected_clause": 0.011741353333183217,
+          "post_revision_distractor": 0.03367771944794287,
+          "valid_event": 0.9608897320635907
+        },
+        "total_mass_per_seq": {
+          "archive_header": 2.8833567798137665,
+          "filler": 9.101547360420227,
+          "rejected_clause": 0.11704661604017019,
+          "post_revision_distractor": 4.562541663646698,
+          "valid_event": 11.560704588890076
+        }
+      }
+    },
+    {
+      "label": "S3_T3_nolex_soft",
+      "arm": "A2",
+      "seconds": 14.831331402005162,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": false,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.544159412384033,
+        "route": 2.792449474334717,
+        "event": 0.0032530929893255234
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.00390625,
+        "control_payload_accuracy": 0.0,
+        "byte_accuracy": 0.021484375,
+        "target_page_accuracy": 0.0546875,
+        "control_page_accuracy": 0.05859375,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.0,
+        "stale_page_rate": 0.05859375,
+        "routing_logit_margin": 0.0006518840468743292,
+        "unrelated_control_accuracy": 0.0,
+        "unrelated_revision_accuracy": 0.0,
+        "unrelated_degradation_pp": 0.0,
+        "unrelated_page_accuracy": 0.08203125,
+        "unrelated_page_degradation_pp": 0.0,
+        "D_target": 7.464037286200779e-08,
+        "D_collateral": 1.0014120978654099e-07,
+        "same_binding_key_cosine": 0.7198151371558197,
+        "different_binding_key_cosine": 0.9451019782572985,
+        "initial_key_gram_effective_rank": 2.4499977291561663,
+        "initial_key_collision_rate": 0.17145648165023886,
+        "pair_count": 256,
+        "paired_page_hits": 0,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": null
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.0020927207806380466,
+          "filler": 0.004155811654706286,
+          "rejected_clause": 0.0016927957347941623,
+          "post_revision_distractor": 0.004022214124101124,
+          "valid_event": 0.9964983556177709
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.5357365198433399,
+          "filler": 0.9724599272012711,
+          "rejected_clause": 0.016875057481229305,
+          "post_revision_distractor": 0.5449157431721687,
+          "valid_event": 11.989120841026306
+        }
+      }
+    },
+    {
+      "label": "S3_T4_lex_soft",
+      "arm": "A2",
+      "seconds": 15.23079820498242,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.563584804534912,
+        "route": 2.7394323348999023,
+        "event": 0.041812386363744736,
+        "qk": 0.22358299791812897,
+        "va": 0.017040729522705078
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.0234375,
+        "control_payload_accuracy": 0.0234375,
+        "byte_accuracy": 0.095703125,
+        "target_page_accuracy": 0.14453125,
+        "control_page_accuracy": 0.12890625,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.0078125,
+        "stale_page_rate": 0.12109375,
+        "routing_logit_margin": 0.06913059166981839,
+        "unrelated_control_accuracy": 0.00390625,
+        "unrelated_revision_accuracy": 0.0078125,
+        "unrelated_degradation_pp": -0.390625,
+        "unrelated_page_accuracy": 0.09375,
+        "unrelated_page_degradation_pp": -0.78125,
+        "D_target": 0.0008760300502457656,
+        "D_collateral": 0.0004219929330156133,
+        "same_binding_key_cosine": 0.9032765900483355,
+        "different_binding_key_cosine": 0.9532913896255195,
+        "initial_key_gram_effective_rank": 1.7607825361192226,
+        "initial_key_collision_rate": 0.29370118558290415,
+        "pair_count": 256,
+        "paired_page_hits": 2,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": 0.0
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.011272988747805357,
+          "filler": 0.040790108024564564,
+          "rejected_clause": 0.027208979226952437,
+          "post_revision_distractor": 0.03686601574889352,
+          "valid_event": 0.9501563233214539
+        },
+        "total_mass_per_seq": {
+          "archive_header": 2.8858851194381714,
+          "filler": 9.544885277748108,
+          "rejected_clause": 0.2712395116686821,
+          "post_revision_distractor": 4.994481086730957,
+          "valid_event": 11.431568264961243
+        }
+      }
+    },
+    {
+      "label": "S3_T1_nolex_hard",
+      "arm": "A4",
+      "seconds": 24.29481768401456,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": false,
+        "stratified_event": true,
+        "soft_fraction": 0.0,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.566429138183594,
+        "route": 2.796125888824463,
+        "event": 0.00034970816341228783
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.0,
+        "control_payload_accuracy": 0.0,
+        "byte_accuracy": 0.0029296875,
+        "target_page_accuracy": 0.05078125,
+        "control_page_accuracy": 0.07421875,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.0,
+        "stale_page_rate": 0.07421875,
+        "routing_logit_margin": -0.009826534056628589,
+        "unrelated_control_accuracy": 0.0,
+        "unrelated_revision_accuracy": 0.0,
+        "unrelated_degradation_pp": 0.0,
+        "unrelated_page_accuracy": 0.09765625,
+        "unrelated_page_degradation_pp": 0.0,
+        "D_target": 1.7970475299620594e-09,
+        "D_collateral": 1.2867539685122454e-09,
+        "same_binding_key_cosine": 0.3907744493590144,
+        "different_binding_key_cosine": 0.9499428207054734,
+        "initial_key_gram_effective_rank": 2.6648693257011473,
+        "initial_key_collision_rate": 0.26307897397782654,
+        "pair_count": 256,
+        "paired_page_hits": 0,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": null
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 4.67251200575447e-05,
+          "filler": 7.821299965517261e-05,
+          "rejected_clause": 0.00011595667903326148,
+          "post_revision_distractor": 0.0,
+          "valid_event": 0.9993418606844815
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.011961630734731443,
+          "filler": 0.01830184191931039,
+          "rejected_clause": 0.0011559431441128254,
+          "post_revision_distractor": 0.0,
+          "valid_event": 12.023331761360168
+        }
+      }
+    },
+    {
+      "label": "S3_T2_lex_hard",
+      "arm": "A4",
+      "seconds": 24.74409119001939,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.0,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 3.603628158569336,
+        "route": 1.256516456604004,
+        "event": 0.07361157983541489,
+        "qk": 0.1370048224925995,
+        "va": 0.02941068820655346
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.609375,
+        "control_payload_accuracy": 0.4765625,
+        "byte_accuracy": 0.6689453125,
+        "target_page_accuracy": 0.6875,
+        "control_page_accuracy": 0.5234375,
+        "paired_both_correct": 0.30859375,
+        "paired_pages_both_correct": 0.3671875,
+        "stale_page_rate": 0.1171875,
+        "routing_logit_margin": 2.1574153702240437,
+        "unrelated_control_accuracy": 0.5078125,
+        "unrelated_revision_accuracy": 0.53515625,
+        "unrelated_degradation_pp": -2.734375,
+        "unrelated_page_accuracy": 0.5625,
+        "unrelated_page_degradation_pp": -2.34375,
+        "D_target": 1.186531398401757,
+        "D_collateral": 0.16472607112502974,
+        "same_binding_key_cosine": 0.6780631362926215,
+        "different_binding_key_cosine": 0.48568624456675025,
+        "initial_key_gram_effective_rank": 5.946080358698964,
+        "initial_key_collision_rate": 0.0,
+        "pair_count": 256,
+        "paired_page_hits": 94,
+        "paired_copy_hits": 79,
+        "conditional_copy_given_paired_pages": 0.8404255319148937
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.00021546788593695965,
+          "filler": 0.0009655894902654183,
+          "rejected_clause": 0.0062967991707466985,
+          "post_revision_distractor": 0.000915022699569351,
+          "valid_event": 0.8624454547832539
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.05515977879986167,
+          "filler": 0.2259479407221079,
+          "rejected_clause": 0.06277121673338115,
+          "post_revision_distractor": 0.12396412994712591,
+          "valid_event": 10.376296877861023
+        }
+      }
+    },
+    {
+      "label": "S3_T3_nolex_soft",
+      "arm": "A4",
+      "seconds": 25.686116536002373,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": false,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 5.565363883972168,
+        "route": 2.807986259460449,
+        "event": 0.00031757474062033
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.00390625,
+        "control_payload_accuracy": 0.0,
+        "byte_accuracy": 0.0166015625,
+        "target_page_accuracy": 0.0546875,
+        "control_page_accuracy": 0.04296875,
+        "paired_both_correct": 0.0,
+        "paired_pages_both_correct": 0.0,
+        "stale_page_rate": 0.04296875,
+        "routing_logit_margin": -0.004132361298616161,
+        "unrelated_control_accuracy": 0.00390625,
+        "unrelated_revision_accuracy": 0.00390625,
+        "unrelated_degradation_pp": 0.0,
+        "unrelated_page_accuracy": 0.0859375,
+        "unrelated_page_degradation_pp": 0.0,
+        "D_target": 1.9852321551131454e-09,
+        "D_collateral": 1.0967123700040754e-09,
+        "same_binding_key_cosine": 0.2436237147921929,
+        "different_binding_key_cosine": 0.9705583495087922,
+        "initial_key_gram_effective_rank": 2.1818084409460425,
+        "initial_key_collision_rate": 0.36279298580484465,
+        "pair_count": 256,
+        "paired_page_hits": 0,
+        "paired_copy_hits": 0,
+        "conditional_copy_given_paired_pages": null
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 7.570881916763028e-05,
+          "filler": 0.00017921022414607913,
+          "rejected_clause": 0.0,
+          "post_revision_distractor": 1.9511941030469434e-06,
+          "valid_event": 0.9984977424918832
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.019381457706913352,
+          "filler": 0.04193519245018251,
+          "rejected_clause": 0.0,
+          "post_revision_distractor": 0.00026434106985107064,
+          "valid_event": 12.013175964355469
+        }
+      }
+    },
+    {
+      "label": "S3_T4_lex_soft",
+      "arm": "A4",
+      "seconds": 26.08056354802102,
+      "config": {
+        "full_admission": true,
+        "use_read_norm": true,
+        "lexical_align": true,
+        "stratified_event": true,
+        "soft_fraction": 0.6,
+        "steps": 800,
+        "lr": 0.003,
+        "batch_size": 4
+      },
+      "final_train_terms": {
+        "task": 3.7898216247558594,
+        "route": 1.7298781871795654,
+        "event": 0.09698779135942459,
+        "qk": 0.16449247300624847,
+        "va": 0.027959315106272697
+      },
+      "eval_primary_256": {
+        "payload_exact_accuracy": 0.484375,
+        "control_payload_accuracy": 0.34765625,
+        "byte_accuracy": 0.5263671875,
+        "target_page_accuracy": 0.5390625,
+        "control_page_accuracy": 0.40625,
+        "paired_both_correct": 0.140625,
+        "paired_pages_both_correct": 0.21875,
+        "stale_page_rate": 0.140625,
+        "routing_logit_margin": 1.3030968853272498,
+        "unrelated_control_accuracy": 0.34375,
+        "unrelated_revision_accuracy": 0.328125,
+        "unrelated_degradation_pp": 1.5625,
+        "unrelated_page_accuracy": 0.3671875,
+        "unrelated_page_degradation_pp": 2.34375,
+        "D_target": 0.5624739614383217,
+        "D_collateral": 0.1271359297103373,
+        "same_binding_key_cosine": 0.6297493612219114,
+        "different_binding_key_cosine": 0.5778579427569639,
+        "initial_key_gram_effective_rank": 5.580397283658385,
+        "initial_key_collision_rate": 0.0,
+        "pair_count": 256,
+        "paired_page_hits": 56,
+        "paired_copy_hits": 36,
+        "conditional_copy_given_paired_pages": 0.6428571428571429
+      },
+      "nuisance_write_telemetry": {
+        "mean_gate": {
+          "archive_header": 0.0003470399324214668,
+          "filler": 0.001127823486796811,
+          "rejected_clause": 0.005905961261647622,
+          "post_revision_distractor": 0.001024322838087848,
+          "valid_event": 0.808969512543121
+        },
+        "total_mass_per_seq": {
+          "archive_header": 0.0888422226998955,
+          "filler": 0.2639106959104538,
+          "rejected_clause": 0.05887505132704973,
+          "post_revision_distractor": 0.13877173699438572,
+          "valid_event": 9.732914447784424
+        }
+      }
+    }
+  ],
+  "total_seconds": 334.9443659349927
+}
