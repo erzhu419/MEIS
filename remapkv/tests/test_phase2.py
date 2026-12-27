@@ -410,6 +410,19 @@ def _small_model(arm, **kwargs):
                        local_window=24, local_probe=True, **kwargs).eval()
 
 
+@pytest.mark.parametrize("arm", ARMS)
+def test_local_probe_does_not_change_any_other_initial_weight(arm):
+    def initialize(probe):
+        torch.random.default_generator.manual_seed(0)
+        return Phase2Model(arm, local_probe=probe, use_read_norm=False).state_dict()
+
+    standard, tagged = initialize(False), initialize(True)
+    assert tagged.keys() == standard.keys() | {"local_head.weight", "local_head.bias"}
+    for name, tensor in standard.items():
+        assert tensor.shape == tagged[name].shape and tensor.dtype == tagged[name].dtype
+        assert torch.equal(tensor.view(torch.uint8), tagged[name].view(torch.uint8)), name
+
+
 def test_all_6_arms_forward_backward_and_parity():
     assert set(ARMS) == {"A0", "A1", *SERIAL}
     tokens = torch.randint(512, (2, 128))
@@ -496,16 +509,20 @@ def test_all_recurrent_arms_can_disable_per_head_read_normalization(arm):
     assert not torch.equal(linear, normalized)
 
 
+@pytest.mark.parametrize("local_probe", [False, True])
 @torch.no_grad()
-def test_standalone_reader_transfers_only_shared_parameters_and_preserves_routing():
-    reader = StandaloneCopyReader(32, 2, 64, 24, 16)
+def test_standalone_reader_transfers_only_shared_parameters_and_preserves_routing(local_probe):
+    reader = StandaloneCopyReader(32, 2, 64, 24, 16, local_probe=local_probe)
     whitelist = {"embedding", "second_norm", "reader", "second_ffn", "final", "payload"}
+    if local_probe:
+        whitelist.add("local_head")
     state = shared_reader_state_dict(reader)
     assert set(dict(reader.named_children())) == whitelist
     assert state.keys() == reader.state_dict().keys()
     digest = shared_reader_sha256(state)
     assert len(digest) == 64 and digest == shared_reader_sha256(dict(reversed(state.items())))
-    batch = generate_batch(1, seq_len=512, seed=177)
+    batch = generate_batch(1, seq_len=512, seed=177,
+                           regime="residual_contention" if local_probe else "standard_revision")
     tokens = batch.tokens[:1].repeat(2, 1)
     tokens[1, :256].view(-1, 16)[:, 4:8] ^= 255
     copy = torch.cat((tokens[:, :16], tokens[:, -4:]), dim=1)
@@ -524,7 +541,11 @@ def test_standalone_reader_transfers_only_shared_parameters_and_preserves_routin
         assert load_shared_reader_state_dict(model, state) == digest
         loaded = model.state_dict()
         assert all(torch.equal(loaded[k], v) for k, v in {**private, **state}.items())
-        assert shared_reader_sha256(shared_reader_state_dict(model)) == digest
+        # A C1 state leaves the target's private local classifier untouched.
+        exported = shared_reader_state_dict(model)
+        assert shared_reader_sha256({k: exported[k] for k in state}) == digest
+        if local_probe:
+            assert shared_reader_sha256(exported) == digest
         result = model(tokens, batch.query_positions)
         assert torch.equal(*result.addresses) and torch.equal(*result.route_logits)
         assert not torch.equal(*result.payload_logits)
@@ -532,9 +553,51 @@ def test_standalone_reader_transfers_only_shared_parameters_and_preserves_routin
         load_shared_reader_state_dict(model, {**state, "first_norm.weight": model.first_norm.weight})
     with pytest.raises(ValueError):
         load_shared_reader_state_dict(model, {k: v for k, v in state.items() if k != "final.weight"})
+    if local_probe:
+        for name in ("local_head.weight", "local_head.bias"):
+            assert shared_reader_sha256({**state, name: state[name] + 1}) != digest
+            with pytest.raises(ValueError):
+                load_shared_reader_state_dict(model, {k: v for k, v in state.items() if k != name})
     state["final.weight"].add_(1)
     assert shared_reader_sha256(state) != digest
     assert shared_reader_sha256(shared_reader_state_dict(reader)) == digest
+
+
+@torch.no_grad()
+def test_joint_local_reader_matches_a4_without_first_block_updates():
+    batch = generate_batch(2, seq_len=4096, seed=85, regime="residual_contention")
+    suffix, archive = batch.tokens[:, -128:], batch.tokens[:, :16]
+    positions = torch.tensor([127])
+    reader = StandaloneCopyReader(32, 2, 64, local_probe=True)
+    logits, attention = reader.forward_local(suffix, positions, archive=archive, return_attention=True)
+    assert logits.shape == (4, 1, 64) and attention.shape == (4, 1, 2, 128)
+    torch.testing.assert_close(attention.sum(-1), torch.ones(4, 1, 2))
+    perturbed = reader.forward_local(suffix, positions, archive=archive, perturbation_scale=1.)
+    assert not torch.equal(logits, perturbed)
+
+    # With the residual FFN and memory updates zeroed, A4 has exactly the
+    # standalone input to local RoPE, the remote reader and the fusion path.
+    model = Phase2Model("A4", d_model=32, n_heads=2, ffn_hidden=64, local_probe=True)
+    load_shared_reader_state_dict(model, shared_reader_state_dict(reader))
+    model.memory.out.weight.zero_()
+    model.first_ffn.net[-1].weight.zero_()
+    model.first_ffn.net[-1].bias.zero_()
+    full = model(torch.cat((archive, suffix), 1), positions + 16, num_pages=1)
+    torch.testing.assert_close(logits, full.local_logits)
+
+
+def test_joint_examples_use_unmodified_suffixes_and_cover_all_lags():
+    count, seed = 256, 212344
+    suffix, page, labels = experiment._local_examples(count, seed, "cpu")
+    for i, length in enumerate((512, 768)):
+        batch = generate_batch(count, seq_len=length, regime="residual_contention", seed=seed + i)
+        rows = slice(i * count, (i + 1) * count)
+        assert torch.equal(suffix[rows], batch.tokens[::2, -128:])
+        assert torch.equal(page[rows], batch.tokens[::2, :16])
+        assert torch.equal(labels[rows], batch.local_values[::2])
+    lag = 127 - (suffix == LOCAL_TAG_OPEN).nonzero()[:, 1]
+    assert lag[:count].unique().tolist() == list(range(32, 40))
+    assert lag.unique().tolist() == list(range(32, 65))
 
 
 @pytest.mark.parametrize("arm", ARMS)
@@ -756,6 +819,29 @@ def test_evaluation_reports_active_inputs_and_distinct_probe_effects():
     assert asymmetric["swap_address_correction"]["vs_state_route_l2_diff"] > 0
 
 
+@torch.no_grad()
+def test_interchange_measures_post_fusion_local_distributions_in_nats():
+    batch = generate_batch(2, seq_len=512, seed=15, regime="residual_contention")
+    outputs = _small_model("A4").interventions(batch.tokens, batch.fork, batch.query_positions)
+    base, swapped = outputs["base"], outputs["swap_recurrent_state"]
+    assert torch.equal(base.local_output, swapped.local_output)
+    # Set known post-fusion predictions while holding pre-fusion outputs fixed.
+    before = 2. * F.one_hot(batch.local_values, 64)
+    after = 4. * F.one_hot(batch.local_values ^ torch.tensor([1, 0, 0, 1]), 64)
+    base = base._replace(local_logits=before[:, None])
+    swapped = swapped._replace(local_logits=after[:, None])
+    effects = experiment._interchange(base, swapped, batch)
+    expected = F.kl_div(after.double().log_softmax(-1), before.double().softmax(-1),
+                        reduction="none").sum(-1)
+    torch.testing.assert_close(effects["local_kl_swap"], expected)
+    for key in ("local_kl_swap", "local_flip_rate", "local_accuracy_post_swap"):
+        assert effects[key].isfinite().all() and (effects[key] >= 0).all()
+    assert effects["local_flip_rate"].tolist() == [True, False, False, True]
+    assert effects["local_accuracy_post_swap"].tolist() == [False, True, True, False]
+    inactive = experiment._interchange(base, base, batch)
+    assert not inactive["local_kl_swap"].any() and not inactive["local_flip_rate"].any()
+
+
 @pytest.mark.parametrize("arm", ["A0", "A1", "A4"])
 @torch.no_grad()
 def test_distant_fork_cannot_reach_raw_local_kv(arm):
@@ -798,10 +884,64 @@ def test_phase2_identical_loss_fairness(regime):
             torch.testing.assert_close(supervised, basic)
 
 
+def test_matched_local_loss_weight_and_classifier_gradients():
+    batch = generate_batch(2, seq_len=512, seed=31, regime="residual_contention")
+    model = _small_model("A4")
+    out = model(batch.tokens, batch.query_positions)
+    standard = loss_terms(out._replace(local_logits=None), batch)
+    zero = loss_terms(out, batch, local_loss_weight=0.)
+    one = loss_terms(out, batch, local_loss_weight=1.)
+    torch.testing.assert_close(zero, standard, rtol=0, atol=0)
+    torch.testing.assert_close(one, loss_terms(out, batch), rtol=0, atol=0)
+    quarter = loss_terms(out, batch, local_loss_weight=.25)
+    local = F.cross_entropy(out.local_logits[:, 0], batch.local_values)
+    torch.testing.assert_close(quarter, {**standard, "task": standard["task"] + .25 * local})
+    # Materialize zero for disconnected gradients when the local CE is absent.
+    params = tuple(model.local_head.parameters())
+    disabled = torch.autograd.grad(zero["task"], params, materialize_grads=True, retain_graph=True)
+    enabled = torch.autograd.grad(one["task"], params)
+    assert all(grad.abs().max().item() == 0. for grad in disabled)
+    assert all(grad.isfinite().all() and grad.norm() > 0 for grad in enabled)
+
+
+@pytest.mark.parametrize("calibrate", [False, True])
+def test_only_joint_warmup_protects_local_reader_learning_rate(calibrate, monkeypatch):
+    flags = ["--smoke", "--steps", "1", "--seq-len", "512", "--device", "cpu",
+             "--regime", "residual_contention", "--reader-warmup", "--reader-lr-scale", ".15",
+             "--local-loss-weight", "0"]
+    args = experiment.parse_args(flags + (["--calibrate-local"] if calibrate else []))
+    assert args.calibrate_local == calibrate and args.local_loss_weight == 0.
+    model = _small_model("A4")
+    initial = model.local_head.weight.detach().clone()
+    adamw = torch.optim.AdamW
+    rates = {}
+
+    def observe_optimizer(*args, **kwargs):
+        optimizer = adamw(*args, **kwargs)
+        for group in optimizer.param_groups:
+            rates.update(dict.fromkeys(group["params"], group["lr"]))
+        return optimizer
+
+    monkeypatch.setattr(torch.optim, "AdamW", observe_optimizer)
+    experiment.train(model, args, args.regime, 100_000_000)
+    assert torch.equal(model.local_head.weight, initial)
+    slow = args.lr * args.reader_lr_scale
+    assert rates[model.reader.role] == slow and rates[model.memory.out.weight] == args.lr
+    for module in (model.reader.local, model.local_head):
+        assert all(rates[p] == (slow if calibrate else args.lr) for p in module.parameters())
+
+
 def test_path_c_cli_defaults_and_factorial_controls():
     flags = ["--smoke", "--device", "cpu"]
     defaults = experiment.parse_args(flags)
     assert defaults.full_admission and defaults.use_read_norm and not defaults.reader_warmup
+    assert not defaults.calibrate_local and defaults.local_loss_weight == 1.
+    joint = experiment.parse_args(["--standalone-joint-check", "--device", "cpu"])
+    assert joint.seeds == [0] and joint.eval_pairs == 256 and joint.seq_len == 4096
+    assert joint.reader_warmup and joint.calibrate_local and joint.regime == "residual_contention"
+    for invalid in ("-0.01", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            experiment.parse_args([*flags, "--local-loss-weight", invalid])
     assert defaults.lambda_a == 1. and defaults.soft_fraction == 0.
     assert not defaults.lexical_align and not defaults.stratified_event
     check = experiment.parse_args(["--standalone-reader-check", "--device", "cpu"])
@@ -818,6 +958,123 @@ def test_path_c_cli_defaults_and_factorial_controls():
     for invalid in ("-0.01", "1.01", "nan"):
         with pytest.raises(SystemExit):
             experiment.parse_args([*flags, "--soft-fraction", invalid])
+
+
+def test_stage4b_settings_and_interactions():
+    from remapkv.stage4b_canary import _interactions, _settings
+
+    zero, one, original = map(_settings, ("matched_eta0", "matched_eta1", "original_standard"))
+    for args in (zero, one, original):
+        assert args.arms == ("A0", *SERIAL)
+        assert (args.seed, args.seq_len, args.steps, args.batch_size) == (0, 4096, 2000, 4)
+        assert (args.dev_pairs, args.eval_pairs, args.stress_pairs) == (512, 1024, 64)
+        assert args.full_admission and not args.use_read_norm and args.num_local_prefix_blocks == 0
+        assert args.reader_warmup and (args.lr, args.reader_lr_scale) == (.003, .15)
+        assert args.aux_supervision == "path_c" and args.soft_fraction == 0.
+        assert args.lexical_align and args.stratified_event
+        assert (args.lambda_r, args.lambda_e, args.lambda_a) == (1., 2., 1.)
+    assert original.regime == "standard_revision" and not original.local_probe
+    assert not original.calibrate_local
+    for eta, matched in enumerate((zero, one)):
+        assert matched.regime == "residual_contention" and matched.local_probe
+        assert matched.calibrate_local and matched.local_loss_weight == eta
+    scores = {
+        "matched_eta0": {"A2": .2, "A3": .5, "A4": .4, "A7": .3},
+        "matched_eta1": {"A2": .6, "A3": .4, "A4": .6, "A7": .5},
+    }
+    assert _interactions(scores) == pytest.approx({"A2": -.2, "A3": .3, "A7": 0.})
+
+
+def test_stage4b_matched_training_replays_tagged_inputs_across_dev_evaluations():
+    from remapkv.stage4b_canary import DEV_SEED, TRAIN_SEED, _settings
+
+    initial = _small_model("A4", use_read_norm=False).state_dict()
+    trials = []
+    for condition in ("matched_eta0", "matched_eta1"):
+        args = _settings(condition, "cpu")
+        args.seq_len, args.steps = 512, 2
+        model = _small_model("A4", use_read_norm=False)
+        model.load_state_dict(initial)
+        inputs, checkpoints = [], []
+
+        def observe(module, args):
+            if module.training:
+                inputs.append(args[0].clone())
+
+        def dev(step, current):
+            assert current.training
+            stats, _ = experiment.evaluate(current, args, args.regime, DEV_SEED, 1, stage4b=True)
+            assert math.isfinite(stats["route_ce"])
+            checkpoints.append(step)
+
+        with model.register_forward_pre_hook(observe):
+            experiment.train(model, args, args.regime, TRAIN_SEED, on_step=dev)
+        assert checkpoints == [1, 2] and len(inputs) == 2 and model.training
+        assert all((tokens == LOCAL_TAG_OPEN).any(-1).all() for tokens in inputs)
+        assert torch.equal(model.local_head.weight, initial["local_head.weight"]) == (
+            args.local_loss_weight == 0.)
+        trials.append(inputs)
+    assert all(torch.equal(a, b) for a, b in zip(*trials))
+
+
+def test_joint_check_rejects_failed_calibration(monkeypatch):
+    def failed(*args, **kwargs):
+        return {}, {"passed": False}
+
+    monkeypatch.setattr(experiment, "standalone_joint_reader_warmup", failed)
+    with pytest.raises(SystemExit, match="Stage C1B"):
+        experiment._checked_reader("cpu", 0, calibrate_local=True)
+
+
+def test_stage4b_plateau_requires_both_final_intervals():
+    from remapkv.stage4b_canary import _plateau
+
+    panel = [{"step": step, "paired_both_correct": y, "route_ce": ce}
+             for step, y, ce in ((500, .05, 3.), (1000, .25, 2.), (1500, .60, 1.02),
+                                 (1750, .61, 1.), (2000, .60, .96))]
+    assert _plateau(panel)["passed"]
+    for index, key, value in ((2, "paired_both_correct", .64), (4, "paired_both_correct", .58),
+                              (2, "route_ce", .94), (4, "route_ce", 1.06)):
+        changed = [row.copy() for row in panel]
+        changed[index][key] = value
+        assert not _plateau(changed)["passed"]
+
+
+@torch.no_grad()
+def test_stage4b_final_evaluation_keeps_pair_order_and_nuisance_mass():
+    from remapkv.stage4b_canary import FINAL_SEED, _final_evaluation, _settings
+
+    args = _settings("matched_eta0", "cpu")
+    args.seq_len, args.eval_batch_size, args.eval_pairs = 512, 2, 3
+    model = Phase2Model("A4", local_probe=True, use_read_norm=False).eval()
+    # Make the last, partial minibatch distinguishable from the first.
+    last = generate_batch(1, seq_len=512, regime=args.regime, seed=FINAL_SEED + 2)
+    model.local_head.bias[last.local_values[0]] = 100.
+    primary, effects, mass = _final_evaluation(model, args)
+    expected = []
+    for start, count in ((0, 2), (2, 1)):
+        batch = generate_batch(count, seq_len=512, regime=args.regime, seed=FINAL_SEED + start)
+        out = model(batch.tokens, batch.query_positions)
+        row = _metrics(out, batch)
+        row["route_ce"] = F.cross_entropy(out.route_logits.flatten(0, 1),
+                                           batch.gold_pages.flatten(), reduction="none")
+        expected.append(row)
+    for name, metric in (("paired_page_hit", "paired_pages_both_correct"),
+                         ("paired_copy_exact", "paired_both_correct"),
+                         ("local_rev_hit", "local_probe_accuracy"),
+                         ("local_ctrl_hit", "local_control_accuracy")):
+        assert primary[name] == torch.cat([row[metric] for row in expected]).tolist()
+        assert all(isinstance(hit, bool) for hit in primary[name])
+    assert primary["local_rev_hit"] == [False, False, True]
+    assert primary["route_ce"] == pytest.approx(experiment._aggregate(expected)["route_ce"])
+    assert set(effects) == {"swap_post_fork_kv", "swap_recurrent_state", "swap_address_correction"}
+    for effect in effects.values():
+        for key in ("local_kl_swap", "local_flip_rate", "local_accuracy_post_swap"):
+            values = torch.tensor(effect["per_pair"][key], dtype=torch.float64)
+            assert values.shape == (3, 2) and values.isfinite().all()
+            assert effect[key] == pytest.approx(values.mean().item())
+    assert mass["nuisance_total"] == mass["archive_header"] + mass["filler"] + mass["rejected_clause"]
+    json.dumps([primary, effects, mass], allow_nan=False)
 
 
 @pytest.mark.parametrize("length", [512, 4096, 16384])
@@ -1453,6 +1710,7 @@ def test_gate2_load_prior_checks_new_protocol_fields_and_supports_legacy_default
     args = experiment.parse_args(["--confirm", "--seq-len", "16384", "--prior-4k", "prior.json",
                                   "--device", "cpu", "--regime", "standard_revision"])
     fields = dict(full_admission=False, use_read_norm=False, reader_warmup=True,
+                  local_loss_weight=0., calibrate_local=True,
                   lambda_a=.25, lexical_align=True, stratified_event=True, soft_fraction=.4)
     legacy = {k: v for k, v in vars(args).items() if k not in fields}
     prior = {"run_type": "confirmation", "regime": args.regime, "hardware": "cpu",

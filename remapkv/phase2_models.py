@@ -20,7 +20,10 @@ from .core import (
     deadzone_gate, gram_support_cholesky, guarded_directional_innovation,
     mode_w_chunk_wy, signed_norm,
 )
-from .phase2_benchmark import BYTE_START, PAD
+from .phase2_benchmark import (
+    ALIAS_START, BYTE_START, FILLER_START, ID_START, PAD, PAGE_SIZE, REC_OPEN, REC_SEP,
+    REL_START, VOCAB_SIZE,
+)
 
 
 ARMS = {
@@ -338,7 +341,7 @@ class LocalRoPE(nn.Module):
         k, v = self.kv(x).chunk(2, -1)
         return self._rotate(self._split(k), positions), self._split(v)
 
-    def _windows(self, q, positions, kv, cut=None):
+    def _windows(self, q, positions, kv, cut=None, *, return_attention=False):
         index = positions[:, None] - torch.arange(self.window-1, -1, -1, device=q.device)
         safe = index.clamp_min(0)
         k, v = (bank[:, :, safe] for bank in kv)
@@ -349,10 +352,16 @@ class LocalRoPE(nn.Module):
             k, v = (torch.where(mask[:, None, :, :, None], _donor(t), t) for t in (k, v))
         score = (q.unsqueeze(-2) @ k.mT) / math.sqrt(self.dim)
         weight = score.squeeze(-2).masked_fill(index < 0, -torch.inf).softmax(-1)
-        return (weight.unsqueeze(-2) @ v).squeeze(-2)
+        output = (weight.unsqueeze(-2) @ v).squeeze(-2)
+        return (output, weight.transpose(1, 2)) if return_attention else output
 
-    def forward(self, x, positions, kv, *, full=False, decode=False):
+    def forward(self, x, positions, kv, *, full=False, decode=False, return_attention=False):
         q = self._rotate(self._split(self.query(x)), positions)
+        if return_attention:
+            if full or decode or isinstance(kv, HistoricalKV):
+                raise ValueError("Local attention weights require selected, unswapped query rows")
+            y, weights = self._windows(q, positions, kv, return_attention=True)
+            return y.transpose(1, 2).flatten(-2), weights
         if isinstance(kv, HistoricalKV):
             parts = [self._windows(z, p, kv.host, kv.cut)
                      for z, p in zip(q.split(128, 2), positions.split(128))]
@@ -476,7 +485,7 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
         return self.mix(mixed.flatten(-2))
 
     def forward(self, x, positions, kv, archive, correction=None, *, full=False, decode=False,
-                oracle_pages=None, soft_routing=False):
+                oracle_pages=None, soft_routing=False, return_local_attention=False):
         if soft_routing and (not self.training or oracle_pages is not None):
             raise ValueError("Soft routing requires training with no oracle")
         if oracle_pages is not None:
@@ -485,7 +494,10 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
                 | ((oracle_pages + 1) * self.page_size > positions + 1)
             ).any():
                 raise ValueError("Oracle pages must be complete and visible at each query")
-        local = self.local(x, positions, kv, full=full, decode=decode)
+        local = self.local(x, positions, kv, full=full, decode=decode,
+                           return_attention=return_local_attention)
+        if return_local_attention:
+            local, weights = local
         q = self.remote_q(x)
         if correction is not None:
             q = q + correction
@@ -505,8 +517,8 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
             scores, remote = (torch.cat([part[i] for part in parts], 1) for i in (0, 1))
         result = self.combine(local, remote), scores, local
         if oracle_pages is not None:
-            return (*result, torch.cat([part[2] for part in parts], 1))
-        return result
+            result = (*result, torch.cat([part[2] for part in parts], 1))
+        return (*result, weights) if return_local_attention else result
 
 
 class Phase2Output(NamedTuple):
@@ -531,12 +543,13 @@ class DecodeCache:
 
 
 SHARED_READER_PREFIXES = ("embedding.", "second_norm.", "reader.", "second_ffn.", "final.", "payload.")
+_LOCAL_HEAD_KEYS = {"local_head.weight", "local_head.bias"}
 
 
 def shared_reader_state_dict(model):
-    """Snapshot only the six shared modules, including their persistent buffers."""
+    """Snapshot shared modules and buffers, including the optional Stage C1B head."""
     return {name: tensor.detach().to("cpu", copy=True) for name, tensor in model.state_dict().items()
-            if name.startswith(SHARED_READER_PREFIXES)}
+            if name.startswith(SHARED_READER_PREFIXES) or name in _LOCAL_HEAD_KEYS}
 
 
 def shared_reader_sha256(state):
@@ -550,8 +563,10 @@ def shared_reader_sha256(state):
 
 def load_shared_reader_state_dict(model, state):
     """Reject missing, extra or incompatible entries before changing any weights."""
+    # A C1 checkpoint leaves an existing local head at its seeded initialization.
+    local = not _LOCAL_HEAD_KEYS.isdisjoint(state)
     target = {name: t for name, t in model.state_dict().items()
-              if name.startswith(SHARED_READER_PREFIXES)}
+              if name.startswith(SHARED_READER_PREFIXES) or (local and name in _LOCAL_HEAD_KEYS)}
     if state.keys() != target.keys():
         raise ValueError("Expected exactly the shared reader state keys")
     for name, t in target.items():
@@ -559,7 +574,7 @@ def load_shared_reader_state_dict(model, state):
             raise ValueError(f"Incompatible shared reader tensor {name}")
     expected = shared_reader_sha256(state)
     model.load_state_dict(state, strict=False)
-    if shared_reader_sha256(shared_reader_state_dict(model)) != expected:
+    if shared_reader_sha256(target) != expected:
         raise RuntimeError("Shared reader state failed post-load verification")
     return expected
 
@@ -594,10 +609,26 @@ class _SharedReader(nn.Module):
 
 
 class StandaloneCopyReader(_SharedReader):
-    """One complete record and one query, with no recurrent or local shortcut."""
+    """Stage C1 isolated copying and optional C1B suffix calibration without a mixer."""
 
-    def __init__(self, d_model=128, n_heads=4, ffn_hidden=256, local_window=128, page_size=16):
+    def __init__(self, d_model=128, n_heads=4, ffn_hidden=256, local_window=128, page_size=16,
+                 *, local_probe: bool = False):
         super().__init__(d_model, n_heads, ffn_hidden, local_window, page_size)
+        self.local_head = nn.Linear(d_model, 64) if local_probe else None
+
+    @staticmethod
+    def _perturbation(q, scale):
+        direction = F.normalize(torch.randn_like(q), dim=-1)
+        return direction * (scale * q.detach().norm(dim=-1, keepdim=True))
+
+    @staticmethod
+    def random_page(count, device, *, page_size=PAGE_SIZE, query_space=0):
+        """Sample one benchmark-format record, optionally reserving space for a query."""
+        tokens = torch.randint(FILLER_START, ALIAS_START, (count, page_size + query_space), device=device)
+        tokens[:, 0], tokens[:, 3] = REC_OPEN, REC_SEP
+        tokens[:, 1:3].random_(ID_START, REL_START)
+        tokens[:, 4:8].random_(BYTE_START, VOCAB_SIZE)
+        return tokens
 
     def forward(self, tokens, query_perturbation=None, *, perturbation_scale=0.,
                 return_attention=False):
@@ -612,14 +643,40 @@ class StandaloneCopyReader(_SharedReader):
                 query_perturbation = query_perturbation[:, None]
             q = q + query_perturbation
         if perturbation_scale:
-            direction = F.normalize(torch.randn_like(q), dim=-1)
-            q = q + direction * (perturbation_scale * q.detach().norm(dim=-1, keepdim=True))
+            q = q + self._perturbation(q, perturbation_scale)
         pos = torch.full((1,), self.page_size + 3, device=tokens.device, dtype=torch.long)
         _, remote, attention = self.reader._remote(q, archive, pos, return_attention=return_attention)
         output = self.reader.combine(torch.zeros_like(remote), remote)
         hidden = self.final(self.second_ffn(x[:, -1:] + output))
         logits = self.payload(hidden[:, 0]).unflatten(-1, (4, 256))
         return (logits, attention[:, 0]) if return_attention else logits
+
+    def forward_local(self, tokens, positions, *, archive=None, perturbation_scale=0.,
+                      return_attention=False, return_payload=False):
+        """Read raw suffix tokens at suffix-relative positions with one independent page."""
+        if self.local_head is None:
+            raise ValueError("Local calibration requires local_probe=True")
+        if tokens.ndim != 2 or tokens.size(1) != self.window:
+            raise ValueError("Expected one local window per example")
+        if archive is None:
+            archive = self.random_page(len(tokens), tokens.device, page_size=self.page_size)
+        if archive.shape != (len(tokens), self.page_size):
+            raise ValueError("Expected one archive page per example")
+        page, prefix, masked = self._embed(archive, 1)
+        bank = self._archive(prefix, self.second_norm(page), 1, masked)
+        x = self.embedding(tokens)
+        z = self.second_norm(x)
+        kv = self.reader.local.keys_values(z, torch.arange(self.window, device=tokens.device))
+        query = z.index_select(1, positions)
+        shift = (self._perturbation(self.reader.remote_q(query), perturbation_scale)
+                 if perturbation_scale else None)
+        output, _, _, *extra = self.reader(query, positions, kv, bank, correction=shift,
+                                           return_local_attention=return_attention)
+        hidden = self.final(self.second_ffn(x.index_select(1, positions) + output))
+        logits = self.local_head(hidden)
+        if return_payload:
+            extra.append(self.payload(hidden).unflatten(-1, (4, 256)))
+        return (logits, *extra) if extra else logits
 
 
 class Phase2Model(_SharedReader):
@@ -639,7 +696,6 @@ class Phase2Model(_SharedReader):
         self.arm, self.chunk = arm, chunk_size
         self.full_admission, self.use_read_norm = full_admission, use_read_norm
         self.serial = arm not in ("A0", "A1")
-        self.local_head = nn.Linear(d_model, 64) if local_probe else None
         self.blocks = nn.ModuleList(
             LocalBlock(d_model, n_heads, local_window, ffn_hidden)
             for _ in range(num_local_prefix_blocks + int(not self.serial))
@@ -650,6 +706,8 @@ class Phase2Model(_SharedReader):
         self.memory = None if arm == "A0" else RecurrentMixer(
             arm, d_model, n_heads, chunk_size, full_admission=full_admission, use_read_norm=use_read_norm
         )
+        # The optional probe must never advance the RNG for an arm's shared layers.
+        self.local_head = nn.Linear(d_model, 64) if local_probe else None
 
     def _run(self, tokens, positions=None, *, fork=None, cache=None, num_pages=None, prefill=False,
              oracle_pages=None, soft_routing=False):

@@ -16,9 +16,9 @@ from torch.nn import functional as F
 
 from .core import signed_norm
 from .phase2_benchmark import (
-    ALIAS_START, BIND_OPEN, BYTE_START, FILLER_START, ID_START, LAGS, MOD_A0, MOD_B0,
-    PAGE_SIZE, QUERY_CLOSE, QUERY_OPEN, REC_OPEN, REC_SEP, REGIMES, REL_START,
-    RULE_OPEN, SHORT_CLAUSES, SLICES, VOCAB_SIZE, generate_batch, short_control_batch,
+    ALIAS_START, BIND_OPEN, BYTE_START, ID_START, LAGS, LOCAL_TAG_OPEN, LOCAL_WINDOW, MOD_A0,
+    MOD_B0, PAGE_SIZE, QUERY_CLOSE, QUERY_OPEN, REGIMES, REL_START, RULE_OPEN, SHORT_CLAUSES,
+    SLICES, generate_batch, short_control_batch,
 )
 from .phase2_models import (
     ARMS, Phase2Model, StandaloneCopyReader, load_shared_reader_state_dict,
@@ -100,13 +100,16 @@ def lexical_alignment_losses(model, batch, out, projections) -> dict[str, Tensor
     return losses
 
 
-def loss_terms(out, batch, aux_supervision="route_only", *, stratified_event=False) -> dict[str, Tensor]:
+def loss_terms(out, batch, aux_supervision="route_only", *, stratified_event=False,
+               local_loss_weight: float = 1.0) -> dict[str, Tensor]:
     """Labels enter here, after the model has routed and read its single page."""
     if aux_supervision not in ("route_only", "route_plus_event", "path_c"):
         raise ValueError("Unknown supervision policy")
+    if not math.isfinite(local_loss_weight) or local_loss_weight < 0:
+        raise ValueError("Local loss weight must be finite and nonnegative")
     task = F.cross_entropy(out.payload_logits.flatten(0, -2), batch.gold_payloads.flatten())
-    if out.local_logits is not None:
-        task = task + F.cross_entropy(out.local_logits[:, 0], batch.local_values)
+    if out.local_logits is not None and local_loss_weight > 0:
+        task = task + local_loss_weight * F.cross_entropy(out.local_logits[:, 0], batch.local_values)
     route = F.cross_entropy(out.route_logits.flatten(0, 1), batch.gold_pages.flatten())
     terms = {"task": task, "route": route}
     if aux_supervision != "route_only" and out.event_logits is not None:
@@ -177,15 +180,20 @@ _WARM_READER_PREFIXES = (
     "reader.semantic_kv", "reader.role", "reader.remote_q", "reader.fuse",
     "reader.mix", "second_ffn.", "final.", "payload.", "second_norm.",
 )
+_WARM_LOCAL_PREFIXES = ("reader.local.", "local_head.")
 
 
-def train(model, args, regime, seed):
+def train(model, args, regime, seed, *, on_step=None):
     model.train()
     reader_lr_scale = getattr(args, "reader_lr_scale", 1.0)
+    local_loss_weight = getattr(args, "local_loss_weight", 1.0)
     if reader_lr_scale != 1.0:
+        protected = _WARM_READER_PREFIXES
+        if getattr(args, "calibrate_local", False):
+            protected += _WARM_LOCAL_PREFIXES
         fast, slow = [], []
         for name, param in model.named_parameters():
-            (slow if name.startswith(_WARM_READER_PREFIXES) else fast).append(param)
+            (slow if name.startswith(protected) else fast).append(param)
         groups = [g for g in ({"params": fast, "lr": args.lr},
                               {"params": slow, "lr": args.lr * reader_lr_scale}) if g["params"]]
         optimizer = torch.optim.AdamW(groups, weight_decay=0.01,
@@ -219,7 +227,7 @@ def train(model, args, regime, seed):
         with hook:
             prediction = model(batch.tokens, positions=batch.query_positions, soft_routing=soft)
         terms = loss_terms(prediction, batch, args.aux_supervision,
-                           stratified_event=args.stratified_event)
+                           stratified_event=args.stratified_event, local_loss_weight=local_loss_weight)
         total = terms["task"] + args.lambda_r * terms["route"]
         if "event" in terms:
             total = total + args.lambda_e * terms["event"]
@@ -261,6 +269,10 @@ def train(model, args, regime, seed):
         history.append({**record, "loss": total.item(), "gradient_norm": norm.item(),
                         "terms": {key: v.item() for key, v in terms.items()}})
         del total, terms
+        if on_step is not None:
+            on_step(step + 1, model)
+            if not model.training:
+                model.train()
     optimizer.zero_grad(set_to_none=True)
     if capture:
         del graphs
@@ -359,7 +371,7 @@ def _interchange(base, swapped, batch):
     answer_redirect = answer_flip & (answer == batch.gold_payloads[donor, 0]).all(-1)
     success = page_redirect & answer_redirect & (original[:, 0] == batch.gold_pages[:, 0])
     kl = _kl(base.route_logits, swapped.route_logits)
-    return {
+    effects = {
         "intervention_input_l2_diff": swapped.intervention_input_l2_diff[:, 0],
         "intervention_active_fraction": swapped.intervention_input_l2_diff[:, 0] > 0,
         "local_output_l2_diff": (base.local_output - swapped.local_output)[:, 0].norm(dim=-1),
@@ -373,9 +385,16 @@ def _interchange(base, swapped, batch):
         "mean_abs_payload_logit_change":
             (base.payload_logits[:, 0] - swapped.payload_logits[:, 0]).abs().mean((-2, -1)),
     }
+    if base.local_logits is not None and swapped.local_logits is not None:
+        host, post = base.local_logits[:, 0], swapped.local_logits[:, 0]
+        predictions = post.argmax(-1)
+        effects.update(local_kl_swap=_kl(host, post),
+                       local_flip_rate=host.argmax(-1) != predictions,
+                       local_accuracy_post_swap=predictions == batch.local_values)
+    return effects
 
 
-def _aggregate(rows, *, retain_pairs=False):
+def _aggregate(rows, *, retain_pairs=False, stage4b=False):
     # When a quoted or restored binding leaves no stale page, report null.
     columns = {k: torch.cat([row[k] for row in rows]) for k in rows[0]}
     means = torch.stack([v.double().mean() if v.numel() else v.new_zeros((), dtype=torch.double)
@@ -387,15 +406,28 @@ def _aggregate(rows, *, retain_pairs=False):
         count, joint = torch.stack((hits.sum(), (copies & hits).sum())).tolist()
         result.update(pair_count=hits.numel(), paired_page_hits=count, paired_copy_hits=joint,
                       conditional_copy_given_paired_pages=joint / count if count else None)
-        if retain_pairs:
+        if retain_pairs and stage4b:
+            result.update(paired_page_hit=hits.tolist(), paired_copy_exact=copies.tolist())
+            if "local_probe_accuracy" in columns:
+                result.update(local_rev_hit=columns["local_probe_accuracy"].tolist(),
+                              local_ctrl_hit=columns["local_control_accuracy"].tolist())
+        elif retain_pairs:
             # Keep trial order for the intersection of all four serial arms.
             result["paired_outcomes"] = "".join(map(str, (2 * hits.long() + copies).tolist()))
+    elif retain_pairs and stage4b:
+        # Preserve both directions in [control, revision] order for each pair.
+        # Stale suppression is conditional on a host hit and has no common axis.
+        result["per_pair"] = {
+            key: value.tolist() if key == "paired_interchange_success" else value.view(-1, 2).tolist()
+            for key, value in columns.items() if key != "stale_page_suppression_rate"
+        }
     return result
 
 
 @torch.inference_mode()
 def evaluate(model, args, regime, seed, pairs, condition=PRIMARY, *, swaps=False,
-             oracle=False, retain_pairs=False, _sweep_graph=None, **episode_options):
+             oracle=False, retain_pairs=False, _sweep_graph=None, stage4b=False, extra_metrics=None,
+             **episode_options):
     model.eval()
     rows = []
     interventions = {}
@@ -439,13 +471,20 @@ def evaluate(model, args, regime, seed, pairs, condition=PRIMARY, *, swaps=False
                     ).norm(dim=-1)
                 interventions.setdefault(name, []).append(effects)
         row = _metrics(out, batch)
+        if stage4b:
+            # Match the training CE over both worlds and all query rows.
+            row["route_ce"] = F.cross_entropy(out.route_logits.transpose(1, 2), batch.gold_pages,
+                                              reduction="none").mean(-1)
+        if extra_metrics is not None:
+            row.update(extra_metrics(out, batch))
         if observed:
             row.update(_key_geometry(observed[0], batch, model.heads,
                                      object_only=condition == "object_only"))
         rows.append(row)
     del graph
-    return (_aggregate(rows, retain_pairs=retain_pairs),
-            {key: _aggregate(values) for key, values in interventions.items()})
+    return (_aggregate(rows, retain_pairs=retain_pairs, stage4b=stage4b),
+            {key: _aggregate(values, retain_pairs=retain_pairs and stage4b, stage4b=stage4b)
+             for key, values in interventions.items()})
 
 
 def intervention_controls(model, args, regime, seed):
@@ -794,10 +833,7 @@ def run_arm(args, regime, arm, seed, shared_state=None):
 
 def _copy_examples(count, device):
     """Each independent record is the only page visible to its query."""
-    tokens = torch.randint(FILLER_START, ALIAS_START, (count, PAGE_SIZE + 4), device=device)
-    tokens[:, 0], tokens[:, 3] = REC_OPEN, REC_SEP
-    tokens[:, 1:3].random_(ID_START, REL_START)
-    tokens[:, 4:8].random_(BYTE_START, VOCAB_SIZE)
+    tokens = StandaloneCopyReader.random_page(count, device, query_space=4)
     tokens[:, -4], tokens[:, -1] = QUERY_OPEN, QUERY_CLOSE
     tokens[:, -3].random_(ALIAS_START, ID_START)
     tokens[:, -2].random_(REL_START, BYTE_START)
@@ -814,11 +850,7 @@ def _copy_loss(logits, labels, records, attention=None):
     return loss
 
 
-def standalone_reader_warmup(device, seed, *, steps=240, archives_per_batch=16,
-                             perturbation_scale=1.0, held_out_examples=256, lr=.004):
-    """Stage C1. Unpack each 512-token control archive into 16 single-page examples."""
-    torch.manual_seed(seed)
-    model = StandaloneCopyReader().to(device)
+def _reader_optimizer(model, lr, steps, device):
     # Fit stable within-page roles before the query projection can saturate
     # the attention softmax on a narrow set of directions.
     groups = [
@@ -831,6 +863,15 @@ def standalone_reader_warmup(device, seed, *, steps=240, archives_per_batch=16,
     # Keep the copy rate high during alignment, then settle the byte classifiers.
     decay_steps = max(1, steps // 3)
     decay = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, decay_steps, eta_min=lr / 10)
+    return optimizer, decay, decay_steps
+
+
+def standalone_reader_warmup(device, seed, *, steps=240, archives_per_batch=16,
+                             perturbation_scale=1.0, held_out_examples=256, lr=.004):
+    """Stage C1. Unpack each 512-token control archive into 16 single-page examples."""
+    torch.manual_seed(seed)
+    model = StandaloneCopyReader().to(device)
+    optimizer, decay, decay_steps = _reader_optimizer(model, lr, steps, device)
     records_per_archive = 16
     count = archives_per_batch * records_per_archive
     for step in range(steps):
@@ -866,10 +907,163 @@ def standalone_reader_warmup(device, seed, *, steps=240, archives_per_batch=16,
     return state, report
 
 
-def _checked_reader(device, seed, **options):
-    state, report = standalone_reader_warmup(device, seed, **options)
+_JOINT_STEPS = 2400
+
+
+def _local_examples(count, seed, device):
+    # At 512 the benchmark reserves only 40 tokens and samples lags 32..39.
+    # Supplement these examples with the shortest default full-window episodes
+    # (768 tokens) to cover 32..64. Never rewrite a tag, query or filler token.
+    batches = [generate_batch(count, seq_len=length, seed=seed + i,
+                              regime="residual_contention") for i, length in enumerate((512, 768))]
+    # Both worlds have the same local label. Use one suffix per independent pair.
+    tokens = torch.cat([b.tokens[::2, -LOCAL_WINDOW:] for b in batches]).to(device)
+    page = torch.cat([b.tokens[::2, :PAGE_SIZE] for b in batches]).to(device)
+    labels = torch.cat([b.local_values[::2] for b in batches]).to(device)
+    return tokens, page, labels
+
+
+@torch.inference_mode()
+def _transfer_checks(state, batch, copy_tokens, labels, seed, perturbation_scale):
+    """Measure full, untrained arms separately from the perturbed standalone tests."""
+    device = batch.tokens.device
+    results = {}
+    position = copy_tokens.new_tensor([copy_tokens.size(1) - 1])
+
+    def perturb(module, args, q):
+        return q + StandaloneCopyReader._perturbation(q, perturbation_scale)
+
+    for arm in ("A0", "A2", "A3", "A4", "A7"):
+        torch.manual_seed(seed)
+        model = Phase2Model(arm, local_probe=True, use_read_norm=False).to(device).eval()
+        digest = load_shared_reader_state_dict(model, state)
+        # Perturb the one-page task only. The full 4K pass below uses each
+        # arm's actual recurrent path and selected page without a hook.
+        with model.reader.remote_q.register_forward_hook(perturb):
+            copy = model(copy_tokens, position, num_pages=1)
+        exact = (copy.payload_logits[:, 0].argmax(-1) == labels).all(-1)
+        local_hits, selected_hits = [], []
+        for start in range(0, len(batch.tokens), 16):
+            tokens = batch.tokens[start:start + 16]
+            out = model(tokens, batch.query_positions[:1])
+            local_hits.append(out.local_logits[:, 0].argmax(-1) == batch.local_values[start:start + 16])
+            # Routing is untrained. Check copying from the actually selected
+            # page without granting the model an oracle route.
+            page = out.route_logits[:, 0].argmax(-1)
+            records = tokens[:, :batch.num_pages * PAGE_SIZE].unflatten(1, (-1, PAGE_SIZE))
+            target = records[torch.arange(len(tokens), device=device), page, 4:8] - BYTE_START
+            selected_hits.append((out.payload_logits[:, 0].argmax(-1) == target).all(-1))
+        local = torch.cat(local_hits).float()
+        results[arm] = {
+            "shared_reader_sha256": digest,
+            "remote_copy_exact": exact.float().mean().item(),
+            "selected_page_copy_exact_4k": torch.cat(selected_hits).float().mean().item(),
+            "local_control_accuracy": local[::2].mean().item(),
+            "local_revision_accuracy": local[1::2].mean().item(),
+        }
+    return results
+
+
+def standalone_joint_reader_warmup(device, seed, *, steps=_JOINT_STEPS, archives_per_batch=16,
+                                   perturbation_scale=1.0, held_out_examples=256, lr=.004):
+    """Stage C1B. Fit isolated and post-fusion copying alongside random-lag local CE."""
+    torch.manual_seed(seed)
+    model = StandaloneCopyReader(local_probe=True).to(device)
+    optimizer, decay, decay_steps = _reader_optimizer(model, lr, steps, device)
+    count = archives_per_batch * 16
+    base = (seed + 1) * 100_000_000
+    position = torch.tensor([LOCAL_WINDOW - 1], device=device)
+    grad_norms = []
+    for step in range(steps):
+        tokens, labels = _copy_examples(count, device)
+        suffix, page, local = _local_examples(archives_per_batch, base + 71_000_000 + 2*step, device)
+        optimizer.zero_grad(set_to_none=True)
+        # During settling, alternate clean updates with embedding weight noise
+        # to tolerate the private residual block added at transfer. Keep the
+        # raw byte vectors, the forward path and the saved checkpoint clean.
+        noisy = step >= steps - decay_steps and step % 2 == 0
+        if noisy:
+            with torch.no_grad():
+                rows = model.embedding.weight[:BYTE_START]
+                clean = rows.clone()
+                rows.add_(torch.randn_like(rows), alpha=.2)
+        logits, attention = model(tokens, perturbation_scale=perturbation_scale, return_attention=True)
+        loss = _copy_loss(logits, labels, tokens[:, :PAGE_SIZE], attention if step < 50 else None)
+        predicted, weights, payload = model.forward_local(
+            suffix, position, archive=page, perturbation_scale=perturbation_scale,
+            return_attention=True, return_payload=True)
+        # The local task shares the fused hidden state with the byte classifier.
+        # Keep the latter accountable for the random page even when local KV is active.
+        loss = loss + F.cross_entropy(predicted[:, 0], local)
+        loss = loss + _copy_loss(payload[:, 0], page[:, 4:8] - BYTE_START, page)
+        if step < steps - decay_steps:
+            # As in C1, align to all occurrences of the target class during
+            # early training. No marker index or relative lag enters the reader.
+            match = suffix == (local[:, None] + REL_START)
+            mass = (weights[:, 0] * match[:, None]).sum(-1)
+            loss = loss - mass.clamp_min(1e-30).log().mean()
+        loss.backward()
+        if noisy:
+            with torch.no_grad():
+                rows.copy_(clean)
+        grad_norms.append(model.local_head.weight.grad.norm())
+        nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+        optimizer.step()
+        if step >= steps - decay_steps:
+            decay.step()
+
+    model.eval()
+    state = shared_reader_state_dict(model)
+    # Reserve a fresh panel, separate from the 72M offset used to tune C1B.
+    validation = base + 73_000_000
+    torch.manual_seed(validation)
+    with torch.inference_mode():
+        tokens, labels = _copy_examples(held_out_examples, device)
+        logits = model(tokens, perturbation_scale=perturbation_scale)
+        correct = logits.argmax(-1) == labels
+        exact = correct.all(-1).float().mean().item()
+        batch = generate_batch(held_out_examples, seq_len=4096, seed=validation + 1,
+                               regime="residual_contention", device=device)
+        suffix = batch.tokens[:, -LOCAL_WINDOW:]
+        logits, weights = model.forward_local(
+            suffix, position, archive=batch.tokens[:, :PAGE_SIZE],
+            perturbation_scale=perturbation_scale, return_attention=True)
+        hits = (logits[:, 0].argmax(-1) == batch.local_values).float()
+        control, revision = hits[::2].mean().item(), hits[1::2].mean().item()
+        value = (suffix == LOCAL_TAG_OPEN).long().argmax(-1) + 2
+        mass = weights[:, 0].gather(-1, value[:, None, None].expand(-1, model.heads, 1))
+        transfer = _transfer_checks(state, batch, tokens, labels, seed, perturbation_scale)
+    report = {
+        "seed": seed, "steps": steps, "lr": lr, "cosine_decay_steps": decay_steps,
+        "archives_per_batch": archives_per_batch, "training_examples": steps * count,
+        "local_training_lengths": [512, 768], "local_examples_per_length": steps * archives_per_batch,
+        "local_training_seed": base + 71_000_000, "settling_embedding_noise_std": .2,
+        "warmup_byte_alignment_steps": min(50, steps),
+        "local_alignment_steps": steps - decay_steps, "perturbation_scale": perturbation_scale,
+        "evaluation_seed": validation, "held_out_examples": len(tokens),
+        "local_evaluation_seed": validation + 1, "local_eval_pairs": held_out_examples,
+        "local_eval_seq_len": 4096, "local_control_accuracy": control,
+        "local_revision_accuracy": revision,
+        "local_ce": F.cross_entropy(logits[:, 0], batch.local_values).item(),
+        "local_attention_mass_on_value_token": mass.mean().item(),
+        "local_tag_lag_range": [int((position - value + 2).min()), int((position - value + 2).max())],
+        "local_head_mean_gradient_norm": torch.stack(grad_norms).mean().item(),
+        "remote_copy_exact": exact, "payload_exact_accuracy": exact,
+        "byte_accuracy": correct.float().mean().item(), "step0_transfer": transfer,
+        "shared_reader_sha256": shared_reader_sha256(state),
+        "passed": (exact >= .995 and min(control, revision) >= .90
+                   and all(row["remote_copy_exact"] >= .995 for row in transfer.values())),
+    }
+    return state, report
+
+
+def _checked_reader(device, seed, *, calibrate_local=False, **options):
+    warmup = standalone_joint_reader_warmup if calibrate_local else standalone_reader_warmup
+    state, report = warmup(device, seed, **options)
     print(json.dumps(report, allow_nan=False), flush=True)
     if not report["passed"]:
+        if calibrate_local:
+            raise SystemExit("Stage C1B requires 99.5% remote and 90% local in both worlds. HOLD.")
         raise SystemExit("Stage C1 held-out exact copying below 99.5%. Gate 2 remains on hold.")
     return state, report
 
@@ -1095,6 +1289,8 @@ def parse_args(argv=None):
     mode.add_argument("--short-learning-check", action="store_true")
     mode.add_argument("--standalone-reader-check", action="store_true",
                       help="Check Stage C1 copying on fresh perturbed queries and print JSON")
+    mode.add_argument("--standalone-joint-check", action="store_true",
+                      help="Check Stage C1B copying, local accuracy and step-zero transfer")
     parser.add_argument("--prior-4k", help="Completed matching 4K confirmation JSON for a 16K decision")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--no-cuda-graph", action="store_true",
@@ -1108,6 +1304,9 @@ def parse_args(argv=None):
                         choices=("route_only", "route_plus_event", "path_c", "short_binding"))
     parser.add_argument("--reader-warmup", action="store_true",
                         help="Initialize every arm from the same verified Stage C1 state per seed")
+    parser.add_argument("--calibrate-local", action="store_true",
+                        help="Use the joint Stage C1B reader with --reader-warmup")
+    parser.add_argument("--local-loss-weight", type=float, default=1.0)
     parser.add_argument("--lexical-align", action="store_true")
     parser.add_argument("--stratified-event", action="store_true")
     parser.add_argument("--soft-fraction", type=float, help="Fraction of training with soft routing")
@@ -1130,19 +1329,31 @@ def parse_args(argv=None):
     parser.add_argument("--sweep-pairs", type=int, help="Pairs per offset and lag cell")
     args = parser.parse_args(argv)
     control = args.oracle_copy_check or args.short_learning_check
-    if args.standalone_reader_check:
-        for field, default in (("steps", 240), ("batch_size", 16), ("eval_pairs", 256),
-                               ("lr", .004), ("seq_len", PAGE_SIZE + 4)):
+    standalone = args.standalone_reader_check or args.standalone_joint_check
+    if standalone:
+        length = 4096 if args.standalone_joint_check else PAGE_SIZE + 4
+        steps = _JOINT_STEPS if args.standalone_joint_check else 240
+        for field, default in (("steps", steps), ("batch_size", 16), ("eval_pairs", 256),
+                               ("lr", .004), ("seq_len", length)):
             if getattr(args, field) is None:
                 setattr(args, field, default)
-        if args.seq_len != PAGE_SIZE + 4:
-            parser.error("The standalone reader takes one 16-token page and a four-token query")
+        if args.seq_len != length:
+            parser.error(f"This standalone check requires --seq-len {length}")
+    if not math.isfinite(args.local_loss_weight) or args.local_loss_weight < 0:
+        parser.error("Local loss weight must be finite and nonnegative")
+    args.calibrate_local |= args.standalone_joint_check
+    if args.calibrate_local:
+        if not args.standalone_joint_check and (not args.reader_warmup or control or standalone):
+            parser.error("Use --calibrate-local with --reader-warmup or --standalone-joint-check")
+        if args.regime == "standard_revision":
+            parser.error("Stage C1B requires a local probe")
+        args.regime = "residual_contention"
     if args.aux_supervision is None:
         args.aux_supervision = "short_binding" if args.short_learning_check else "route_only"
     path_c = args.aux_supervision == "path_c"
     args.lexical_align |= path_c
     args.stratified_event |= path_c
-    args.reader_warmup |= args.standalone_reader_check or args.short_learning_check
+    args.reader_warmup |= standalone or args.short_learning_check
     if args.soft_fraction is None:
         args.soft_fraction = .6 if path_c else 0.
     if not 0 <= args.soft_fraction <= 1:
@@ -1159,7 +1370,7 @@ def parse_args(argv=None):
         parser.error(f"Choose distinct arms from {','.join(ARMS)}")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA requested but unavailable")
-    default_seeds = ("0" if args.smoke or control or args.standalone_reader_check
+    default_seeds = ("0" if args.smoke or control or standalone
                      else ("0,1,2,3,4" if args.confirm else "0,1,2"))
     args.seeds = [int(s) for s in (args.seeds or default_seeds).split(",")]
     if len(args.seeds) != len(set(args.seeds)) or min(args.seeds) < 0:
@@ -1206,6 +1417,7 @@ def load_prior(args, hardware):
     fields = ("steps", "aux_supervision", "batch_size", "num_local_prefix_blocks",
               "lr", "lambda_r", "lambda_e")
     defaults = {"full_admission": True, "use_read_norm": True, "reader_warmup": False,
+                "local_loss_weight": 1.0, "calibrate_local": False,
                 "reader_lr_scale": 1.0, "lambda_a": 1., "lexical_align": False,
                 "soft_fraction": 0., "stratified_event": False}
     if (prior["run_type"] != "confirmation" or config["seq_len"] != 4096
@@ -1218,10 +1430,16 @@ def load_prior(args, hardware):
     if config.get("reader_warmup"):
         checks = prior.get("reader_warmups", [])
         hashes = {check["seed"]: check["shared_reader_sha256"] for check in checks}
+        joint = config.get("calibrate_local", False)
         if (len(checks) != len(hashes) or set(hashes) != set(args.seeds)
                 or any(not check["passed"] or check["payload_exact_accuracy"] < .995
                        or check["held_out_examples"] != 256 or check["perturbation_scale"] != 1.
-                       or check["steps"] != 240 or check["archives_per_batch"] != 16
+                       or check["steps"] != (_JOINT_STEPS if joint else 240)
+                       or check["archives_per_batch"] != 16
+                       or (joint and (check.get("local_control_accuracy", 0) < .90
+                                      or check.get("local_revision_accuracy", 0) < .90
+                                      or check.get("local_eval_pairs") != 256
+                                      or check.get("local_eval_seq_len") != 4096))
                        for check in checks)
                 or any(not run.get("shared_reader_sha256")
                        or run["shared_reader_sha256"] != hashes.get(run["seed"])
@@ -1240,9 +1458,10 @@ def main():
         hardware = torch.cuda.get_device_name(args.device)
     else:
         hardware = args.device
-    if args.standalone_reader_check:
+    if args.standalone_reader_check or args.standalone_joint_check:
         for seed in args.seeds:
-            _checked_reader(args.device, seed, steps=args.steps, archives_per_batch=args.batch_size,
+            _checked_reader(args.device, seed, calibrate_local=args.calibrate_local,
+                            steps=args.steps, archives_per_batch=args.batch_size,
                             held_out_examples=args.eval_pairs, lr=args.lr)
         return
     directory = Path(__file__).parent / "runs" / "phase2_gate2"
@@ -1285,7 +1504,9 @@ def main():
         if not args.use_read_norm:
             name += "_no_read_norm"
         if args.reader_warmup:
-            name += "_warm"
+            name += "_joint" if args.calibrate_local else "_warm"
+        if args.local_loss_weight != 1.:
+            name += f"_eta{args.local_loss_weight:g}"
         if args.stratified_event and args.aux_supervision != "path_c":
             name += "_stratified"
         if args.lexical_align:
@@ -1303,7 +1524,7 @@ def main():
             shared = None
             if args.reader_warmup:
                 if seed not in warmups:
-                    warmups[seed] = _checked_reader(args.device, seed)
+                    warmups[seed] = _checked_reader(args.device, seed, calibrate_local=args.calibrate_local)
                 shared, check = warmups[seed]
                 if prior and prior["reader_hashes"][seed] != check["shared_reader_sha256"]:
                     raise ValueError("Stage C1 checkpoint differs from the paired 4K seed")
