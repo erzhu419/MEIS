@@ -6,6 +6,7 @@ For an interchange, adjacent rows are donors for each other. The host keeps
 its own probes, archive, and all other paths to the selected output rows.
 """
 
+import hashlib
 import math
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -74,9 +75,11 @@ class RecurrentCache(NamedTuple):
 class RecurrentMixer(nn.Module):
     """All three memory types see the same causal seven-token receptive field."""
 
-    def __init__(self, arm, width, heads, chunk_size):
+    def __init__(self, arm, width, heads, chunk_size, *, full_admission: bool = True,
+                 use_read_norm: bool = True):
         super().__init__()
         self.heads, self.dim, self.chunk = heads, width // heads, chunk_size
+        self.full_admission, self.use_read_norm = full_admission, use_read_norm
         self.register_buffer("_eye", torch.eye(self.dim), persistent=False)
         self.editable = arm in ("A3", "A4")
         self.slots = arm == "A7"
@@ -87,10 +90,17 @@ class RecurrentMixer(nn.Module):
         self.qkv = nn.Linear(width, 3 * width, bias=False)
         self.out = nn.Linear(width, width, bias=False)
         self.gamma = nn.Linear(width, 1)
+        if use_read_norm:
+            self.read_norm = nn.RMSNorm(self.dim)
         if self.editable:
-            self.admission = nn.Sequential(
-                nn.Linear(self.dim + 3, self.dim), nn.SiLU(), nn.Linear(self.dim, 1)
-            )
+            if full_admission:
+                self.admission_ctx = nn.Linear(width, width)
+                self.admission_stats = nn.Linear(3, self.dim, bias=False)
+                self.admission_out = nn.Linear(self.dim, 1)
+            else:
+                self.admission = nn.Sequential(
+                    nn.Linear(self.dim + 3, self.dim), nn.SiLU(), nn.Linear(self.dim, 1)
+                )
         else:
             self.write = nn.Linear(width, heads)
             if self.slots:
@@ -104,7 +114,16 @@ class RecurrentMixer(nn.Module):
                 self.log_rate = nn.Parameter(torch.linspace(-10.3, -7.0, heads))
                 nn.init.zeros_(self.decay.weight)
                 nn.init.constant_(self.decay.bias, math.log(math.expm1(1.5)))
-                self.read_norm = nn.RMSNorm(self.dim)
+
+    def project_read(self, r, gain=1.0):
+        """Project [batch, time, head, dim] reads into the model width.
+
+        The exact fixed-gain rank-one argument applies only with read
+        normalization disabled. RMSNorm depends on the original read.
+        """
+        if self.use_read_norm:
+            r = self.read_norm(r)
+        return self.out(gain * r.flatten(-2))
 
     @staticmethod
     def _state_diff(states):
@@ -152,7 +171,10 @@ class RecurrentMixer(nn.Module):
         prediction = k @ M.mT
         innovation = guarded_directional_innovation(prediction, v)
         stats = torch.stack((support, prediction.norm(dim=-1), innovation), -1)
-        logits = self.admission(torch.cat((x, stats), -1)).squeeze(-1)
+        if self.full_admission:
+            logits = self.admission_out(F.silu(x + self.admission_stats(stats))).squeeze(-1)
+        else:
+            logits = self.admission(torch.cat((x, stats), -1)).squeeze(-1)
         alpha = deadzone_gate(logits, tau=0.4, valid_k=good_k, valid_v=good_v)
         if pending:
             k = torch.cat((pending[0], k), -2)
@@ -226,7 +248,9 @@ class RecurrentMixer(nn.Module):
 
         q, k, v = map(heads, self.qkv(context).chunk(3, -1))
         q = signed_norm(q.float())[0]
-        features = [q, k.float(), v.float(), heads(context.float())]
+        # Project the full context once for all tokens, outside the chunk scan.
+        admission = self.admission_ctx(context) if self.editable and self.full_admission else context
+        features = [q, k.float(), v.float(), heads(admission.float())]
         if not self.editable:
             features[1] = signed_norm(features[1])[0]
             features.append(self.write(context).float().transpose(1, 2))
@@ -267,10 +291,7 @@ class RecurrentMixer(nn.Module):
         gamma = self.gamma(context).sigmoid()
 
         def project(reads):
-            r = torch.cat(reads, -2)
-            if not self.editable and not self.slots:
-                r = self.read_norm(r)
-            return self.out(gamma * r.transpose(1, 2).reshape(b, length, width))
+            return self.project_read(torch.cat(reads, -2).transpose(1, 2), gamma)
 
         transfer = (project(transfers), torch.cat(distances, -1)) if swap else None
         return (project(pieces), torch.cat(events, -1).transpose(1, 2),
@@ -421,7 +442,8 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
         # A view into the joint projection would also retain the unshifted K.
         return Archive(a, k + self.role, v.contiguous())
 
-    def _remote(self, q, archive, pos, oracle_pages=None, soft_routing=False):
+    def _remote(self, q, archive, pos, oracle_pages=None, soft_routing=False, *,
+                return_attention=False):
         a, k, v = archive
         scores = (q @ a.mT) / math.sqrt(self.width)
         # A page first becomes available on its final token. Before the
@@ -446,7 +468,12 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
             # its one-hot limit is exactly the deployed single-page reader.
             remote = (scores.softmax(-1).unsqueeze(-1) * remote).sum(2)
         return (scores, remote.masked_fill((pos + 1 < self.page_size)[:, None], 0),
-                logits.squeeze(-2) if oracle_pages is not None else None)
+                logits.squeeze(-2) if oracle_pages is not None or return_attention else None)
+
+    def combine(self, local, remote):
+        features = torch.cat([t.unflatten(-1, (self.heads, -1)) for t in (local, remote)], -1)
+        mixed = torch.einsum("bthd,hdf->bthf", features, self.fuse)
+        return self.mix(mixed.flatten(-2))
 
     def forward(self, x, positions, kv, archive, correction=None, *, full=False, decode=False,
                 oracle_pages=None, soft_routing=False):
@@ -476,9 +503,7 @@ class NoPESparseRemotePlusLocalAttention(nn.Module):
             scores, remote, _ = parts[0]
         else:
             scores, remote = (torch.cat([part[i] for part in parts], 1) for i in (0, 1))
-        features = torch.cat([t.unflatten(-1, (self.heads, -1)) for t in (local, remote)], -1)
-        mixed = torch.einsum("bthd,hdf->bthf", features, self.fuse)
-        result = self.mix(mixed.flatten(-2)), scores, local
+        result = self.combine(local, remote), scores, local
         if oracle_pages is not None:
             return (*result, torch.cat([part[2] for part in parts], 1))
         return result
@@ -505,29 +530,115 @@ class DecodeCache:
     archive: Archive
 
 
-class Phase2Model(nn.Module):
+SHARED_READER_PREFIXES = ("embedding.", "second_norm.", "reader.", "second_ffn.", "final.", "payload.")
+
+
+def shared_reader_state_dict(model):
+    """Snapshot only the six shared modules, including their persistent buffers."""
+    return {name: tensor.detach().to("cpu", copy=True) for name, tensor in model.state_dict().items()
+            if name.startswith(SHARED_READER_PREFIXES)}
+
+
+def shared_reader_sha256(state):
+    """Hash tensor names, dtypes, shapes and raw bytes in deterministic key order."""
+    digest = hashlib.sha256()
+    for name, tensor in sorted(state.items()):
+        digest.update(f"{name} {tensor.dtype} {tuple(tensor.shape)}\n".encode())
+        digest.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
+
+
+def load_shared_reader_state_dict(model, state):
+    """Reject missing, extra or incompatible entries before changing any weights."""
+    target = {name: t for name, t in model.state_dict().items()
+              if name.startswith(SHARED_READER_PREFIXES)}
+    if state.keys() != target.keys():
+        raise ValueError("Expected exactly the shared reader state keys")
+    for name, t in target.items():
+        if state[name].shape != t.shape or state[name].dtype != t.dtype:
+            raise ValueError(f"Incompatible shared reader tensor {name}")
+    expected = shared_reader_sha256(state)
+    model.load_state_dict(state, strict=False)
+    if shared_reader_sha256(shared_reader_state_dict(model)) != expected:
+        raise RuntimeError("Shared reader state failed post-load verification")
+    return expected
+
+
+class _SharedReader(nn.Module):
+    """Initialize the common modules in the same order for every paired seed."""
+
+    def __init__(self, d_model, n_heads, ffn_hidden, local_window, page_size):
+        super().__init__()
+        self.heads, self.width = n_heads, d_model
+        self.window, self.page_size = local_window, page_size
+        self.embedding = nn.Embedding(512, d_model)
+        self.second_norm = nn.RMSNorm(d_model)
+        self.reader = NoPESparseRemotePlusLocalAttention(d_model, n_heads, local_window, page_size)
+        self.second_ffn = FeedForward(d_model, ffn_hidden)
+        self.final = nn.RMSNorm(d_model)
+        self.payload = nn.Linear(d_model, 4*256)
+
+    def _embed(self, tokens, pages):
+        # Mask before any contextualization. Raw prefix bytes have just one
+        # consumer, the semantic fine KV in _archive.
+        end = pages * self.page_size
+        prefix = tokens[:, :end]
+        safe = prefix.masked_fill(prefix >= BYTE_START, PAD)
+        x = self.embedding(torch.cat((safe, tokens[:, end:]), 1))
+        return x, prefix, x[:, :end]
+
+    def _archive(self, prefix, z, pages, masked_embeddings):
+        fine = torch.where((prefix >= BYTE_START).unsqueeze(-1),
+                           self.embedding(prefix), z[:, :prefix.size(1)])
+        return self.reader.archive(fine, pages, masked_embeddings)
+
+
+class StandaloneCopyReader(_SharedReader):
+    """One complete record and one query, with no recurrent or local shortcut."""
+
+    def __init__(self, d_model=128, n_heads=4, ffn_hidden=256, local_window=128, page_size=16):
+        super().__init__(d_model, n_heads, ffn_hidden, local_window, page_size)
+
+    def forward(self, tokens, query_perturbation=None, *, perturbation_scale=0.,
+                return_attention=False):
+        if tokens.ndim != 2 or tokens.size(1) != self.page_size + 4:
+            raise ValueError("Expected one complete page followed by a four-token query")
+        x, prefix, masked = self._embed(tokens, 1)
+        z = self.second_norm(x)
+        archive = self._archive(prefix, z, 1, masked)
+        q = self.reader.remote_q(z[:, -1:])
+        if query_perturbation is not None:
+            if query_perturbation.ndim == 2:
+                query_perturbation = query_perturbation[:, None]
+            q = q + query_perturbation
+        if perturbation_scale:
+            direction = F.normalize(torch.randn_like(q), dim=-1)
+            q = q + direction * (perturbation_scale * q.detach().norm(dim=-1, keepdim=True))
+        pos = torch.full((1,), self.page_size + 3, device=tokens.device, dtype=torch.long)
+        _, remote, attention = self.reader._remote(q, archive, pos, return_attention=return_attention)
+        output = self.reader.combine(torch.zeros_like(remote), remote)
+        hidden = self.final(self.second_ffn(x[:, -1:] + output))
+        logits = self.payload(hidden[:, 0]).unflatten(-1, (4, 256))
+        return (logits, attention[:, 0]) if return_attention else logits
+
+
+class Phase2Model(_SharedReader):
     """Two serial blocks, optionally preceded by identical local blocks."""
 
     def __init__(self, arm, *, d_model=128, n_heads=4, ffn_hidden=256,
                  local_window=128, page_size=16, chunk_size=16,
-                 num_local_prefix_blocks=0, local_probe=False):
-        super().__init__()
+                 num_local_prefix_blocks=0, local_probe=False, full_admission: bool = True,
+                 use_read_norm: bool = True):
         if arm not in ARMS:
             raise ValueError(f"Unknown arm {arm!r}")
         if min(d_model, n_heads, ffn_hidden, local_window, page_size, chunk_size) < 1:
             raise ValueError("All model dimensions must be positive")
         if d_model % (2*n_heads) or num_local_prefix_blocks < 0:
             raise ValueError("RoPE needs even head width and prefix depth must be nonnegative")
-        self.arm, self.heads, self.width = arm, n_heads, d_model
-        self.window, self.page_size, self.chunk = local_window, page_size, chunk_size
+        super().__init__(d_model, n_heads, ffn_hidden, local_window, page_size)
+        self.arm, self.chunk = arm, chunk_size
+        self.full_admission, self.use_read_norm = full_admission, use_read_norm
         self.serial = arm not in ("A0", "A1")
-        self.embedding = nn.Embedding(512, d_model)
-        # Initialize common layers before arm-specific layers for paired seeds.
-        self.second_norm = nn.RMSNorm(d_model)
-        self.reader = NoPESparseRemotePlusLocalAttention(d_model, n_heads, local_window, page_size)
-        self.second_ffn = FeedForward(d_model, ffn_hidden)
-        self.final = nn.RMSNorm(d_model)
-        self.payload = nn.Linear(d_model, 4*256)
         self.local_head = nn.Linear(d_model, 64) if local_probe else None
         self.blocks = nn.ModuleList(
             LocalBlock(d_model, n_heads, local_window, ffn_hidden)
@@ -536,7 +647,9 @@ class Phase2Model(nn.Module):
         if self.serial:
             self.first_norm = nn.RMSNorm(d_model)
             self.first_ffn = FeedForward(d_model, ffn_hidden)
-        self.memory = None if arm == "A0" else RecurrentMixer(arm, d_model, n_heads, chunk_size)
+        self.memory = None if arm == "A0" else RecurrentMixer(
+            arm, d_model, n_heads, chunk_size, full_admission=full_admission, use_read_norm=use_read_norm
+        )
 
     def _run(self, tokens, positions=None, *, fork=None, cache=None, num_pages=None, prefill=False,
              oracle_pages=None, soft_routing=False):
@@ -565,13 +678,7 @@ class Phase2Model(nn.Module):
         if cache:
             x = self.embedding(tokens)
         else:
-            # Mask before *any* contextualization (including optional local
-            # blocks). Raw prefix bytes have just one consumer, the fine KV.
-            end = pages * self.page_size
-            prefix = tokens[:, :end]
-            safe = prefix.masked_fill(prefix >= BYTE_START, PAD)
-            x = self.embedding(torch.cat((safe, tokens[:, end:]), 1))
-            masked_embeddings = x[:, :end]
+            x, prefix, masked_embeddings = self._embed(tokens, pages)
         local = []
         for i, block in enumerate(self.blocks):
             x, history = block(x, all_pos, cache.local[i] if cache else None)
@@ -590,9 +697,7 @@ class Phase2Model(nn.Module):
             archive = cache.archive
             kv = tuple(torch.cat((a, b), 2) for a, b in zip(cache.reader_kv, kv))
         else:
-            fine = torch.where((prefix >= BYTE_START).unsqueeze(-1),
-                               self.embedding(prefix), z[:, :end])
-            archive = self.reader.archive(fine, pages, masked_embeddings)
+            archive = self._archive(prefix, z, pages, masked_embeddings)
 
         next_cache = None
         if prefill or cache:
@@ -714,8 +819,10 @@ class Phase2Model(nn.Module):
                          if isinstance(m, (nn.Linear, nn.Conv1d))
                          and m is not self.reader.semantic_kv and m is not self.reader.address)
         if editable:
-            dense_macs += (h-1) * sum(m.weight.numel() for m in self.memory.admission
-                                       if isinstance(m, nn.Linear))
+            # The full context projection already covers every head once.
+            shared = ((self.memory.admission_stats, self.memory.admission_out)
+                      if self.full_admission else self.memory.admission)
+            dense_macs += (h-1) * sum(m.weight.numel() for m in shared if isinstance(m, nn.Linear))
         macs = dense_macs + self.reader.fuse.numel() + d*(num_pages + 2*s)
         macs += 2*d*window*(1+len(self.blocks))
         if editable:

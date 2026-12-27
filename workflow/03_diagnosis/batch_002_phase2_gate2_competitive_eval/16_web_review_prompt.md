@@ -1,0 +1,18 @@
+Delta milestone update on ReMapKV (MEIS v2.1.1) — please respond strictly in **English**.
+
+**Repository & Pushed Anchor**: `https://github.com/erzhu419/MEIS`, branch `meis-v2-concentric-kv`, pushed `HEAD = 8db60d0dcc2d6e108536cdb1bacbf99fc737e638` (Batch 001 verified Gate 0 & Phase I Gate 1 at `25597d1`; Batch 002 verified Phase II harness + 16× 4K CUDAGraph perf detour at `cee87be`; zero edits to frozen MEIS v1 `master@aeec2c0`).
+
+**Summary of What Happened Since Your Turn-2 `CONDITIONAL GO`**:
+1. **Batch 001 (Gate 0 & Phase I Gate 1)**: **PASSED** (`77/77` pytest, independent `read-only` audit `P0=0, P1=0`, 3-seed 4K Phase I `100.0%` target / `99.98%` paired & interchange, Step-0 random init `0%` FAIL).
+2. **Batch 002 (Phase II 6-Arm Harness `A0/A1/A2/A3/A4/A7`, Zero-Leak Benchmark, 16× CUDA Speedup)**: Built, hardened against 11 conventional + rule-owner + binomial clause-spacing timing attacks (`<= 1.07%` primary paired, `0%` modality-only paired, `0/768` rule-owner), verified `0.0` payload-swap invariance, 4K/16K gradient parity, `188/188` pytest passed (`16/16` CUDA Graph equivalence).
+3. **Why We Are Pausing Before Burning 2–3 GPU Hours on the Full 4K Pilot**: A 6-minute 4K learning-curve canary revealed that under cold-start `route_only` AND unweighted `route_plus_event`, **both `A2 (laNSA)` and `A4 (ReMapKV)` remain frozen at exact uniform chance (`route_loss = 4.86 ≈ ln(128)`, `task_loss = 5.55 ≈ ln(256)`)**. Four controlled RTX 4060 X-ray probes (detailed in the attached dossier `05_plan_fidelity_and_integrity_audit.md`) pinpointed all four causes:
+   - 400:1 unweighted event BCE collapse;
+   - A bilinear `(q·k) × (v·a_b)` initialization saddle point across `3,072` `(alias, rel)` keys × `4,096` `(id1, id2)` IDs (immediately broken across `A2=78.1%`, `A3=68.8%`, `A4=68.8%` hard `K=1` paired page routing in 500 steps once we restore §3.1.4's self-supervised lexical `L_addr` (`QK + VA`) with zero gold query/world/modality leakage!);
+   - An unintended implementation handicap on `A3/A4` vs. `A2`: `A3/A4`'s `admission` MLP only sees 32 channels/head (vs. `A2`/`A7`'s full 128-dim `write(context)`), causing **562–596 false writes** (`+11.71` logit, hitting `REC_OPEN`) vs. only **4** on `A2` (`+0.55`), plus missing `read_norm` (`34×` smaller `||droute||` and `600×` `||corr||` collapse on `A4`);
+   - A shared 4-byte (32-bit) payload-copying bottleneck (`task_loss = 5.56 = ln(256)`, `0%` 32-bit exact across ALL THREE arms `A2/A3/A4` even at `92.2%` page routing!) because `q_tilde` must encode 4,096 random `(id1, id2)` directions while also extracting 4 fixed byte slots `4..7`.
+
+**What We Need From You (Attached: `05_plan_fidelity_and_integrity_audit.md`)**:
+Please answer Questions 1–4 in Section 5 of the attached dossier rigorously and concisely, and provide:
+1. Your **fairness & scientific-integrity verdict** on the `A3/A4` parity fixes (`admission` full-width context visibility + `read_norm` / scale alignment across `A2/A3/A4/A7`).
+2. Your **ranked recommendation across ≥2 concrete, 100%-arm-symmetric Phase II training & 4-byte copy solutions** (e.g., Path A shared direct-ID archive lookup pretraining vs. Path B single-stage §3.1.4 `L_addr` vs. Path C hybrid) that keep zero oracle at eval, zero bias toward `A4`, and zero violation of same-score-space `q_tilde`.
+3. A **ruthless strategic check on Gate 2 viability**: once `A3/A4`'s 562-FP handicap is fixed, do you see a genuine Quality Route path (`>= +5 pp` paired 32-bit accuracy over strongest `A2/A3/A7` at 4K & 16K), or where should we be watching for an honest early `STOP` falsification?

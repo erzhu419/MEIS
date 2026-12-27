@@ -1,7 +1,9 @@
 """Raw-token Phase II contracts, adversarial solvers and learning controls."""
 
 from collections import Counter
+from dataclasses import replace
 from itertools import product
+import json
 import math
 import os
 from types import SimpleNamespace
@@ -18,7 +20,10 @@ from remapkv.phase2_benchmark import (
 )
 from remapkv.core import mode_s_forward
 from remapkv.phase2_experiment import _key_geometry, _metrics, gate2, intervention_controls, loss_terms
-from remapkv.phase2_models import ARMS, NoPESparseRemotePlusLocalAttention, Phase2Model, gdn_chunk_wy
+from remapkv.phase2_models import (
+    ARMS, NoPESparseRemotePlusLocalAttention, Phase2Model, StandaloneCopyReader,
+    gdn_chunk_wy, load_shared_reader_state_dict, shared_reader_sha256, shared_reader_state_dict,
+)
 
 SERIAL = ("A2", "A3", "A4", "A7")
 
@@ -337,7 +342,8 @@ def test_offset_lag_sweep_covers_all_chunk_offsets_and_short_gaps():
 
 
 def test_sweep_budget_and_unique_offsets_per_chunk(monkeypatch):
-    args = experiment.parse_args(["--pilot", "--device", "cpu"])
+    args = experiment.parse_args(["--pilot", "--device", "cpu", "--no-full-admission",
+                                  "--no-read-norm"])
     assert (args.stress_pairs, args.sweep_pairs) == (64, 8)
     assert experiment.parse_args(["--confirm", "--stress-pairs", "3"]).sweep_pairs == 3
     smoke = experiment.parse_args(["--smoke", "--device", "cpu"])
@@ -348,13 +354,18 @@ def test_sweep_budget_and_unique_offsets_per_chunk(monkeypatch):
 
     def evaluate(model, args, regime, seed, pairs, condition, *, offset, lag, **kwargs):
         assert condition == "offset_and_lag_sweep" and pairs == args.sweep_pairs
+        assert model.memory.full_admission == args.full_admission
+        assert model.memory.use_read_norm == args.use_read_norm
         return dict.fromkeys(("paired_both_correct", "target_page_accuracy",
-                              "paired_pages_both_correct", "D_target", "D_collateral"), 0.), {}
+                              "paired_pages_both_correct", "conditional_copy_given_paired_pages",
+                              "D_target", "D_collateral"), 0.), {}
 
     monkeypatch.setattr(experiment, "evaluate", evaluate)
-    results = experiment.offset_and_lag_sweep(Phase2Model("A4"), args, "standard_revision", 0)
+    legacy = Phase2Model("A4", full_admission=False, use_read_norm=False)
+    results = experiment.offset_and_lag_sweep(legacy, args, "standard_revision", 0)
     assert set(results) == {"1", "4", "16", "32"}
     for chunk, cells in results.items():
+        assert all("conditional_copy_given_paired_pages" in cell for cell in cells)
         assert [(c["offset"], c["lag"]) for c in cells] == list(product(range(int(chunk)), LAGS))
     model = Phase2Model("A4", chunk_size=1)
     cells = experiment.offset_and_lag_sweep(model, smoke, "standard_revision", 0)["1"]
@@ -442,6 +453,88 @@ def test_all_6_arms_forward_backward_and_parity():
     assert "memory._eye" not in a4.state_dict()
     assert [(n, type(m)) for n, m in a3.named_modules()] == [(n, type(m)) for n, m in a4.named_modules()]
     torch.testing.assert_close(a3.state_dict(), a4.state_dict(), rtol=0, atol=0)
+
+
+def test_admission_parameters_and_decode_budget():
+    models = {arm: Phase2Model(arm) for arm in SERIAL}
+    profiles = {arm: model.resource_profile(4096, 128) for arm, model in models.items()}
+    counts = {arm: profile["trainable_params"] for arm, profile in profiles.items()}
+    assert counts["A2"] == 540_973
+    assert counts["A3"] == counts["A4"] == 556_578
+    assert max(counts.values()) <= 1.035 * min(counts.values())
+    for arm in SERIAL:
+        assert abs(profiles[arm]["estimated_decode_flops"]
+                   / profiles["A4"]["estimated_decode_flops"] - 1) <= .08
+    mixer = models["A4"].memory
+    assert mixer.admission_ctx.weight.shape == (128, 128)
+    assert mixer.admission_stats.weight.shape == (32, 3) and mixer.admission_stats.bias is None
+    assert mixer.admission_out.weight.shape == (1, 32)
+    legacy = Phase2Model("A4", full_admission=False)
+    assert isinstance(legacy.memory.admission, torch.nn.Sequential)
+    assert legacy.memory.admission[0].weight.shape == (32, 35)
+    # One full-width projection replaces four separate head-width projections.
+    extra_macs = 128**2 + 4 * (3 * 32 + 32) - 4 * (35 * 32 + 32)
+    assert (profiles["A4"]["estimated_decode_flops"]
+            - legacy.resource_profile(4096, 128)["estimated_decode_flops"]) == 2 * extra_macs
+
+
+@pytest.mark.parametrize("arm", ["A1", *SERIAL])
+def test_all_recurrent_arms_can_disable_per_head_read_normalization(arm):
+    mixer = _small_model(arm).memory
+    assert isinstance(mixer.read_norm, torch.nn.RMSNorm)
+    assert mixer.read_norm.weight.shape == (16,)
+    fixed = _small_model(arm, use_read_norm=False).memory
+    assert not any(isinstance(m, torch.nn.RMSNorm) for m in fixed.modules())
+    fixed.load_state_dict({k: v for k, v in mixer.state_dict().items()
+                           if not k.startswith("read_norm.")})
+    x = torch.randn(2, 40, 32)
+    observed = []
+    with mixer.read_norm.register_forward_hook(lambda m, inputs, output: observed.append(output)):
+        normalized, events, _, _ = mixer(x)
+    linear, same_events, _, _ = fixed(x)
+    assert len(observed) == 1 and torch.equal(events, same_events)
+    assert not torch.equal(linear, normalized)
+
+
+@torch.no_grad()
+def test_standalone_reader_transfers_only_shared_parameters_and_preserves_routing():
+    reader = StandaloneCopyReader(32, 2, 64, 24, 16)
+    whitelist = {"embedding", "second_norm", "reader", "second_ffn", "final", "payload"}
+    state = shared_reader_state_dict(reader)
+    assert set(dict(reader.named_children())) == whitelist
+    assert state.keys() == reader.state_dict().keys()
+    digest = shared_reader_sha256(state)
+    assert len(digest) == 64 and digest == shared_reader_sha256(dict(reversed(state.items())))
+    batch = generate_batch(1, seq_len=512, seed=177)
+    tokens = batch.tokens[:1].repeat(2, 1)
+    tokens[1, :256].view(-1, 16)[:, 4:8] ^= 255
+    copy = torch.cat((tokens[:, :16], tokens[:, -4:]), dim=1)
+    fine = []
+    with reader.reader.semantic_kv.register_forward_pre_hook(lambda m, args: fine.append(args[0])):
+        logits = reader(copy)
+    assert torch.equal(fine[0][:, 0, 4:8], reader.embedding(copy[:, 4:8]))
+    assert logits.shape == (2, 4, 256)
+    assert not torch.equal(logits, reader(copy, query_perturbation=torch.randn(2, 1, 32)))
+    for arm in ARMS:
+        model = _small_model(arm)
+        original = model.state_dict()
+        keys = {key for key in original if key.split(".")[0] in whitelist}
+        assert keys == state.keys()
+        private = {k: v.clone() for k, v in original.items() if k not in keys}
+        assert load_shared_reader_state_dict(model, state) == digest
+        loaded = model.state_dict()
+        assert all(torch.equal(loaded[k], v) for k, v in {**private, **state}.items())
+        assert shared_reader_sha256(shared_reader_state_dict(model)) == digest
+        result = model(tokens, batch.query_positions)
+        assert torch.equal(*result.addresses) and torch.equal(*result.route_logits)
+        assert not torch.equal(*result.payload_logits)
+    with pytest.raises(ValueError):
+        load_shared_reader_state_dict(model, {**state, "first_norm.weight": model.first_norm.weight})
+    with pytest.raises(ValueError):
+        load_shared_reader_state_dict(model, {k: v for k, v in state.items() if k != "final.weight"})
+    state["final.weight"].add_(1)
+    assert shared_reader_sha256(state) != digest
+    assert shared_reader_sha256(shared_reader_state_dict(reader)) == digest
 
 
 @pytest.mark.parametrize("arm", ARMS)
@@ -705,6 +798,136 @@ def test_phase2_identical_loss_fairness(regime):
             torch.testing.assert_close(supervised, basic)
 
 
+def test_path_c_cli_defaults_and_factorial_controls():
+    flags = ["--smoke", "--device", "cpu"]
+    defaults = experiment.parse_args(flags)
+    assert defaults.full_admission and defaults.use_read_norm and not defaults.reader_warmup
+    assert defaults.lambda_a == 1. and defaults.soft_fraction == 0.
+    assert not defaults.lexical_align and not defaults.stratified_event
+    check = experiment.parse_args(["--standalone-reader-check", "--device", "cpu"])
+    assert check.reader_warmup and check.seeds == [0]
+    assert (check.steps, check.batch_size, check.eval_pairs, check.seq_len) == (240, 16, 256, 20)
+    path = experiment.parse_args([*flags, "--aux-supervision", "path_c"])
+    assert path.lexical_align and path.stratified_event and path.soft_fraction == .6
+    for lexical, fraction in product((False, True), (0., .6)):
+        options = [*flags, "--aux-supervision", "route_plus_event", "--stratified-event",
+                   "--lambda-a", ".75", "--soft-fraction", str(fraction), "--reader-warmup"]
+        args = experiment.parse_args(options + (["--lexical-align"] if lexical else []))
+        assert args.lexical_align == lexical and args.soft_fraction == fraction
+        assert args.stratified_event and args.reader_warmup and args.lambda_a == .75
+    for invalid in ("-0.01", "1.01", "nan"):
+        with pytest.raises(SystemExit):
+            experiment.parse_args([*flags, "--soft-fraction", invalid])
+
+
+@pytest.mark.parametrize("length", [512, 4096, 16384])
+def test_event_groups_have_equal_weight_independent_of_length(length):
+    tokens = torch.zeros(2, length, dtype=torch.long)
+    tokens[:, 10] = BIND_OPEN
+    tokens[:, [20, 30, 40]] = RULE_OPEN
+    labels = torch.zeros_like(tokens, dtype=torch.bool)
+    labels[:, 14] = True
+    rejected = tokens.roll(4, 1) == RULE_OPEN
+    background = ~(labels | rejected)
+    logits = torch.full((2, length, 3), -3.)
+    logits[labels], logits[rejected] = -1., 2.
+    loss = experiment.stratified_event_loss(logits.requires_grad_(), tokens, labels)
+    expected = F.softplus(torch.tensor([1., 2., -3.])).mean()
+    torch.testing.assert_close(loss, expected)
+    grad, = torch.autograd.grad(loss, logits)
+    totals = torch.stack([grad[group].abs().sum() for group in (labels, rejected, background)])
+    torch.testing.assert_close(totals, torch.sigmoid(torch.tensor([1., 2., -3.])) / 3)
+
+
+@pytest.mark.parametrize("opener,label", [(0, False), (RULE_OPEN, False), (BIND_OPEN, True)])
+def test_stratified_event_skips_empty_groups(opener, label):
+    tokens = torch.full((2, 12), opener)
+    labels = torch.full_like(tokens, label, dtype=torch.bool)
+    logits = torch.randn(2, 12, 4, requires_grad=True)
+    actual = experiment.stratified_event_loss(logits, tokens, labels)
+    expected = F.binary_cross_entropy_with_logits(logits, labels[..., None].expand_as(logits).float())
+    torch.testing.assert_close(actual, expected)
+    assert torch.autograd.grad(actual, logits)[0].isfinite().all()
+
+
+@torch.no_grad()
+def _lexical_reference(model, batch, out, projections):
+    # Explicitly enumerate clauses and pages to check the fixed-shape training path.
+    q, k, v = (x.unflatten(-1, (model.heads, -1)) for x in projections.chunk(3, -1))
+    mse, matches, ce = [], [], []
+    for i, tokens in enumerate(batch.tokens):
+        positions = batch.query_positions
+        writes = (tokens == BIND_OPEN).nonzero().flatten() + 4
+        queries = tokens[positions[:, None] + torch.tensor([-2, -1])]
+        subjects = tokens[writes[:, None] + torch.tensor([-3, -2])]
+        same = (queries[:, None] == subjects).all(-1)
+        similarity = F.cosine_similarity(q[i, positions, None], k[i, writes][None], dim=-1)
+        mse.append((similarity - same[..., None].float()).square().flatten(0, 1))
+        matches.append(same.flatten())
+        if model.serial:
+            records = tokens[:16 * batch.num_pages].view(-1, 16)[:, 1:3]
+            headers = {tuple(pair): p for p, pair in enumerate(records.tolist())}
+            pages = torch.tensor([headers.get(tuple(tokens[t-1:t+1].tolist()), -100)
+                                  for t in writes])
+            value = v[i, writes]
+            if model.arm in ("A3", "A4"):
+                value = F.normalize(value, dim=-1)
+            if model.use_read_norm:
+                value = model.memory.read_norm(value)
+            shift = model.memory.out(value.flatten(-2))
+            if model.arm != "A4":
+                shift = model.reader.remote_q(model.second_norm(model.first_ffn(shift)))
+            scores = shift @ out.addresses[i].T / math.sqrt(model.width)
+            ce.append(F.cross_entropy(scores, pages, reduction="none")[pages >= 0])
+    mse, matches = torch.cat(mse), torch.cat(matches)
+    losses = {"qk": (mse[matches].mean() + mse[~matches].mean()) / 2}
+    if ce:
+        losses["va"] = torch.cat(ce).mean()
+    return losses
+
+
+@pytest.mark.parametrize("arm,norm,condition", [
+    *((arm, True, "two_hop_chain") for arm in ARMS),
+    ("A4", False, "correlated_keys"),
+])
+def test_lexical_alignment_is_raw_only_and_includes_rejected_clauses(arm, norm, condition):
+    # The first hop points to an alias. Correlated keys differ only in relation.
+    batch = generate_batch(2, seq_len=512, seed=28, slice_name=condition)
+    model = _small_model(arm, use_read_norm=norm)
+    if model.memory is None:
+        assert experiment.lexical_alignment_losses(model, batch, None, None) == {}
+        return
+    features = []
+    with model.memory.qkv.register_forward_hook(lambda m, inputs, y: features.append(y)):
+        out = model(batch.tokens, batch.query_positions)
+    projections, = features
+    actual = experiment.lexical_alignment_losses(model, batch, out, projections)
+    expected = _lexical_reference(model, batch, out, projections)
+    torch.testing.assert_close(actual, expected)
+    assert all(torch.isfinite(v) and v.requires_grad for v in actual.values())
+    perturbed = replace(batch, gold_pages=(batch.gold_pages + 1) % batch.num_pages,
+                        gold_payloads=batch.gold_payloads ^ 255, event_labels=~batch.event_labels)
+    raw = SimpleNamespace(tokens=batch.tokens, num_pages=batch.num_pages,
+                          query_positions=batch.query_positions)
+    for probe in (perturbed, raw):
+        other = experiment.lexical_alignment_losses(model, probe, out, projections)
+        torch.testing.assert_close(actual, other, rtol=0, atol=0)
+    writes = batch.tokens.roll(4, 1) == BIND_OPEN
+    grad, = torch.autograd.grad(sum(actual.values()), projections)
+    assert grad.isfinite().all()
+    q, k, v = grad.chunk(3, -1)
+    assert q[:, batch.query_positions].norm() > 0 and k[writes].norm(dim=-1).min() > 0
+    assert not k[~writes].any() and not v[~writes].any()
+    if model.serial:
+        assert v[writes & batch.event_labels].norm() > 0
+        assert v[writes & ~batch.event_labels].norm() > 0
+    else:
+        assert not v.any()
+    empty = replace(batch, tokens=batch.tokens.masked_fill(batch.tokens == BIND_OPEN, 0))
+    losses = experiment.lexical_alignment_losses(model, empty, out, projections)
+    assert all(value.item() == 0 for value in losses.values())
+
+
 @pytest.fixture
 def deterministic_cuda():
     # Even eager vs eager can differ after AdamW amplifies CUDA reduction noise.
@@ -719,16 +942,20 @@ def deterministic_cuda():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
 @pytest.mark.parametrize("arm", ["A0", "A2", "A4", "A7"])
 @pytest.mark.parametrize("regime", ["standard_revision", "residual_contention"])
-@pytest.mark.parametrize("supervision", ["route_only", "route_plus_event"])
+@pytest.mark.parametrize("supervision", ["route_only", "route_plus_event", "path_c"])
 def test_cuda_graph_matches_eager_train_and_evaluate(
         arm, regime, supervision, monkeypatch, deterministic_cuda):
-    # Alternate query counts often enough to warm and replay both graphs in
-    # 12 steps. Sweep batches also change the positions within the Q=2 bucket.
+    # Each query count needs two warmups and at least two replays per routing
+    # mode. Sweep batches also change the positions within the Q=2 bucket.
     monkeypatch.setattr(experiment, "TRAIN_MIX", (
         experiment.PRIMARY, "global_rule_compatible", "offset_and_lag_sweep", "global_rule_compatible",
     ))
-    options = ["--pilot", "--steps", "12", "--device", "cuda", "--regime", regime,
+    path_c = supervision == "path_c"
+    steps = 20 if path_c else 12
+    options = ["--pilot", "--steps", str(steps), "--device", "cuda", "--regime", regime,
                "--aux-supervision", supervision, "--eval-batch-size", "2"]
+    if path_c:
+        options += ["--soft-fraction", ".5", "--stratified-event", "--lexical-align"]
     fast = experiment.parse_args(options)
     slow = experiment.parse_args([*options, "--no-cuda-graph"])
     fast.seq_len = slow.seq_len = 512
@@ -747,9 +974,13 @@ def test_cuda_graph_matches_eager_train_and_evaluate(
     expected = experiment.train(eager, slow, regime, 100_000_000)
     assert not replays
     actual = experiment.train(graphed, fast, regime, 100_000_000)
-    assert len(replays) == 2 and min(replays.values()) >= 2
-    assert len(actual) == len(expected) == 12
-    assert [r["step"] for r in actual if "gradient_cosines" in r] == [1, 7, 12]
+    assert len(replays) == (4 if path_c else 2) and min(replays.values()) >= 2
+    assert len(actual) == len(expected) == steps
+    assert [r["step"] for r in actual if "gradient_cosines" in r] == [1, steps // 2 + 1, steps]
+    assert [r["soft_routing"] for r in actual] == [path_c and i < steps // 2 for i in range(steps)]
+    if path_c:
+        terms = {"task", "route"} if arm == "A0" else {"task", "route", "event", "qk", "va"}
+        assert all(record["terms"].keys() == terms for record in actual)
     assert max(abs(a["loss"] - b["loss"]) for a, b in zip(actual, expected)) < 1e-4
     differences = [(a.detach() - b.detach()).abs().max()
                    for a, b in zip(graphed.parameters(), eager.parameters())]
@@ -770,6 +1001,25 @@ def test_cuda_graph_matches_eager_train_and_evaluate(
                 assert actual[key] is None
             else:
                 assert abs(actual[key] - value) < 1e-5, key
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_path_c_captures_both_routing_modes_at_4096(monkeypatch, deterministic_cuda):
+    args = experiment.parse_args(["--smoke", "--device", "cuda", "--steps", "10",
+                                  "--aux-supervision", "path_c", "--soft-fraction", ".5"])
+    monkeypatch.setattr(experiment, "TRAIN_MIX", (experiment.PRIMARY,))
+    calls = Counter()
+    replay = torch.cuda.CUDAGraph.replay
+
+    def count(graph):
+        calls[id(graph)] += 1
+        return replay(graph)
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", count)
+    history = experiment.train(Phase2Model("A4").cuda(), args, "standard_revision", 100_000_000)
+    assert len(calls) == 2 and min(calls.values()) >= 2
+    assert [row["soft_routing"] for row in history] == [True] * 5 + [False] * 5
+    assert all(math.isfinite(row["loss"]) for row in history)
 
 
 @torch.no_grad()
@@ -931,11 +1181,19 @@ def test_gdn_chunk_wy_against_tokenwise_reference():
     torch.testing.assert_close(actual_reads, torch.cat(expected, -1).mT, rtol=1e-4, atol=2e-6)
 
 
+@pytest.mark.parametrize("full_admission,read_norm", product((False, True), repeat=2))
 @torch.no_grad()
-def test_mode_s_replay_matches_batch001_sequential_reference():
-    mixer = _small_model("A4", chunk_size=1).memory
+def test_mode_s_replay_matches_batch001_sequential_reference(full_admission, read_norm):
+    mixer = _small_model("A4", chunk_size=1, full_admission=full_admission,
+                         use_read_norm=read_norm).memory
     x = torch.randn(2, 19, 32)
-    shift, logits, _, cache = mixer(x)
+    if full_admission:
+        calls = []
+        with mixer.admission_ctx.register_forward_hook(lambda m, args, y: calls.append(y.shape)):
+            shift, logits, _, cache = mixer(x)
+        assert calls == [x.shape]
+    else:
+        shift, logits, _, cache = mixer(x)
     context, _ = mixer._context(x, None)
 
     def split(z):
@@ -943,15 +1201,19 @@ def test_mode_s_replay_matches_batch001_sequential_reference():
 
     def admission(features, support, response, innovation):
         signals = torch.stack((support, response, innovation), -1)
+        if full_admission:
+            return mixer.admission_out(F.silu(features + mixer.admission_stats(signals))).squeeze(-1)
         return mixer.admission(torch.cat((features, signals), -1)).squeeze(-1)
 
     q, k, v = map(split, mixer.qkv(context).chunk(3, -1))
     blank = torch.zeros(2, 2, 16, 16)
-    ref = mode_s_forward(blank, blank, q, F.normalize(q, dim=-1), k, v, split(context),
+    features = mixer.admission_ctx(context) if full_admission else context
+    ref = mode_s_forward(blank, blank, q, F.normalize(q, dim=-1), k, v, split(features),
                          torch.eye(16), admission, tau=.4, max_frob_norm=16.)
     torch.testing.assert_close(cache.state, (ref.M, ref.G))
     torch.testing.assert_close(logits, ref.logits.transpose(1, 2))
-    expected = mixer.out(mixer.gamma(context).sigmoid() * ref.r.transpose(1, 2).reshape_as(x))
+    read = mixer.read_norm(ref.r) if read_norm else ref.r
+    expected = mixer.out(mixer.gamma(context).sigmoid() * read.transpose(1, 2).reshape_as(x))
     torch.testing.assert_close(shift, expected)
 
 
@@ -1096,7 +1358,7 @@ def test_gate2_confirmation_requires_paired_evidence_at_both_lengths():
     weak = _runs([.50] * 5, length=16384)
     for incomplete in (gate2(_runs(quality, pairs=2047), eval_pairs=2047),
                        gate2(_runs([.44] * 3), eval_pairs=2048),
-                       gate2(_runs([.50] * 5), eval_pairs=2048), gate2(first, eval_pairs=2048, smoke=True)):
+                       gate2(first, eval_pairs=2048, smoke=True)):
         assert gate2(rows, seq_len=16384, eval_pairs=2048, prior_4k=incomplete)["status"] == pilot
     for underpowered in (_runs([.44] * 3), _runs([.44] * 4)):
         assert gate2(underpowered, seq_len=16384, eval_pairs=2048, prior_4k=prior)["status"] == pilot
@@ -1113,6 +1375,129 @@ def test_gate2_confirmation_requires_paired_evidence_at_both_lengths():
         if row["arm"] == "A4":
             row["trained"]["primary"].update(control_payload_accuracy=0., paired_both_correct=0.)
     assert gate2(rows, seq_len=16384, eval_pairs=2048, prior_4k=prior)["status"] == "GATE2_CONFIRMED_STOP"
+
+
+@pytest.mark.parametrize("first,second,verdict", [
+    ("quality", "efficiency", "STOP"), ("efficiency", "quality", "STOP"),
+    ("efficiency", "efficiency", "PASS"), ("neither", "quality", "STOP"),
+])
+def test_gate2_requires_the_same_route_at_both_lengths(first, second, verdict):
+    def runs(route, length):
+        return _runs([.44 if route == "quality" else .50] * 5,
+                     ms=.84 if route == "efficiency" else 1., length=length)
+
+    prior = gate2(runs(first, 4096), eval_pairs=2048)
+    assert prior["quality_route"] == (first == "quality")
+    assert prior["efficiency_route"] == (first == "efficiency")
+    rows = runs(second, 16384)
+    result = gate2(rows, seq_len=16384, eval_pairs=2048, prior_4k=prior)
+    assert result["quality_route"] == (second == "quality")
+    assert result["efficiency_route"] == (second == "efficiency")
+    assert result["status"] == "GATE2_CONFIRMED_" + verdict
+    if verdict == "STOP":
+        rows[0]["decode"]["ms_per_token"] = None
+        incomplete = gate2(rows, seq_len=16384, eval_pairs=2048, prior_4k=prior)
+        assert incomplete["status"] == "PILOT_3SEED_PRELIMINARY"
+
+
+@pytest.mark.parametrize("competitor", experiment.COMPETITORS)
+def test_gate2_local_guard_applies_to_both_routes(competitor):
+    rows = _runs([.44] * 3, ms=.84)
+    for row in rows:
+        row["regime"] = "residual_contention"
+        value = .81 if row["arm"] == competitor else .80
+        row["trained"]["primary"]["local_probe_accuracy"] = value
+    at_margin = gate2(rows, eval_pairs=2048)
+    assert at_margin["quality_route"] and at_margin["efficiency_route"]
+    comparison = at_margin["comparisons"][competitor]
+    assert comparison["local_probe_difference_pp"]["mean"] == pytest.approx(-1.)
+    assert comparison["local_noninferiority"]
+    for row in rows:
+        if row["arm"] == competitor:
+            row["trained"]["primary"]["local_probe_accuracy"] += .0001
+    beyond = gate2(rows, eval_pairs=2048)
+    assert not beyond["quality_route"] and not beyond["efficiency_route"]
+    assert not beyond["comparisons"][competitor]["local_noninferiority"]
+    del rows[0]["trained"]["primary"]["local_probe_accuracy"]
+    assert gate2(rows, eval_pairs=2048)["status"] == "HOLD"
+
+
+def test_gate2_copy_metrics_pool_hits_and_intersect_the_same_pairs_across_serial_arms():
+    # Each digit stores 2*H + Y for one pair. Only pairs 0 and 1 of seed 0
+    # are retrieved correctly by every serial arm.
+    outcomes = {"A4": ("3230", "3000"), "A3": ("2303", "0300"),
+                "A2": ("3320", "3300"), "A7": ("3333", "0000")}
+    rows = _runs([.44, .44], pairs=4)
+    for row in rows:
+        code = outcomes[row["arm"]][row["seed"]]
+        values = torch.tensor(list(map(int, code)))
+        pair = {"paired_both_correct": values % 2 == 1, "paired_pages_both_correct": values >= 2}
+        metrics = experiment._aggregate([pair], retain_pairs=True)
+        assert metrics["paired_outcomes"] == code
+        row["trained"]["primary"].update(metrics)
+    report = gate2(rows, eval_pairs=4)
+    assert report["common_hit_pairs"] == 2
+    pooled = report["copy_metrics"]["A4"]
+    assert pooled["paired_pages_both_correct"] == .5
+    assert pooled["paired_both_correct"] == 3 / 8
+    assert pooled["conditional_copy_given_paired_pages"] == .75
+    assert pooled["common_hit_copy_accuracy"] == .5
+    assert report["copy_metrics"]["A7"]["common_hit_copy_accuracy"] == 1.
+    rows[0]["data_seeds"]["primary"] += 1
+    unpaired = gate2(rows, eval_pairs=4)
+    assert unpaired["common_hit_pairs"] is None
+    assert unpaired["copy_metrics"]["A4"]["common_hit_copy_accuracy"] is None
+
+
+def test_gate2_load_prior_checks_new_protocol_fields_and_supports_legacy_defaults(monkeypatch):
+    args = experiment.parse_args(["--confirm", "--seq-len", "16384", "--prior-4k", "prior.json",
+                                  "--device", "cpu", "--regime", "standard_revision"])
+    fields = dict(full_admission=False, use_read_norm=False, reader_warmup=True,
+                  lambda_a=.25, lexical_align=True, stratified_event=True, soft_fraction=.4)
+    legacy = {k: v for k, v in vars(args).items() if k not in fields}
+    prior = {"run_type": "confirmation", "regime": args.regime, "hardware": "cpu",
+             "arguments": {**legacy, "seq_len": 4096}, "runs": _runs([.44] * 5)}
+    monkeypatch.setattr(experiment, "Path", lambda path: SimpleNamespace(read_text=lambda: json.dumps(prior)))
+    assert experiment.load_prior(args, "cpu")["quality_route"]
+    for field, mismatch in fields.items():
+        prior["arguments"][field] = mismatch
+        with pytest.raises(ValueError):
+            experiment.load_prior(args, "cpu")
+        del prior["arguments"][field]
+    args.reader_warmup = prior["arguments"]["reader_warmup"] = True
+    hashes = {seed: f"{seed + 1:064x}" for seed in args.seeds}
+    prior["reader_warmups"] = [
+        dict(seed=seed, passed=True, payload_exact_accuracy=1., shared_reader_sha256=digest,
+             held_out_examples=256, perturbation_scale=1., steps=240, archives_per_batch=16)
+        for seed, digest in hashes.items()
+    ]
+    for run in prior["runs"]:
+        run["shared_reader_sha256"] = hashes[run["seed"]]
+    assert experiment.load_prior(args, "cpu")["reader_hashes"] == hashes
+    prior["runs"][0]["shared_reader_sha256"] = hashes[1]
+    with pytest.raises(ValueError):
+        experiment.load_prior(args, "cpu")
+
+
+def test_conditional_copy_pools_counts_and_handles_no_paired_page_hits():
+    def score(pages, copied):
+        batch = generate_batch(len(pages), seq_len=512, seed=18)
+        out = _small_model("A4")(batch.tokens, batch.query_positions)
+        selected, payload = batch.gold_pages.clone(), batch.gold_payloads.clone()
+        selected[::2, 0] ^= ~torch.tensor(pages)
+        payload[1::2, 0, 0] ^= ~torch.tensor(copied)
+        return _metrics(out._replace(route_logits=F.one_hot(selected, batch.num_pages).float(),
+                                     payload_logits=F.one_hot(payload, 256).float()), batch)
+
+    first = score([True], [True])
+    second = score([True, True, True, False], [False, False, False, True])
+    result = experiment._aggregate([first, second])
+    assert result["paired_pages_both_correct"] == 4 / 5
+    assert result["paired_both_correct"] == 2 / 5
+    assert result["conditional_copy_given_paired_pages"] == 1 / 4
+    no_hits = experiment._aggregate([score([False], [True])])
+    assert no_hits["conditional_copy_given_paired_pages"] is None
+    json.dumps(no_hits, allow_nan=False)
 
 
 def test_paired_exact_metric_demands_all_four_bytes_in_both_worlds():

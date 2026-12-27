@@ -14,11 +14,16 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .core import signed_norm
 from .phase2_benchmark import (
-    BIND_OPEN, BYTE_START, LAGS, MOD_A0, MOD_B0, PAGE_SIZE, REGIMES, SHORT_CLAUSES, SLICES,
-    generate_batch, short_control_batch,
+    ALIAS_START, BIND_OPEN, BYTE_START, FILLER_START, ID_START, LAGS, MOD_A0, MOD_B0,
+    PAGE_SIZE, QUERY_CLOSE, QUERY_OPEN, REC_OPEN, REC_SEP, REGIMES, REL_START,
+    RULE_OPEN, SHORT_CLAUSES, SLICES, VOCAB_SIZE, generate_batch, short_control_batch,
 )
-from .phase2_models import ARMS, Phase2Model
+from .phase2_models import (
+    ARMS, Phase2Model, StandaloneCopyReader, load_shared_reader_state_dict,
+    shared_reader_sha256, shared_reader_state_dict,
+)
 
 
 PRIMARY = "single_alias_flip"
@@ -30,18 +35,86 @@ TRAIN_MIX = (
 )
 
 
-def loss_terms(out, batch, aux_supervision="route_only") -> dict[str, Tensor]:
+def _group_mean(loss, *masks):
+    """Give each nonempty group equal weight without data-dependent shapes."""
+    counts = torch.stack([mask.sum() for mask in masks])
+    totals = torch.stack([(loss * mask).sum() for mask in masks])
+    return (totals / counts.clamp_min(1)).sum() / (counts > 0).sum().clamp_min(1)
+
+
+def stratified_event_loss(logits, tokens, event_labels):
+    """Balance valid events, rejected clauses and non-candidate background."""
+    opener = tokens.roll(4, 1)
+    candidate = (opener == BIND_OPEN) | (opener == RULE_OPEN)
+    positive = event_labels.bool()
+    targets = positive.unsqueeze(-1).expand_as(logits).float()
+    loss = F.binary_cross_entropy_with_logits(logits, targets, reduction="none").mean(-1)
+    return _group_mean(loss, positive, candidate & ~positive, ~candidate)
+
+
+def lexical_alignment_losses(model, batch, out, projections) -> dict[str, Tensor]:
+    """Path C amendment to §3.1.4. Learn raw clause equality without resolving it.
+
+    Both accepted and rejected mentions contribute. The projections come from
+    the actual causal mixer forward, including any optional prefix blocks.
+    """
+    memory = model.memory
+    if memory is None:
+        return {}
+    tokens, positions = batch.tokens, batch.query_positions
+    candidate = tokens.roll(4, 1) == BIND_OPEN
+    # Clauses occupy eight tokens each. Even the largest benchmark churn
+    # slice has at most 228 mentions. Padding stays masked during capture.
+    indices = candidate.int().topk(min(tokens.size(1) // 8, 256), dim=1).indices
+    valid = candidate.gather(1, indices)
+    rows = torch.arange(len(tokens), device=tokens.device)[:, None]
+    q, k, v = projections.chunk(3, -1)
+
+    def heads(tensor):
+        return tensor.unflatten(-1, (model.heads, -1))
+
+    query = F.normalize(heads(q.index_select(1, positions)), dim=-1)
+    key = F.normalize(heads(k[rows, indices]), dim=-1)
+    similarity = torch.einsum("bqhd,bchd->bqch", query, key)
+    same = ((tokens[:, positions - 2, None] == tokens[rows, indices - 3][:, None])
+            & (tokens[:, positions - 1, None] == tokens[rows, indices - 2][:, None]))
+    mse = (similarity - same.unsqueeze(-1).float()).square().mean(-1)
+    losses = {"qk": _group_mean(mse, valid[:, None] & same, valid[:, None] & ~same)}
+    if not model.serial:
+        # A1 adds its read after routing, so there is no value-to-address path.
+        return losses
+
+    headers = tokens[:, :batch.num_pages * PAGE_SIZE].unflatten(1, (batch.num_pages, PAGE_SIZE))
+    matches = ((tokens[rows, indices - 1][:, :, None] == headers[:, None, :, 1])
+               & (tokens[rows, indices][:, :, None] == headers[:, None, :, 2]))
+    value = heads(v[rows, indices])
+    if memory.editable:
+        value = signed_norm(value)[0]
+    direction = memory.project_read(value)
+    if model.arm != "A4":
+        direction = model.reader.remote_q(model.second_norm(model.first_ffn(direction)))
+    scores = (direction @ out.addresses.mT) / math.sqrt(model.width)
+    page = matches.long().argmax(-1)
+    ce = F.cross_entropy(scores.transpose(1, 2), page, reduction="none")
+    losses["va"] = _group_mean(ce, valid & matches.any(-1))
+    return losses
+
+
+def loss_terms(out, batch, aux_supervision="route_only", *, stratified_event=False) -> dict[str, Tensor]:
     """Labels enter here, after the model has routed and read its single page."""
-    if aux_supervision not in ("route_only", "route_plus_event"):
+    if aux_supervision not in ("route_only", "route_plus_event", "path_c"):
         raise ValueError("Unknown supervision policy")
     task = F.cross_entropy(out.payload_logits.flatten(0, -2), batch.gold_payloads.flatten())
     if out.local_logits is not None:
         task = task + F.cross_entropy(out.local_logits[:, 0], batch.local_values)
     route = F.cross_entropy(out.route_logits.flatten(0, 1), batch.gold_pages.flatten())
     terms = {"task": task, "route": route}
-    if aux_supervision == "route_plus_event" and out.event_logits is not None:
-        labels = batch.event_labels.unsqueeze(-1).expand_as(out.event_logits)
-        terms["event"] = F.binary_cross_entropy_with_logits(out.event_logits, labels.float())
+    if aux_supervision != "route_only" and out.event_logits is not None:
+        if stratified_event or aux_supervision == "path_c":
+            terms["event"] = stratified_event_loss(out.event_logits, batch.tokens, batch.event_labels)
+        else:
+            labels = batch.event_labels.unsqueeze(-1).expand_as(out.event_logits)
+            terms["event"] = F.binary_cross_entropy_with_logits(out.event_logits, labels.float())
     return terms
 
 
@@ -108,24 +181,36 @@ def train(model, args, regime, seed):
     capture = _use_cuda_graph(args) and args.batch_size <= 4 and args.steps >= 10
     graphs = {}
     if capture:
-        # The two shapes run serially. Their inputs and gradients live outside
+        # The query and routing buckets run serially. Inputs and gradients live outside
         # the pool, and we read every loss before replaying another graph.
         pool = torch.cuda.graph_pool_handle()
     labels = ["gold_pages", "gold_payloads"]
     if model.local_head is not None:
         labels.append("local_values")
-    if args.aux_supervision == "route_plus_event" and model.memory is not None:
+    if args.aux_supervision in ("route_plus_event", "path_c") and model.memory is not None:
         labels.append("event_labels")
+    lexical = args.lexical_align and model.memory is not None
+    soft_steps = int(args.steps * args.soft_fraction)
 
     def backward(batch, diagnostics=None):
         # Both query counts and eager diagnostics share the grad addresses
         # populated by warmup. Capture the in-place zeros as part of each graph.
         optimizer.zero_grad(set_to_none=not capture)
-        prediction = model(batch.tokens, positions=batch.query_positions)
-        terms = loss_terms(prediction, batch, args.aux_supervision)
+        observed = []
+        hook = (model.memory.qkv.register_forward_hook(
+            lambda module, inputs, output: observed.append(output)
+        ) if lexical else nullcontext())
+        with hook:
+            prediction = model(batch.tokens, positions=batch.query_positions, soft_routing=soft)
+        terms = loss_terms(prediction, batch, args.aux_supervision,
+                           stratified_event=args.stratified_event)
         total = terms["task"] + args.lambda_r * terms["route"]
         if "event" in terms:
             total = total + args.lambda_e * terms["event"]
+        if lexical:
+            alignment = lexical_alignment_losses(model, batch, prediction, observed[0])
+            terms.update(alignment)
+            total = total + args.lambda_a * sum(alignment.values())
         if diagnostics is not None:
             diagnostics["gradient_cosines"] = _gradient_cosines(model, terms)
         total.backward()
@@ -138,13 +223,15 @@ def train(model, args, regime, seed):
         batch = generate_batch(args.batch_size, seq_len=args.seq_len, regime=regime,
                                seed=seed + step, slice_name=condition, device=args.device,
                                double_flip=alternate if args.batch_size == 1 else None)
-        record = {"step": step + 1, "slice": condition, "lr": schedule.get_last_lr()[0]}
+        soft = step < soft_steps
+        record = {"step": step + 1, "slice": condition, "lr": schedule.get_last_lr()[0],
+                  "soft_routing": soft}
         diagnostic = args.pilot and step in (0, args.steps // 2, args.steps - 1)
         if capture and not diagnostic:
-            q = batch.query_positions.numel()
-            if q not in graphs:
-                graphs[q] = _BatchGraph(args.device, warmups=2, labels=labels, pool=pool)
-            total, terms = graphs[q].run(backward, batch)
+            bucket = (batch.query_positions.numel(), soft)
+            if bucket not in graphs:
+                graphs[bucket] = _BatchGraph(args.device, warmups=2, labels=labels, pool=pool)
+            total, terms = graphs[bucket].run(backward, batch)
         else:
             # A large warmup can leave a second activation set cached on the
             # side stream. Reclaim it before the eager diagnostic needs a third.
@@ -272,17 +359,27 @@ def _interchange(base, swapped, batch):
     }
 
 
-def _aggregate(rows):
+def _aggregate(rows, *, retain_pairs=False):
     # When a quoted or restored binding leaves no stale page, report null.
     columns = {k: torch.cat([row[k] for row in rows]) for k in rows[0]}
     means = torch.stack([v.double().mean() if v.numel() else v.new_zeros((), dtype=torch.double)
                          for v in columns.values()]).tolist()
-    return {k: mean if columns[k].numel() else None for k, mean in zip(columns, means)}
+    result = {k: mean if columns[k].numel() else None for k, mean in zip(columns, means)}
+    if "paired_pages_both_correct" in columns and "paired_both_correct" in columns:
+        hits = columns["paired_pages_both_correct"].bool()
+        copies = columns["paired_both_correct"].bool()
+        count, joint = torch.stack((hits.sum(), (copies & hits).sum())).tolist()
+        result.update(pair_count=hits.numel(), paired_page_hits=count, paired_copy_hits=joint,
+                      conditional_copy_given_paired_pages=joint / count if count else None)
+        if retain_pairs:
+            # Keep trial order for the intersection of all four serial arms.
+            result["paired_outcomes"] = "".join(map(str, (2 * hits.long() + copies).tolist()))
+    return result
 
 
 @torch.inference_mode()
 def evaluate(model, args, regime, seed, pairs, condition=PRIMARY, *, swaps=False,
-             oracle=False, _sweep_graph=None, **episode_options):
+             oracle=False, retain_pairs=False, _sweep_graph=None, **episode_options):
     model.eval()
     rows = []
     interventions = {}
@@ -331,7 +428,8 @@ def evaluate(model, args, regime, seed, pairs, condition=PRIMARY, *, swaps=False
                                      object_only=condition == "object_only"))
         rows.append(row)
     del graph
-    return _aggregate(rows), {key: _aggregate(values) for key, values in interventions.items()}
+    return (_aggregate(rows, retain_pairs=retain_pairs),
+            {key: _aggregate(values) for key, values in interventions.items()})
 
 
 def intervention_controls(model, args, regime, seed):
@@ -373,6 +471,7 @@ def offset_and_lag_sweep(model, args, regime, seed):
         if chunk != model.chunk:
             replay = Phase2Model(model.arm, local_probe=regime == "residual_contention",
                                  chunk_size=chunk,
+                                 full_admission=model.full_admission, use_read_norm=model.use_read_norm,
                                  num_local_prefix_blocks=args.num_local_prefix_blocks).to(args.device)
             replay.load_state_dict(model.state_dict())
         cells = []
@@ -389,8 +488,9 @@ def offset_and_lag_sweep(model, args, regime, seed):
                                 _sweep_graph=graph)
             cells.append({"offset_mod_32": offset, "offset": offset % chunk, "lag": lag,
                           **{key: stats[key] for key in ("paired_both_correct", "target_page_accuracy",
-                                                         "paired_pages_both_correct", "D_target",
-                                                         "D_collateral")}})
+                                                         "paired_pages_both_correct",
+                                                         "conditional_copy_given_paired_pages",
+                                                         "D_target", "D_collateral")}})
         results[str(chunk)] = cells
         del graph
     return results
@@ -441,6 +541,51 @@ def _summary(values):
     return {"mean": mean, "ci95": interval}
 
 
+def _copy_metrics(groups, seeds):
+    """Pool paired counts across seeds and intersect hits on identical primary trials."""
+    primary = {arm: [rows[s]["trained"]["primary"] for s in seeds]
+               for arm, rows in groups.items()}
+    result = {}
+    for arm, rows in primary.items():
+        complete = all("pair_count" in row for row in rows)
+        total = sum(row["pair_count"] for row in rows) if complete else 0
+        hits = sum(row["paired_page_hits"] for row in rows) if complete else 0
+        joint = sum(row["paired_copy_hits"] for row in rows) if complete else 0
+        # Older equal-size runs stored marginal rates only. Those rates do
+        # not identify the joint probability needed for conditional copying.
+        page_rate = None
+        if total:
+            copy_rate = sum(row["pair_count"] * row["paired_both_correct"] for row in rows) / total
+            page_rate = hits / total
+        else:
+            copy_rate = statistics.mean(row["paired_both_correct"] for row in rows)
+            if all(row.get("paired_pages_both_correct") is not None for row in rows):
+                page_rate = statistics.mean(row["paired_pages_both_correct"] for row in rows)
+        result[arm] = {
+            "paired_both_correct": copy_rate, "paired_pages_both_correct": page_rate,
+            "conditional_copy_given_paired_pages": joint / hits if hits else None,
+            "common_hit_copy_accuracy": None,
+        }
+    common = 0
+    copies = dict.fromkeys(groups, 0)
+    for i, seed in enumerate(seeds):
+        data = {group[seed].get("data_seeds", {}).get("primary") for group in groups.values()}
+        outcomes = [rows[i].get("paired_outcomes") for rows in primary.values()]
+        if (len(data) != 1 or None in data or None in outcomes
+                or len({len(x) for x in outcomes}) != 1):
+            # Older ledgers do not contain aligned pair outcomes.
+            return result, None
+        for trial in zip(*outcomes):
+            if all(x in "23" for x in trial):
+                common += 1
+                for arm, x in zip(groups, trial):
+                    copies[arm] += x == "3"
+    if common:
+        for arm in groups:
+            result[arm]["common_hit_copy_accuracy"] = copies[arm] / common
+    return result, common
+
+
 def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
     """Intersection test across eligible competitors, pairing by training seed.
 
@@ -469,6 +614,17 @@ def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
     def metrics(arm, key):
         return [groups[arm][seed]["trained"]["primary"][key] for seed in seeds]
 
+    rows = [run for group in groups.values() for run in group.values()]
+    regimes = {r.get("regime") for r in rows}
+    if len(regimes) != 1:
+        return {**report, "reason": "Cannot pair different regimes"}
+    report["regime"] = rows[0].get("regime")
+    report["copy_metrics"], report["common_hit_pairs"] = _copy_metrics(groups, seeds)
+    local = None
+    if report["regime"] == "residual_contention":
+        if any(r["trained"]["primary"].get("local_probe_accuracy") is None for r in rows):
+            return {**report, "reason": "Require local probe evidence for residual contention"}
+        local = {arm: metrics(arm, "local_probe_accuracy") for arm in groups}
     accuracy = {arm: metrics(arm, "paired_both_correct") for arm in groups}
     report["strongest_competitor"] = max(COMPETITORS, key=lambda a: statistics.mean(accuracy[a]))
     report["tied_strongest"] = [
@@ -493,17 +649,21 @@ def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
                         for k in ("trainable_params", "estimated_decode_flops"))
             )
             x, y = ours["decode"]["ms_per_token"], other["decode"]["ms_per_token"]
-            if x and y:
+            if all(t is not None and math.isfinite(t) and t > 0 for t in (x, y)):
                 reductions.append(100 * (1 - x / y))
         latency = _summary(reductions) if len(reductions) == len(seeds) else None
         lower = delta["ci95"][0] if delta["ci95"] else -math.inf
+        local_delta = (_summary([100 * (x - y) for x, y in zip(local["A4"], local[arm])])
+                       if local else None)
+        local_ok = local_delta is None or local_delta["mean"] >= -1.0 - 1e-10
         report["comparisons"][arm] = {
             "accuracy_difference_pp": delta, "latency_reduction_pct": latency,
+            "local_probe_difference_pp": local_delta, "local_noninferiority": local_ok,
             "matched_budget": matched,
-            "quality_route": (ready and matched and delta["mean"] >= 5 - 1e-10
+            "quality_route": (ready and matched and local_ok and delta["mean"] >= 5 - 1e-10
                               and lower > 0 and collateral["mean"] <= 2),
-            "efficiency_route": (ready and matched and lower > -1 + 1e-10 and latency is not None
-                                 and latency["mean"] >= 15 - 1e-10),
+            "efficiency_route": (ready and matched and local_ok and lower > -1 + 1e-10
+                                 and latency is not None and latency["mean"] >= 15 - 1e-10),
         }
     comparisons = report["comparisons"].values()
     for route in ("quality_route", "efficiency_route"):
@@ -514,8 +674,6 @@ def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
     # A threshold crossed at a single length is never a Gate 2 decision.
     # Verify the provenance of the paired evaluation, not just CLI defaults.
     report["status"] = "PILOT_3SEED_PRELIMINARY"
-    rows = [run for group in groups.values() for run in group.values()]
-    regimes = {r.get("regime") for r in rows}
     validation = [groups["A4"][s].get("data_seeds", {}).get("primary") for s in seeds]
     paired = all([groups[a][s].get("data_seeds", {}).get("primary") for s in seeds] == validation
                  for a in COMPETITORS)
@@ -530,10 +688,9 @@ def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
     eligible = (len(seeds) >= 5 and (eval_pairs or 0) >= 2048
                 and all(r.get("eval_pairs") == eval_pairs and r.get("seq_len", seq_len) == seq_len
                         for r in rows)
-                and len(regimes) == 1 and None not in regimes and fresh
+                and report["regime"] is not None and fresh
                 and all(item["matched_budget"] for item in comparisons))
-    report.update(eligible_at_length=eligible, primary_data_seeds=validation,
-                  regime=rows[0].get("regime"))
+    report.update(eligible_at_length=eligible, primary_data_seeds=validation)
     if not eligible:
         report["reason"] = "Require five matched seeds and at least 2048 fresh pairs per seed"
         return report
@@ -546,28 +703,34 @@ def gate2(runs, *, smoke=False, seq_len=4096, eval_pairs=None, prior_4k=None):
             and prior.get("criterion") == report["criterion"] and prior.get("eval_pairs", 0) >= 2048
             and len(prior.get("primary_data_seeds", [])) == len(seeds)
             and all(disjoint(x, eval_pairs, y, prior["eval_pairs"])
-                    for x in validation for y in prior["primary_data_seeds"])
-            and (prior.get("quality_route") or prior.get("efficiency_route"))):
+                    for x in validation for y in prior["primary_data_seeds"])):
         report["reason"] = "Need qualifying paired 4K evidence on the same training seeds"
         return report
     report["prior_4k"] = prior
-    if report["quality_route"] or report["efficiency_route"]:
+    same_route_pass = ((prior.get("quality_route") and report["quality_route"])
+                       or (prior.get("efficiency_route") and report["efficiency_route"]))
+    if same_route_pass:
         report["status"] = "GATE2_CONFIRMED_PASS"
-    elif all(item["latency_reduction_pct"] is not None for item in comparisons):
+    elif all(length.get("comparisons", {}).get(arm, {}).get("latency_reduction_pct") is not None
+             for length in (prior, report) for arm in COMPETITORS):
         report["status"] = "GATE2_CONFIRMED_STOP"
     else:
         report["reason"] = "Missing measured CUDA decode latency"
     return report
 
 
-def run_arm(args, regime, arm, seed):
+def run_arm(args, regime, arm, seed, shared_state=None):
     torch.manual_seed(seed)
     start = time.perf_counter()
     gpu = args.device.startswith("cuda")
     if gpu:
         torch.cuda.reset_peak_memory_stats(args.device)
     model = Phase2Model(arm, local_probe=(regime == "residual_contention"),
+                        full_admission=args.full_admission, use_read_norm=args.use_read_norm,
                         num_local_prefix_blocks=args.num_local_prefix_blocks).to(args.device)
+    if args.reader_warmup != (shared_state is not None):
+        raise ValueError("The reader initialization must match the run configuration")
+    digest = load_shared_reader_state_dict(model, shared_state) if shared_state is not None else None
     profile = model.resource_profile(args.seq_len, args.seq_len // 32)
     # Training, validation and stress use disjoint ranges and identical schedules
     # across arms. Regenerate the same validation set at both checkpoints.
@@ -577,12 +740,14 @@ def run_arm(args, regime, arm, seed):
         validation = base + (50_000_000 if args.seq_len == 4096 else 60_000_000)
     initial, _ = evaluate(model, args, regime, validation, args.eval_pairs)
     history = train(model, args, regime, base)
-    final, swaps = evaluate(model, args, regime, validation, args.eval_pairs, swaps=True)
+    final, swaps = evaluate(model, args, regime, validation, args.eval_pairs, swaps=True,
+                            retain_pairs=model.serial)
     controls = intervention_controls(model, args, regime, base + 40_000_000)
     suites = stress_suite(model, args, regime, stress)
     if args.eval_mode_s and arm in ("A3", "A4"):
         # Replay the very same trials and fitted parameters at C=1.
         sequential = Phase2Model(arm, local_probe=regime == "residual_contention", chunk_size=1,
+                                 full_admission=model.full_admission, use_read_norm=model.use_read_norm,
                                  num_local_prefix_blocks=args.num_local_prefix_blocks).to(args.device)
         sequential.load_state_dict(model.state_dict())
         condition = "intra_chunk_double_flip"
@@ -596,6 +761,7 @@ def run_arm(args, regime, arm, seed):
     decode = profile_decode(model, args, regime)
     result = {
         "arm": arm, "seed": seed, "regime": regime, "resource_profile": profile,
+        "shared_reader_sha256": digest,
         "eval_pairs": args.eval_pairs, "seq_len": args.seq_len,
         "data_seeds": {"training": base, "primary": validation, "stress": stress},
         "step0_untrained": {"primary": initial}, "training": history,
@@ -610,6 +776,88 @@ def run_arm(args, regime, arm, seed):
     return result
 
 
+def _copy_examples(count, device):
+    """Each independent record is the only page visible to its query."""
+    tokens = torch.randint(FILLER_START, ALIAS_START, (count, PAGE_SIZE + 4), device=device)
+    tokens[:, 0], tokens[:, 3] = REC_OPEN, REC_SEP
+    tokens[:, 1:3].random_(ID_START, REL_START)
+    tokens[:, 4:8].random_(BYTE_START, VOCAB_SIZE)
+    tokens[:, -4], tokens[:, -1] = QUERY_OPEN, QUERY_CLOSE
+    tokens[:, -3].random_(ALIAS_START, ID_START)
+    tokens[:, -2].random_(REL_START, BYTE_START)
+    return tokens, tokens[:, 4:8] - BYTE_START
+
+
+def _copy_loss(logits, labels, records, attention=None):
+    loss = F.cross_entropy(logits.reshape(-1, 256), labels.flatten())
+    if attention is not None:
+        # Sum probability over all occurrences of the byte, including duplicates.
+        matches = records.unsqueeze(-2) == (labels + BYTE_START).unsqueeze(-1)
+        weights = attention.log_softmax(-1).masked_fill(~matches, -torch.inf)
+        loss = loss - .25 * weights.logsumexp(-1).mean()
+    return loss
+
+
+def standalone_reader_warmup(device, seed, *, steps=240, archives_per_batch=16,
+                             perturbation_scale=1.0, held_out_examples=256, lr=.004):
+    """Stage C1. Unpack each 512-token control archive into 16 single-page examples."""
+    torch.manual_seed(seed)
+    model = StandaloneCopyReader().to(device)
+    # Fit stable within-page roles before the query projection can saturate
+    # the attention softmax on a narrow set of directions.
+    groups = [
+        {"params": [model.reader.role], "lr": 5 * lr},
+        {"params": model.reader.remote_q.parameters(), "lr": lr / 4},
+        {"params": [p for name, p in model.named_parameters()
+                    if name not in ("reader.role", "reader.remote_q.weight")]},
+    ]
+    optimizer = torch.optim.AdamW(groups, lr=lr, fused=str(device).startswith("cuda"))
+    # Keep the copy rate high during alignment, then settle the byte classifiers.
+    decay_steps = max(1, steps // 3)
+    decay = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, decay_steps, eta_min=lr / 10)
+    records_per_archive = 16
+    count = archives_per_batch * records_per_archive
+    for step in range(steps):
+        tokens, labels = _copy_examples(count, device)
+        optimizer.zero_grad(set_to_none=True)
+        logits, attention = model(tokens, perturbation_scale=perturbation_scale, return_attention=True)
+        loss = _copy_loss(logits, labels, tokens[:, :PAGE_SIZE], attention if step < 50 else None)
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+        optimizer.step()
+        if step >= steps - decay_steps:
+            decay.step()
+
+    model.eval()
+    validation = 100_000_000 * (seed + 1) + 70_000_000
+    torch.manual_seed(validation)
+    with torch.inference_mode():
+        tokens, labels = _copy_examples(held_out_examples, device)
+        logits = model(tokens, perturbation_scale=perturbation_scale)
+        correct = logits.argmax(-1) == labels
+        exact = correct.all(-1).float().mean().item()
+    state = shared_reader_state_dict(model)
+    report = {
+        "seed": seed, "steps": steps, "lr": lr, "cosine_decay_steps": decay_steps,
+        "role_lr": 5 * lr, "remote_q_lr": lr / 4,
+        "archives_per_batch": archives_per_batch,
+        "records_per_archive": records_per_archive, "training_examples": steps * count,
+        "warmup_byte_alignment_steps": min(50, steps), "perturbation_scale": perturbation_scale,
+        "evaluation_seed": validation, "held_out_examples": len(tokens),
+        "payload_exact_accuracy": exact, "byte_accuracy": correct.float().mean().item(),
+        "shared_reader_sha256": shared_reader_sha256(state), "passed": exact >= .995,
+    }
+    return state, report
+
+
+def _checked_reader(device, seed, **options):
+    state, report = standalone_reader_warmup(device, seed, **options)
+    print(json.dumps(report, allow_nan=False), flush=True)
+    if not report["passed"]:
+        raise SystemExit("Stage C1 held-out exact copying below 99.5%. Gate 2 remains on hold.")
+    return state, report
+
+
 def oracle_copy_check(args, arm, seed, *, steps, archives):
     """Train only on byte labels with forced pages. No oracle enters a scored run.
 
@@ -619,8 +867,9 @@ def oracle_copy_check(args, arm, seed, *, steps, archives):
     After warmup use only the final 4 x 256 classifier cross entropy.
     """
     torch.manual_seed(seed)
-    model = Phase2Model(arm).to(args.device)
-    lr = .004 if args.short_learning_check else args.lr
+    model = Phase2Model(arm, full_admission=args.full_admission,
+                        use_read_norm=args.use_read_norm).to(args.device)
+    lr = args.lr
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, fused=args.device.startswith("cuda"))
     base = seed * 100_000_000
     warmup = min(50, steps // 3)
@@ -637,11 +886,8 @@ def oracle_copy_check(args, arm, seed, *, steps, archives):
         y = raw[..., 4:8] - BYTE_START
         optimizer.zero_grad(set_to_none=True)
         out = model(tokens, pos, oracle_pages=pages)
-        loss = F.cross_entropy(out.payload_logits.reshape(-1, 256), y.flatten())
-        if step < warmup:
-            matches = raw.unsqueeze(-2) == (y + BYTE_START).unsqueeze(-1)
-            weights = out.oracle_attention_logits.log_softmax(-1).masked_fill(~matches, -torch.inf)
-            loss = loss - .25 * weights.logsumexp(-1).mean()
+        loss = _copy_loss(out.payload_logits, y, raw,
+                          out.oracle_attention_logits if step < warmup else None)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
         optimizer.step()
@@ -715,8 +961,9 @@ def short_learning_check(args, arm, seed, common):
     """Train on fresh episodes, then test hard routing without any supervision."""
     start = time.perf_counter()
     torch.manual_seed(seed)
-    model = Phase2Model(arm).to(args.device)
-    model.load_state_dict(common, strict=False)
+    model = Phase2Model(arm, full_admission=args.full_admission,
+                        use_read_norm=args.use_read_norm).to(args.device)
+    digest = load_shared_reader_state_dict(model, common)
     fast, slow = [], []
     routing = ("memory.", "reader.pool", "reader.address", "embedding.", "first_norm.")
     for name, parameter in model.named_parameters():
@@ -775,7 +1022,8 @@ def short_learning_check(args, arm, seed, common):
                   flush=True)
     validation = base + 20_000_000
     stats = short_metrics(model, args, validation)
-    return {"arm": arm, "seed": seed, "soft_steps": args.steps, "training": history,
+    return {"arm": arm, "seed": seed, "shared_reader_sha256": digest,
+            "soft_steps": args.steps, "training": history,
             "evaluation_seed": validation, "evaluation": stats,
             "seconds": time.perf_counter() - start,
             "passed": min(stats["paired_both_correct"], stats["paired_pages_both_correct"]) >= .70}
@@ -787,7 +1035,7 @@ def learning_controls(args, directory, hardware):
     path = directory / f"{kind}_{args.seq_len}_{'-'.join(args.arms)}.json"
     report = {"run_type": kind, "arguments": vars(args), "hardware": hardware,
               "torch_version": torch.__version__, "gate2": {"status": "HOLD"},
-              "oracle_copy": [], "runs": [], "complete": False}
+              "oracle_copy": [], "reader_warmups": [], "runs": [], "complete": False}
     if not oracle:
         report["scope"] = (
             "Four shuffled bindings and one fresh destination among independently sampled "
@@ -798,14 +1046,15 @@ def learning_controls(args, directory, hardware):
         )
     start = time.perf_counter()
     for seed in args.seeds:
-        for arm in (args.arms if oracle else ["A4"]):
-            model, check = oracle_copy_check(args, arm, seed, steps=args.steps if oracle else 160,
-                                             archives=args.batch_size if oracle else 16)
-            report["oracle_copy"].append(check)
-            print(f"{arm} held-out oracle {check['evaluation']['payload_exact_accuracy']:.2%}",
-                  flush=True)
-        if not oracle:
-            common = {k: v for k, v in model.state_dict().items() if not k.startswith("memory.")}
+        if oracle:
+            for arm in args.arms:
+                _, check = oracle_copy_check(args, arm, seed, steps=args.steps, archives=args.batch_size)
+                report["oracle_copy"].append(check)
+                print(f"{arm} held-out oracle {check['evaluation']['payload_exact_accuracy']:.2%}",
+                      flush=True)
+        else:
+            common, check = _checked_reader(args.device, seed)
+            report["reader_warmups"].append(check)
             for arm in args.arms:
                 result = short_learning_check(args, arm, seed, common)
                 report["runs"].append(result)
@@ -828,13 +1077,24 @@ def parse_args(argv=None):
     mode.add_argument("--confirm", action="store_true", help="Independent five-seed confirmation")
     mode.add_argument("--oracle-copy-check", action="store_true")
     mode.add_argument("--short-learning-check", action="store_true")
+    mode.add_argument("--standalone-reader-check", action="store_true",
+                      help="Check Stage C1 copying on fresh perturbed queries and print JSON")
     parser.add_argument("--prior-4k", help="Completed matching 4K confirmation JSON for a 16K decision")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--no-cuda-graph", action="store_true",
                         help="Use eager training and evaluation for the competitive arms")
     parser.add_argument("--arms")
     parser.add_argument("--regime", choices=REGIMES, help="Default pilot runs both regimes")
-    parser.add_argument("--aux-supervision", choices=("route_only", "route_plus_event", "short_binding"))
+    parser.add_argument("--full-admission", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--read-norm", dest="use_read_norm", action=argparse.BooleanOptionalAction,
+                        default=True)
+    parser.add_argument("--aux-supervision",
+                        choices=("route_only", "route_plus_event", "path_c", "short_binding"))
+    parser.add_argument("--reader-warmup", action="store_true",
+                        help="Initialize every arm from the same verified Stage C1 state per seed")
+    parser.add_argument("--lexical-align", action="store_true")
+    parser.add_argument("--stratified-event", action="store_true")
+    parser.add_argument("--soft-fraction", type=float, help="Fraction of training with soft routing")
     parser.add_argument("--seeds")
     parser.add_argument("--seq-len", type=int)
     parser.add_argument("--num-local-prefix-blocks", type=int, choices=(0, 2), default=0)
@@ -843,6 +1103,7 @@ def parse_args(argv=None):
     parser.add_argument("--lr", type=float)
     parser.add_argument("--lambda-r", type=float, default=1.0)
     parser.add_argument("--lambda-e", type=float, default=0.5)
+    parser.add_argument("--lambda-a", type=float, default=1.0)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--batch-size", type=int, help="Training pairs (independent archives for oracle)")
     parser.add_argument("--eval-batch-size", type=int)
@@ -851,8 +1112,25 @@ def parse_args(argv=None):
     parser.add_argument("--sweep-pairs", type=int, help="Pairs per offset and lag cell")
     args = parser.parse_args(argv)
     control = args.oracle_copy_check or args.short_learning_check
+    if args.standalone_reader_check:
+        for field, default in (("steps", 240), ("batch_size", 16), ("eval_pairs", 256),
+                               ("lr", .004), ("seq_len", PAGE_SIZE + 4)):
+            if getattr(args, field) is None:
+                setattr(args, field, default)
+        if args.seq_len != PAGE_SIZE + 4:
+            parser.error("The standalone reader takes one 16-token page and a four-token query")
     if args.aux_supervision is None:
         args.aux_supervision = "short_binding" if args.short_learning_check else "route_only"
+    path_c = args.aux_supervision == "path_c"
+    args.lexical_align |= path_c
+    args.stratified_event |= path_c
+    args.reader_warmup |= args.standalone_reader_check or args.short_learning_check
+    if args.soft_fraction is None:
+        args.soft_fraction = .6 if path_c else 0.
+    if not 0 <= args.soft_fraction <= 1:
+        parser.error("Soft routing fraction must be in [0, 1]")
+    if not math.isfinite(args.lambda_a) or args.lambda_a < 0:
+        parser.error("Lexical weight must be finite and nonnegative")
     if (args.aux_supervision == "short_binding") != args.short_learning_check:
         parser.error("short_binding supervision is exclusive to --short-learning-check")
     serial = ("A2", "A3", "A4", "A7")
@@ -863,7 +1141,8 @@ def parse_args(argv=None):
         parser.error(f"Choose distinct arms from {','.join(ARMS)}")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         parser.error("CUDA requested but unavailable")
-    default_seeds = "0" if args.smoke or control else ("0,1,2,3,4" if args.confirm else "0,1,2")
+    default_seeds = ("0" if args.smoke or control or args.standalone_reader_check
+                     else ("0,1,2,3,4" if args.confirm else "0,1,2"))
     args.seeds = [int(s) for s in (args.seeds or default_seeds).split(",")]
     if len(args.seeds) != len(set(args.seeds)) or min(args.seeds) < 0:
         parser.error("Use distinct nonnegative training seeds")
@@ -894,7 +1173,7 @@ def parse_args(argv=None):
     if args.prior_4k and (not args.confirm or args.seq_len != 16384 or not args.regime):
         parser.error("Use --prior-4k with --confirm --seq-len 16384 and the matching --regime")
     if control and (args.seq_len not in range(512, 1025, 32) or args.num_local_prefix_blocks
-                    or args.regime == REGIMES[1] or args.aux_supervision == "route_plus_event"
+                    or args.regime == REGIMES[1] or args.aux_supervision in ("route_plus_event", "path_c")
                     or not set(args.arms).issubset(serial)):
         parser.error("Use 512–1024 tokens, serial arms and two blocks for standard learning controls")
     return args
@@ -908,11 +1187,30 @@ def load_prior(args, hardware):
     config = prior["arguments"]
     fields = ("steps", "aux_supervision", "batch_size", "num_local_prefix_blocks",
               "lr", "lambda_r", "lambda_e")
+    defaults = {"full_admission": True, "use_read_norm": True, "reader_warmup": False,
+                "lambda_a": 1., "lexical_align": False, "soft_fraction": 0.,
+                "stratified_event": False}
     if (prior["run_type"] != "confirmation" or config["seq_len"] != 4096
             or prior["hardware"] != hardware or prior["regime"] != args.regime
-            or any(config[k] != getattr(args, k) for k in fields)):
+            or any(config[k] != getattr(args, k) for k in fields)
+            or any(config.get(k, default) != getattr(args, k, default)
+                   for k, default in defaults.items())):
         raise ValueError("Prior ledger is not a matching 4K confirmation")
-    return gate2(prior["runs"], seq_len=4096, eval_pairs=config["eval_pairs"])
+    report = gate2(prior["runs"], seq_len=4096, eval_pairs=config["eval_pairs"])
+    if config.get("reader_warmup"):
+        checks = prior.get("reader_warmups", [])
+        hashes = {check["seed"]: check["shared_reader_sha256"] for check in checks}
+        if (len(checks) != len(hashes) or set(hashes) != set(args.seeds)
+                or any(not check["passed"] or check["payload_exact_accuracy"] < .995
+                       or check["held_out_examples"] != 256 or check["perturbation_scale"] != 1.
+                       or check["steps"] != 240 or check["archives_per_batch"] != 16
+                       for check in checks)
+                or any(not run.get("shared_reader_sha256")
+                       or run["shared_reader_sha256"] != hashes.get(run["seed"])
+                       for run in prior["runs"])):
+            raise ValueError("Prior ledger lacks matching Stage C1 checkpoints")
+        report["reader_hashes"] = hashes
+    return report
 
 
 def main():
@@ -924,6 +1222,11 @@ def main():
         hardware = torch.cuda.get_device_name(args.device)
     else:
         hardware = args.device
+    if args.standalone_reader_check:
+        for seed in args.seeds:
+            _checked_reader(args.device, seed, steps=args.steps, archives_per_batch=args.batch_size,
+                            held_out_examples=args.eval_pairs, lr=args.lr)
+        return
     directory = Path(__file__).parent / "runs" / "phase2_gate2"
     directory.mkdir(parents=True, exist_ok=True)
     if args.oracle_copy_check or args.short_learning_check:
@@ -931,6 +1234,7 @@ def main():
     mode = "smoke" if args.smoke else ("confirmation" if args.confirm else "pilot")
     prior = load_prior(args, hardware)
     regimes = [args.regime] if args.regime else ([REGIMES[0]] if args.smoke else REGIMES)
+    warmups = {}
     for regime in regimes:
         start = time.perf_counter()
         runs = []
@@ -944,6 +1248,9 @@ def main():
                           "gradient_clip": 1.0, "slice_schedule": TRAIN_MIX},
             "conventions": {
                 "accuracy": "Gate 2 requires exact 32-bit matches in both worlds on the same pair",
+                "paired_outcomes": "One digit per primary pair, 2 times paired page hit plus paired exact copy",
+                "conditional_copy_given_paired_pages": "Pooled joint successes divided by paired page hits, null without hits",
+                "common_hit_copy_accuracy": "Paired exact copy on the intersection of A2, A3, A4 and A7 page hits",
                 "KL": "control || revision and host || intervention, in nats",
                 "stale": "Only changed targets count. Null when no stale page exists.",
                 "key_geometry": "Per-head eigenspectrum entropy rank and pairwise cosine >= 0.9 among eight initial writes",
@@ -952,9 +1259,21 @@ def main():
                 "reads": "Logical FP32 model and cache reads averaged over one chunk, excluding temporary activations and hardware rereads",
                 "memory": "Peak PyTorch allocated bytes divided by 2**20",
             },
-            "runs": runs,
+            "reader_warmups": [], "runs": runs,
         }
         name = f"{mode}_{regime}_{args.aux_supervision}_{args.seq_len}"
+        if not args.full_admission:
+            name += "_head_admission"
+        if not args.use_read_norm:
+            name += "_no_read_norm"
+        if args.reader_warmup:
+            name += "_warm"
+        if args.stratified_event and args.aux_supervision != "path_c":
+            name += "_stratified"
+        if args.lexical_align:
+            name += f"_lexical{args.lambda_a:g}"
+        if args.soft_fraction or args.aux_supervision == "path_c":
+            name += f"_soft{args.soft_fraction:g}"
         if args.num_local_prefix_blocks:
             name += "_4block"
         if args.eval_mode_s:
@@ -963,8 +1282,16 @@ def main():
             name += "_" + "-".join(args.arms)
         path = directory / f"{name}.json"
         for seed in args.seeds:
+            shared = None
+            if args.reader_warmup:
+                if seed not in warmups:
+                    warmups[seed] = _checked_reader(args.device, seed)
+                shared, check = warmups[seed]
+                if prior and prior["reader_hashes"][seed] != check["shared_reader_sha256"]:
+                    raise ValueError("Stage C1 checkpoint differs from the paired 4K seed")
+                report["reader_warmups"].append(check)
             for arm in args.arms:
-                runs.append(run_arm(args, regime, arm, seed))
+                runs.append(run_arm(args, regime, arm, seed, shared))
                 report["gate2"] = gate2(runs, smoke=args.smoke, seq_len=args.seq_len,
                                         eval_pairs=args.eval_pairs, prior_4k=prior)
                 report["seconds"] = time.perf_counter() - start
