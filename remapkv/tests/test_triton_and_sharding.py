@@ -325,6 +325,32 @@ def test_donor_swaps_and_null_pairs(monkeypatch, arm):
 
 
 @cuda
+@torch.no_grad()
+def test_editable_unit_chunk_eval_parity_and_guards(monkeypatch):
+    monkeypatch.delenv("REMAPKV_DISABLE_TRITON", raising=False)
+    torch.manual_seed(19)
+    mixer = models.RecurrentMixer("A4", 128, 4, 1).cuda().eval()
+    x = torch.randn(2, 64, 128, device="cuda")
+    monkeypatch.setenv("REMAPKV_DISABLE_TRITON", "1")
+    ref = mixer(x)
+    monkeypatch.delenv("REMAPKV_DISABLE_TRITON")
+    before = scans.launch_counts()["editable"]
+    actual = mixer(x)
+    assert scans.launch_counts()["editable"] == before + 1
+    for a, b in zip(actual[:2], ref[:2]):
+        torch.testing.assert_close(a, b, atol=8e-6, rtol=3e-5)
+    torch.testing.assert_close(actual[3].state[0], ref[3].state[0], atol=8e-6, rtol=3e-5)
+    torch.testing.assert_close(actual[3].state[1], ref[3].state[1], atol=8e-6, rtol=3e-5)
+    # Single-token decode (L=1), history=True, and grad-enabled calls stay on reference.
+    mixer(x[:, :1])
+    assert scans.launch_counts()["editable"] == before + 1
+    with torch.enable_grad():
+        x_grad = x.detach().requires_grad_(True)
+        mixer(x_grad)
+    assert scans.launch_counts()["editable"] == before + 1
+
+
+@cuda
 @pytest.mark.parametrize("arm", ["A2", "A3", "A4", "A7"])
 def test_profile_decode_only_fuses_prefill(arm, monkeypatch):
     monkeypatch.delenv("REMAPKV_DISABLE_TRITON", raising=False)

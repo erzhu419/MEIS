@@ -354,7 +354,10 @@ class RecurrentMixer(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             result = None
             if (length > 1 and not pending and x.dtype == k.dtype == torch.float32
-                    and not (swap and torch.is_grad_enabled()) and triton_scans.supported(q, self.chunk)):
+                    and not (swap and torch.is_grad_enabled())
+                    and triton_scans.supported(
+                        q, self.chunk,
+                        allow_unit=self.editable and not swap and not torch.is_grad_enabled())):
                 result = self._fused_scan(state, features, swap)
             if result is None:
                 result = self._reference_scan(state, features, swap, pending)

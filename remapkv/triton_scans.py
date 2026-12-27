@@ -35,17 +35,21 @@ def backend_snapshot(family=None):
     return launch_counts(), _fallbacks.copy(), failed
 
 
-def supported(q, C):
+def supported(q, C, *, allow_unit=False):
+    chunks = (1, 4, 8, 16, 32) if allow_unit else (4, 8, 16, 32)
     return (triton is not None and q.is_cuda and q.dtype == torch.float32
-            and q.size(-1) in (16, 32, 64) and C in (4, 8, 16, 32)
+            and q.size(-1) in (16, 32, 64) and C in chunks
             and q.size(-2) > 0 and q.size(-2) % C == 0
+            and (C > 1 or q.size(-2) >= 16)
             and os.environ.get("REMAPKV_DISABLE_TRITON") != "1")
 
 
 def _dispatch(family, function, inputs, C, *options):
     states = 1 if family == "gdn" else 2
     q = inputs[states]
-    if not supported(q, C):
+    training = torch.is_grad_enabled() and any(t.requires_grad for t in inputs)
+    allow_unit = family == "editable" and not training and not options[0]
+    if not supported(q, C, allow_unit=allow_unit):
         return None
     bh, length, d = q.shape
     scalar = (bh, length)
@@ -63,7 +67,6 @@ def _dispatch(family, function, inputs, C, *options):
         dtypes = (torch.bool, torch.uint8) if family == "editable" and i == 5 else (torch.float32,)
         if tensor.device != q.device or tensor.dtype not in dtypes:
             return None
-    training = torch.is_grad_enabled() and any(t.requires_grad for t in inputs)
     key = (family, q.device, q.shape, C, training, *options)
     if key in _unavailable:
         _fallbacks[key] += 1
