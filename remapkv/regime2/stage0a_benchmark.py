@@ -53,45 +53,64 @@ class Pair:
     mask_ids: tuple[int, ...]
 
 
-# Each row supplies disjoint names, relations and two paraphrases per task.
+# Each project name is one Qwen2.5 token after "Project ". Even tokenizing
+# the bare names yields disjoint sets of subwords across projects.
+_HEADER = (
+    "Follow ONLY official confirmed updates to look up four-character codes by two-character "
+    "slot labels in the archive; ignore rumors and rejected proposals.\n"
+)
+_REPLY = " Answer with just the 4-character alphanumeric code and nothing else."
 _SPLITS = {
     "train": (
-        "Ada Ben Cora Dan Eli Fay Gail Hal", "Ash Bell Cole Day East Fox Gill Holt",
+        "Paris London Berlin Seattle Denver Miami Toronto Boston Austin Chicago Atlanta Phoenix "
+        "Dallas Portland Liverpool Singapore Washington Houston California Canada Mexico India "
+        "Spain France England Scotland Germany Sweden Italy Israel Africa China Texas Arizona "
+        "Georgia Michigan Australia Brazil Japan Russia",
         "vault code",
-        ("[{tag}] Vault code for {name}", "File [{tag}] lists {name}'s vault code"),
-        ("The clerk confirms [{tag}] for {name}.", "Use [{tag}] for {name} from now on."),
-        ("What is the current vault code for {name}?", "Give {name}'s active vault code."),
+        ("The vault code in slot [{tag}] belongs to Project {name}",
+         "File [{tag}] lists the vault code of Project {name}"),
+        ("OFFICIAL CONFIRMED UPDATE: Project {name} now uses slot [{tag}].",
+         "OFFICIAL CONFIRMED UPDATE: Slot [{tag}] is active for Project {name}."),
+        ("Find Project {name}'s active vault code in the archive.",
+         "Find the valid vault code of Project {name} in the archive."),
     ),
     "dev": (
-        "Ina Jay Kim Leo Mia Ned Ora Pam", "Ives Jones Kerr Lane Moss Nash Oak Park",
+        "Gold Silver Steel Iron Lead Carbon Coal Ruby Crystal Diamond Glass Stone Sand Chrome "
+        "Snow Ice Water Titan Salt Copper Bronze Zinc Silicon Nickel Calcium Mercury Jade Amber "
+        "Emerald Pearl Marble Clay Platinum Neon Brass Aluminum Quartz Granite",
         "locker code",
-        ("{name}'s locker code in [{tag}]", "Entry [{tag}] gives the locker code for {name}"),
-        ("The office selects [{tag}] for {name}.", "For {name}, apply [{tag}] starting today."),
-        ("Which locker code applies to {name} now?", "Find the latest locker code for {name}."),
+        ("Slot [{tag}] holds the locker code for Project {name}",
+         "Entry [{tag}] gives the locker code for Project {name}"),
+        ("OFFICIAL CONFIRMED UPDATE: The office has activated [{tag}] for Project {name}.",
+         "OFFICIAL CONFIRMED UPDATE: For Project {name}, use slot [{tag}] from now on."),
+        ("Find Project {name}'s valid locker code in the archive.",
+         "Find the valid locker code for Project {name} in the archive."),
     ),
     "test": (
-        "Quin Ray Sue Tim Uma Val Wes Zoe", "Quill Reed Snow Tate Urban Vale West York",
+        "Fox Bear Wolf Dog Cat Snake Spider Dragon Monkey Crow Fish Bird Mouse Chicken Cow Robin "
+        "Bat Lion Tiger Eagle Horse Shark Rabbit Whale Panther Falcon Panda Beaver Bull Buffalo "
+        "Deer Swan Owl Duck Goose Salmon Elephant",
         "access code",
-        ("Record [{tag}] for {name} stores this access code", "[{tag}] Access code of {name}"),
-        ("{name} now uses [{tag}].", "By order of the registrar, [{tag}] is active for {name}."),
-        ("Report the valid access code for {name}.", "What access code does {name} use now?"),
+        ("Slot [{tag}] stores the access code for Project {name}",
+         "Record [{tag}] lists the access code for Project {name}"),
+        ("OFFICIAL CONFIRMED UPDATE: For Project {name}, the active slot is now [{tag}].",
+         "OFFICIAL CONFIRMED UPDATE: Project {name} has selected [{tag}] as its active slot."),
+        ("Find Project {name}'s valid access code in the archive records.",
+         "Retrieve the valid access code for Project {name} from the archive."),
     ),
 }
 _NOTICES = {
-    "train": ("{name} starts on [A1].", (
-        "A past request to use [{tag}] for {name} was rejected.",
-        "A rumor about a past switch to [{tag}] for {name} was false.",
-        '"Use [{tag}] for {name}" was only a hypothetical example.',
+    "train": ("Project {name} started on [A1].", (
+        "REJECTED REQUEST: The clerk denied a proposal to use [{tag}] for Project {name}.",
+        "FALSE RUMOR: The claim that Project {name} uses [{tag}] is false.",
     )),
-    "dev": ("[A1] is in force for {name}.", (
-        "The office declined an earlier change to [{tag}] for {name}.",
-        "Reports of an earlier move to [{tag}] for {name} were untrue.",
-        '"Apply [{tag}] for {name}" is an example only.',
+    "dev": ("[A1] was the initial slot for Project {name}.", (
+        "UNAPPROVED REQUEST: The office refused to activate [{tag}] for Project {name}.",
+        "REJECTED PROPOSAL: Slot [{tag}] was proposed for Project {name} and denied.",
     )),
-    "test": ("{name} began with [A1].", (
-        "The registrar denied a prior switch to [{tag}] for {name}.",
-        "The claim that {name} switched to [{tag}] last year was false.",
-        '"Select [{tag}] for {name}" was just a draft.',
+    "test": ("Project {name} began with [A1].", (
+        "REJECTED PROPOSAL (DO NOT USE): Someone suggested [{tag}] for Project {name}, which was rejected.",
+        "REJECTED PROPOSAL (DO NOT USE): A request to use [{tag}] for Project {name} was rejected.",
     )),
 }
 _MASK = "0X0X"
@@ -100,14 +119,14 @@ _MASK = "0X0X"
 class TinyTokenizer:
     """Reversible ASCII tokenizer with a fixed word vocabulary for offline smoke."""
 
-    vocab_size = 256
-    _words = sorted(set(re.findall(r"[A-Za-z]+", str((_SPLITS, _NOTICES["train"][1])))) |
-                    set("OK Done All clear No damage reported Reply with four character starts file".split()))
-    _ids = dict(zip(_words, range(128, 256)))
+    _text = str((_SPLITS, _NOTICES, _HEADER, _REPLY)) + " OK Done All clear No damage reported"
+    _words = sorted({prefix + word for word in re.findall(r"[A-Za-z]+", _text) for prefix in ("", " ")})
+    vocab_size = 128 + len(_words)
+    _ids = dict(zip(_words, range(128, vocab_size)))
 
     def encode(self, text, add_special_tokens=False):
         ids = []
-        for piece in re.findall(r"[A-Za-z]+|.", text, re.DOTALL):
+        for piece in re.findall(r" ?[A-Za-z]+|.", text, re.DOTALL):
             if piece in self._ids:
                 ids.append(self._ids[piece])
             else:
@@ -153,21 +172,22 @@ def _payloads(tokenizer, rng, split, count):
     raise ValueError("Tokenizer must support reversible four-token alphanumeric codes")
 
 
-def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, index=0):
+def default_local_window(seq_len):
+    """Use the same boundary for archive placement and online attention."""
+    return 64 if seq_len <= 512 else min(512, seq_len // 2)
+
+
+def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, local_window=None, index=0):
     """Construct one matched pair with the same archive and online prompts."""
     if split not in _SPLITS or page_size < 4:
         raise ValueError("Expected train/dev/test and pages large enough for a four-token answer")
+    if local_window is None:
+        local_window = default_local_window(seq_len)
     rng = random.Random(f"{split}/{seed}/{seq_len}/{index}")
     design = seed + index
-    first, last, relation, records, updates, questions = _SPLITS[split]
-    population = [f"{a} {b}" for a in first.split() for b in last.split()]
-    n = 2 + min(62, max(2, seq_len // 384))  # two target records, plus distractors
-    if seq_len <= 512 and len(_encode(tokenizer, relation)) >= len(relation):
-        # Character-level fixtures need compact directory entries.
-        population = first.split()
-        records = ("[{tag}] {name}'s " + relation, relation.title() + " [{tag}] for {name}")
-        updates = ("{name}'s " + relation + " uses [{tag}].", "Use [{tag}] for {name}'s " + relation + ".")
-    names = rng.sample(population, n - 1)
+    population, relation, records, updates, questions = _SPLITS[split]
+    n = min(32, max(4, seq_len // 256))
+    names = rng.sample(population.split(), n - 1)
     target, unrelated = names[:2]
     codes = _payloads(tokenizer, rng, split, n)
     mask_ids = _encode(tokenizer, _MASK)
@@ -182,29 +202,30 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, index=0):
         # Qwen ChatML, including generation prompt, without a Jinja dependency.
         header = "<|im_start|>user\n"
         footer = "<|im_end|>\n<|im_start|>assistant\n"
-    question = questions[(design // 4) % 2] + " Reply with only the four-character code."
+    header += _HEADER
+    if len(encode(header)) > page_size:
+        raise ValueError("The instruction header must fit on the sink page")
+    question = questions[(design // 8) % 2] + _REPLY
     query = question.format(name=target) + footer
     preservation = question.format(name=unrelated) + footer
     initial, shams = _NOTICES[split]
     initial = initial.format(name=target) + "\n"
-    # Cross sham tag and placement every four pairs. Rotate their assignment
-    # after each cycle of record order, recency, question and update templates
-    # so none of those factors predicts placement. Only the valid tag changes
-    # across worlds, keeping the sham uninformative about the correct answer.
-    sham_design = (design + design // 16) % 4
-    sham_after = sham_design % 2
-    sham_tag = ("A1", "B2")[sham_design // 2]
-    sham = shams[(design // 4) % len(shams)].format(tag=sham_tag, name=target) + "\n"
-    update = updates[(design // 8) % 2] + "\n"
-    directive = update + sham if sham_after else sham + update
-    directives = [directive.format(tag=tag, name=target) for tag in ("A1", "B2")]
+    # Alternate order independently of record order, recency and wording.
+    # The rejected proposal names the inactive slot in each world.
+    sham_after = design % 2
+    sham = shams[(design // 32) % len(shams)] + "\n"
+    update = updates[(design // 16) % len(updates)] + "\n"
+    rejected = [sham.format(tag=tag, name=target) for tag in ("B2", "A1")]
+    official = [update.format(tag=tag, name=target) for tag in ("A1", "B2")]
+    directives = [u + s if sham_after else s + u for u, s in zip(official, rejected)]
     widths = [len(encode(text)) for text in directives]
 
     # Assign both candidates to different regions. Randomize their order and
     # interleave unrelated records, including distractors with the same tags.
     order = list(range(2, n))
-    order.insert(rng.randrange(n // 2), design % 2)
-    order.insert(rng.randrange(n // 2 + 1, n), 1 - design % 2)
+    first = (design // 2) % 2
+    order.insert(rng.randrange(n // 2), first)
+    order.insert(rng.randrange(n // 2 + 1, n), 1 - first)
     lines = []
     for i in order:
         tag = ("A1", "B2", "C3", "D4")[i % 4]
@@ -216,17 +237,26 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, index=0):
             raise ValueError("Tokenizer changed code boundaries in the archive")
         lines.append((i, line, token_ids, offset))
 
-    free = seq_len - len(encode(header)) - sum(len(row[2]) for row in lines)
-    free -= len(encode(initial)) + max(widths)
-    if free < 4 * n:
-        raise ValueError("seq_len is too short to separate records with this tokenizer")
-    # Keep evidence remote at 4K/16K and the pointer within the local window.
-    tail = min(512, free // 8)
-    gap = min(400, free // 5)
+    # Reserve page zero, exclude even partially local pages, and distribute
+    # the records over the remaining whole pages. Only very short fixtures
+    # (e.g. 256 tokens on 64-token pages) need two records per remote page.
+    remote_pages = (seq_len - local_window) // page_size - 1
+    per_page = 2 if remote_pages < n and seq_len <= 512 else 1
+    slots = remote_pages * per_page
+    slot_width = page_size // per_page
+    if slots < n or max(len(row[2]) for row in lines) > slot_width:
+        raise ValueError("Not enough space for page-aligned remote records")
+    # At production lengths leave a full filler page between adjacent records
+    # even when both land on the edges of their respective sampling regions.
+    spacer = int(remote_pages >= 2 * n)
+    slots -= (n - 1) * spacer
+    initial_ids = encode(initial)
+    gap = min(400, local_window - len(initial_ids) - max(widths))
+    if gap < 0:
+        raise ValueError("The initial slot and directives must fit inside the local window")
     recency = rng.choice([0, *range(2, gap // 4 + 1)])
-    if (design // 2) % 2:
+    if (design // 4) % 2:
         recency = gap - recency
-    spare, extra = divmod(free - tail - gap, n)
     bank = _filler_bank(tokenizer)
     longest = max(len(tokens) for _, tokens in bank)
 
@@ -252,30 +282,27 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=64, index=0):
     archive, ids = [header], list(encode(header))
     positions = {}
     for j, (i, line, record_ids, offset) in enumerate(lines):
-        room = spare + int(j < extra)
-        # Prefer a whole record per page, require at least the entire payload.
-        start = len(ids)
-        options = [k for k in range(room + 1) if (start + k + offset) % page_size <= page_size - 4]
-        clean = [k for k in options if k != 1 and room - k != 1]
-        whole = [k for k in clean if (start + k) % page_size + len(record_ids) <= page_size]
-        before = rng.choice(whole or clean or options)
-        left, left_ids = fill(before)
-        right, right_ids = fill(room - before)
-        positions[i] = start + before + offset
-        archive.extend((left, line, right))
-        ids.extend(left_ids + record_ids + right_ids)
-    end, end_ids = fill(tail)
+        slot = j * spacer + rng.randrange(j * slots // n, (j + 1) * slots // n)
+        page, part = divmod(slot, per_page)
+        room = slot_width - len(record_ids)
+        margin = min(2, room // 2)
+        start = (page + 1) * page_size + part * slot_width + rng.randint(margin, room - margin)
+        left, left_ids = fill(start - len(ids))
+        positions[i] = start + offset
+        archive.extend((left, line))
+        ids.extend(left_ids + record_ids)
+    end, end_ids = fill(seq_len - len(ids) - len(initial_ids) - gap - max(widths))
     archive = "".join(archive) + end + initial
-    archive_ids = tuple(ids) + end_ids + encode(initial)
+    archive_ids = tuple(ids) + end_ids + initial_ids
     assert positions[0] // page_size != positions[1] // page_size
     pre, pre_ids = fill(gap - recency)
     post, post_ids = fill(recency)
-    update_recency = recency + (len(encode(sham)) if sham_after else 0)
 
     def world(i):
         pad, pad_ids = fill(max(widths) - widths[i])
         suffix = pre + pad + directives[i] + post
         prefix = archive_ids + pre_ids + pad_ids + encode(directives[i]) + post_ids
+        update_recency = recency + (len(encode(rejected[i])) if sham_after else 0)
         assert len(prefix) == seq_len
         assert all(code not in suffix + query + preservation for code, _ in codes)
         return World(

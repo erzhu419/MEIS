@@ -20,9 +20,10 @@ from remapkv import core
 
 TRAINABLE_ARMS = ("attuner_qlora", "residual_recurrent", "gdn_residual", "remapkv")
 ARM_NAMES = ("dense_frozen", "sparse_frozen", *TRAINABLE_ARMS, "oracle_evidence")
-DEFAULT_LAYERS = (12, 16, 20, 24)
+DEFAULT_LAYERS = None
 LENGTHS = (4096, 16384)
 WIDTH = BLOCK = 32
+READ_RANK = 7
 KV = tuple[tuple[Tensor, Tensor], ...]
 
 
@@ -93,8 +94,8 @@ def _causal_mask(q, k):
 def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, oracle_pages=None):
     """Exact diagnostic scan in native rotary space, without duplicating GQA keys.
 
-    Rank pages with any remote tokens. The boundary page competes by its full
-    score. A Boolean union counts its intersection with the local window once.
+    Page zero is a free sink. Other pages with any remote tokens compete by
+    their full score. The oracle replaces that competition with one page.
     """
     batch, heads, time, dim = q.shape
     groups = k.size(1)
@@ -107,17 +108,20 @@ def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, ora
 
     remote_end = max(0, prefix_len - local_window)
     n_remote = (remote_end + page_size - 1) // page_size
-    ranking = pages[..., :n_remote].detach()
+    selected = torch.zeros_like(pages, dtype=torch.bool)
+    if prefix_len:
+        selected[..., 0] = True
     if oracle_pages is not None:
-        if oracle_pages.shape != (batch,) or not top_k:
-            raise ValueError("oracle needs one gold page per example and a positive page budget")
+        if oracle_pages.shape != (batch,):
+            raise ValueError("oracle needs one gold page per example")
         if ((oracle_pages < 0) | (oracle_pages >= pages.size(-1))).any():
             raise ValueError("oracle page outside prefix")
-        # A fully local page is already visible. Otherwise reserve one of K.
-        force = torch.arange(n_remote, device=q.device) == oracle_pages[:, None, None, None]
-        ranking = ranking.masked_fill(force, torch.inf)
-    chosen = ranking.topk(min(top_k, n_remote), dim=-1).indices
-    selected = torch.zeros_like(pages, dtype=torch.bool).scatter_(-1, chosen, True)
+        selected |= torch.arange(pages.size(-1), device=q.device) == oracle_pages[:, None, None, None]
+    elif n_remote > 1 and top_k:
+        # Slice the sink out of the ranking without modifying the route loss logits.
+        ranking = pages[..., 1:n_remote].detach()
+        chosen = ranking.topk(min(top_k, n_remote - 1), dim=-1).indices
+        selected.scatter_(-1, chosen + 1, True)
     keep = selected.repeat_interleave(page_size, dim=-1)[..., :prefix_len]
     keep[..., remote_end:] = True
     online = _causal_mask(q, k)[:, prefix_len:].expand(batch, groups, -1, -1)
@@ -210,6 +214,9 @@ class _Read(nn.Module):
         self.out = nn.Linear(rank, output, bias=False)
         nn.init.zeros_(self.out.weight)
         self.gamma = nn.Linear(hidden, 1, bias=False) if recurrent else None
+        if recurrent:
+            self.to_state = nn.Linear(rank, WIDTH, bias=False)
+            self.from_state = nn.Linear(WIDTH, rank, bias=False)
 
     def forward(self, x, state):
         with torch.autocast(device_type=x.device.type, enabled=False):
@@ -217,18 +224,28 @@ class _Read(nn.Module):
             q = self.probe(x)
             if self.gamma is None:
                 return self.out(q)
-            probe, _ = core.signed_norm(q)
-            return self.gamma(x).sigmoid() * self.out(probe @ state.M.mT)
+            probe, _ = core.signed_norm(self.to_state(q))
+            response = self.from_state(probe @ state.M.mT)
+            return self.gamma(x).sigmoid() * self.out(response)
+
+
+def _resolve_layers(config, layers):
+    depth = config.num_hidden_layers
+    layers = tuple(range(depth)) if layers is None else tuple(layers)
+    if not layers or len(set(layers)) != len(layers) or any(i < 0 or i >= depth for i in layers):
+        raise ValueError("choose unique adapted layers within the backbone")
+    return layers
 
 
 def _dimensions(config, count):
     hidden = config.hidden_size
     head_dim = getattr(config, "head_dim", None) or hidden // config.num_attention_heads
     output = config.num_attention_heads * head_dim
-    # Size the static rank between recurrent parameter count and online
-    # MACs. The static reader never processes prefix tokens.
-    bottleneck = max(4 * count, round((count * WIDTH**2 + 320) / (hidden + 2 * WIDTH + 1)))
-    read = count * (WIDTH * (hidden + output) + hidden)
+    # Balance the shared writer's parameters against one 32x32 state read
+    # per layer. Rank 7 plus the two state factors and gate matches rank 8
+    # static Q-LoRA on Qwen2.5-1.5B. Recompute the static rank for tiny models.
+    bottleneck = max(1, round(count * WIDTH**2 / (hidden + 2 * WIDTH + 1)))
+    read = count * (READ_RANK * (hidden + output + 2 * WIDTH) + hidden)
     write = bottleneck * (hidden + 2 * WIDTH + 1) + 3
     online_macs = read + count * WIDTH**2
     rank = round((read + write + online_macs) / (2 * count * (hidden + output)))
@@ -262,7 +279,7 @@ class _Adapters(nn.Module):
             output = hidden
         if arm != "attuner_qlora":
             self.writer = PrefixWriter(hidden, bottleneck, arm == "gdn_residual")
-            rank = WIDTH
+            rank = READ_RANK
         for i in layers:
             self.reads[str(i)] = _Read(hidden, output, rank, self.writer is not None)
 
@@ -302,25 +319,26 @@ class _Adapters(nn.Module):
 def adapter_resource_profile(config, arm, adapted_layers=DEFAULT_LAYERS, *, online_tokens=32):
     """Count the actual modules without allocating backbone weights or consuming RNG."""
     with torch.device("meta"):
-        return _Adapters(config, arm, adapted_layers).profile(config, online_tokens)
+        return _Adapters(config, arm, _resolve_layers(config, adapted_layers)).profile(config, online_tokens)
 
 
 class RopeAdapter(nn.Module):
     """Two-phase Qwen2. Only the small adapter modules have trainable parameters."""
 
-    def __init__(self, backbone, arm, *, writer_layer=12, adapted_layers=DEFAULT_LAYERS,
+    def __init__(self, backbone, arm, *, writer_layer=None, adapted_layers=DEFAULT_LAYERS,
                  page_size=64, top_k=4, local_window=512, verify=False, gradient_checkpointing=False,
                  dense_reference=False):
         super().__init__()
         depth = len(backbone.model.layers)
-        if not adapted_layers or len(set(adapted_layers)) != len(adapted_layers) or any(
-            i < 0 or i >= depth for i in (*adapted_layers, writer_layer)
-        ):
-            raise ValueError("choose unique adapted layers and a writer layer within the backbone")
+        if writer_layer is None:
+            writer_layer = min(12, depth // 2)
+        if not 0 <= writer_layer < depth:
+            raise ValueError("choose a writer layer within the backbone")
         if page_size < 1 or top_k < 0 or local_window < 0:
             raise ValueError("invalid sparse budget")
         self.backbone = backbone.requires_grad_(False).eval()
-        self.arm, self.writer_layer, self.adapted_layers = arm, writer_layer, tuple(adapted_layers)
+        self.arm, self.writer_layer = arm, writer_layer
+        self.adapted_layers = _resolve_layers(backbone.config, adapted_layers)
         self.page_size, self.top_k, self.local_window = page_size, top_k, local_window
         self.verify, self.gradient_checkpointing = verify, gradient_checkpointing
         self.sparse = arm != "dense_frozen" and not dense_reference

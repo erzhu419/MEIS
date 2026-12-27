@@ -3,8 +3,8 @@
 Run with python -m remapkv.regime2.stage0a_runner. Verification defaults to
 one 4K held-out oracle pair on local Qwen2.5 weights. Smoke defaults to a tiny
 offline fixture. A pilot defaults to seeds 31-33, both lengths, 1,500 updates
-at effective batch four, and 1,024 test pairs. Combine separate jobs by
-passing their concatenated reports lists to evaluate_stage0a_gate.
+at effective batch four, and 1,024 test pairs. Use --arm, --seed, --seq-len
+and --out-json for individual shards, then --merge-reports with their paths.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from .rope_adapter import (
 
 
 def training_loss(output, answer_ids, gold_pages, teacher_logits=None, *,
-                  lambda_kl=0.25, lambda_route=0.5):
+                  lambda_kl=0.0, lambda_route=0.5):
     """Teacher forcing on question + answer[:-1]. Supervise each answer prediction."""
     n = answer_ids.size(1)
     logits = output.logits[:, -n:].float()
@@ -69,13 +69,14 @@ def _load(model_path, device, dtype):
             max_position_embeddings=32768,
         )
         model = Qwen2ForCausalLM(config).to(dtype=dtype)
-        options = dict(writer_layer=1, adapted_layers=(1, 2), page_size=32, top_k=1, local_window=32)
+        options = dict(writer_layer=1, page_size=32, top_k=1, local_window=64)
     else:
         tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
         model = Qwen2ForCausalLM.from_pretrained(
             model_path, local_files_only=True, dtype=dtype, attn_implementation="sdpa",
         )
-        options = dict(writer_layer=12, adapted_layers=DEFAULT_LAYERS, page_size=64, top_k=4, local_window=512)
+        options = dict(writer_layer=12, page_size=64, top_k=4, local_window=512)
+    options["adapted_layers"] = tuple(range(model.config.num_hidden_layers))
     return model.to(device).requires_grad_(False).eval(), tokenizer, options
 
 
@@ -87,7 +88,7 @@ def _worlds(pair):
     return pair.control_doc, pair.revision_doc
 
 
-def _profiles(config, layers):
+def _profiles(config, layers=DEFAULT_LAYERS):
     profiles = {arm: adapter_resource_profile(config, arm, layers) for arm in TRAINABLE_ARMS}
     ref = profiles["remapkv"]
     static = profiles["attuner_qlora"]
@@ -128,7 +129,7 @@ def _verify_implementations(model, options, world, seed):
     reader("oracle_evidence")(prefix, question, oracle_pages=torch.tensor([world.gold_page], device=device))
     end = hash_prefix_kv(prefix.prefix_kv)
     tolerance = 1e-5 if model.dtype == torch.float32 else 1e-2
-    profiles, parity = _profiles(model.config, options["adapted_layers"])
+    profiles, parity = _profiles(model.config, dense.adapted_layers)
     return dict(
         prefix_kv_sha256_before=start, prefix_kv_sha256_after=end, prefix_kv_immutable=start == end,
         zero_adapter_max_abs_diff=differences, tolerance=tolerance,
@@ -155,32 +156,44 @@ def _greedy(reader, prefix, world, state=None, *, unrelated=False, override=None
 
 @torch.no_grad()
 def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
+    if model.device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(model.device)
     result = _verify_implementations(model, options, dev(0).control_doc, seed)
     oracle = RopeAdapter(model, "oracle_evidence", **options, verify=verify_decoding).eval()
     sparse = RopeAdapter(model, "sparse_frozen", **options, verify=verify_decoding).eval()
-    oracle_hits, stripped_hits = [], []
+    dense = RopeAdapter(model, "dense_frozen", **options, verify=verify_decoding).eval()
+    oracle_hits, sparse_hits, dense_hits, stripped_hits = [], [], [], []
     for i in range(primary.count):
         pair = primary(i)
-        hits = []
+        # Compare all three readers on exactly the same frozen prefix caches.
+        hits = {oracle: [], sparse: [], dense: []}
         for world in _worlds(pair):
             prefix = oracle.prefill(_ids(world.prefix_ids, model.device))
-            hits.append(_greedy(oracle, prefix, world, oracle=True) == world.answer_ids)
+            for reader in hits:
+                prediction = _greedy(reader, prefix, world, oracle=reader is oracle)
+                hits[reader].append(prediction == world.answer_ids)
             del prefix
-        oracle_hits.append(all(hits))
+        oracle_hits.append(all(hits[oracle]))
+        sparse_hits.append(all(hits[sparse]))
+        dense_hits.append(all(hits[dense]))
         for world in _worlds(bench.strip_evidence_payloads(pair)):
             prefix = sparse.prefill(_ids(world.prefix_ids, model.device))
             stripped_hits.append(_greedy(sparse, prefix, world) == world.answer_ids)
             del prefix
+    oracle_exact, sparse_exact = statistics.mean(oracle_hits), statistics.mean(sparse_hits)
     result.update(
         implementation_eval_split=dev.split, split=primary.split, oracle_eval_split=primary.split,
-        eval_pairs=primary.count, oracle_both_worlds_exact=statistics.mean(oracle_hits),
-        oracle_competent=statistics.mean(oracle_hits) >= .85,
+        eval_pairs=primary.count, oracle_both_worlds_exact=oracle_exact,
+        dense_both_worlds_exact=statistics.mean(dense_hits), sparse_frozen_both_worlds_exact=sparse_exact,
+        oracle_competent=oracle_exact >= .85,
+        sparse_headroom_ok=sparse_exact <= .95 and oracle_exact - sparse_exact + 1e-12 >= .05,
         stripped_exact=statistics.mean(stripped_hits), removal_limit=REMOVAL_LIMIT,
         evidence_removed=statistics.mean(stripped_hits) <= REMOVAL_LIMIT,
+        peak_vram_mb=torch.cuda.max_memory_allocated(model.device) / 2**20 if model.device.type == "cuda" else 0,
     )
     result["passed"] = all(result[k] for k in (
         "prefix_kv_immutable", "zero_adapter_equivalent", "resource_parity",
-        "oracle_competent", "evidence_removed",
+        "oracle_competent", "sparse_headroom_ok", "evidence_removed",
     ))
     return result
 
@@ -223,13 +236,14 @@ def _train(reader, teacher, train, args):
 class Panel:
     """Regenerate the same indexed pairs for every arm, independently at each length."""
 
-    def __init__(self, tokenizer, length, split, seed, page_size, count):
+    def __init__(self, tokenizer, length, split, seed, page_size, count, local_window=None):
         self.tokenizer, self.length, self.split = tokenizer, length, split
         self.seed, self.page_size, self.count = seed * 100_000 + length, page_size, count
+        self.local_window = local_window
 
     def __call__(self, index):
         return bench.make_pair(self.tokenizer, self.length, self.split, self.seed,
-                               page_size=self.page_size, index=index)
+                               page_size=self.page_size, local_window=self.local_window, index=index)
 
 
 def _time_call(device, fn, *args):
@@ -527,6 +541,7 @@ def _arguments(argv):
     mode = parser.add_mutually_exclusive_group(required=True)
     for name in ("verify-only", "smoke", "pilot"):
         mode.add_argument("--" + name, dest="mode", action="store_const", const=name)
+    mode.add_argument("--merge-reports", type=Path, nargs="+", metavar="SHARD")
     parser.add_argument("--model-path", help="Local Qwen2.5 directory, or 'tiny' for offline smoke")
     parser.add_argument("--arm", nargs="+", choices=(*ARM_NAMES[:-1], "all"))
     parser.add_argument("--seed", nargs="+", type=int)
@@ -535,13 +550,15 @@ def _arguments(argv):
     parser.add_argument("--batch-size", type=int, help="Effective batch in worlds, accumulated one at a time")
     parser.add_argument("--eval-pairs", type=int)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--lambda-kl", type=float, default=.25)
+    parser.add_argument("--lambda-kl", type=float, default=0.)
     parser.add_argument("--lambda-route", type=float, default=.5)
     parser.add_argument("--delta-pos", type=int, default=128)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dtype", choices=("bf16", "fp32"))
     parser.add_argument("--out-json", type=Path)
     args = parser.parse_args(argv)
+    if args.merge_reports:
+        return args
     pilot = args.mode == "pilot"
     args.model_path = args.model_path or ("tiny" if args.mode == "smoke" else MODEL_PATH)
     args.arm = args.arm or (["all"] if pilot else ["remapkv"])
@@ -570,7 +587,7 @@ def _run_arm(model, options, arm, seed, train, test, checks, args):
     device = model.device
     torch.manual_seed(seed)
     reader = RopeAdapter(model, arm, **options, gradient_checkpointing=True)
-    teacher = RopeAdapter(model, "dense_frozen", **options).eval()
+    teacher = RopeAdapter(model, "dense_frozen", **options).eval() if args.lambda_kl else None
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     last_loss = _train(reader, teacher, train, args)
@@ -596,16 +613,18 @@ def _run_arm(model, options, arm, seed, train, test, checks, args):
     )
 
 
-def main(argv=None):
-    args = _arguments(argv)
+def _run(args):
     torch.manual_seed(0)  # Keep the random fixture identical across adapter seeds.
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
-    model, tokenizer, options = _load(args.model_path, args.device, dtype)
+    model, tokenizer, defaults = _load(args.model_path, args.device, dtype)
+    windows = {length: bench.default_local_window(length) for length in args.seq_len}
     reports, verification = [], []
     for length in args.seq_len:
+        options = dict(defaults, local_window=windows[length])
         for seed in args.seed:
             def panel(split):
-                return Panel(tokenizer, length, split, seed, options["page_size"], args.eval_pairs)
+                return Panel(tokenizer, length, split, seed, options["page_size"], args.eval_pairs,
+                             options["local_window"])
 
             dev = panel("dev")
             test = dev if args.mode == "smoke" else panel("test")
@@ -620,9 +639,27 @@ def main(argv=None):
             for arm in args.arm:
                 reports.append(_run_arm(model, options, arm, seed, panel("train"), test, checks, args))
     verified = all(v["passed"] for v in verification) and all(r["prefix_kv_immutable"] for r in reports)
-    result = dict(mode=args.mode, model_path=args.model_path, settings=options, verification=verification,
-                  verified=verified, reports=reports,
-                  gate=evaluate_stage0a_gate(reports))
+    settings = options if len(set(windows.values())) == 1 else dict(defaults, local_window=windows)
+    return dict(mode=args.mode, model_path=args.model_path, settings=settings, verification=verification,
+                verified=verified, reports=reports, gate=evaluate_stage0a_gate(reports))
+
+
+def _merge_reports(paths):
+    """Apply the same pilot gate to shard rows without loading a model."""
+    shards = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+    settings = shards[0]["settings"]
+    if any(s["settings"] != settings or not s["reports"] for s in shards):
+        raise ValueError("expected nonempty shards with matching reader settings")
+    reports = [row for shard in shards for row in shard["reports"]]
+    return dict(mode="merge-reports", settings=settings, reports=reports,
+                verified=all(s["verified"] is True for s in shards),
+                verification=[v for s in shards for v in s["verification"]],
+                gate=evaluate_stage0a_gate(reports))
+
+
+def main(argv=None):
+    args = _arguments(argv)
+    result = _merge_reports(args.merge_reports) if args.merge_reports else _run(args)
     payload = json.dumps(result, indent=2, allow_nan=False)
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

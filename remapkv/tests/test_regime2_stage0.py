@@ -1,4 +1,4 @@
-"""Stage 0A CPU contracts with a randomly initialized, offline Qwen2."""
+"""Stage 0A contracts with offline Qwen2 fixtures and CUDA memory canaries."""
 
 import hashlib
 import json
@@ -16,7 +16,7 @@ from remapkv import core
 from remapkv.regime2 import stage0a_benchmark as bench
 from remapkv.regime2 import stage0a_runner as runner
 from remapkv.regime2.rope_adapter import (
-    ARM_NAMES, TRAINABLE_ARMS, RopeAdapter, adapter_resource_profile,
+    ARM_NAMES, DEFAULT_LAYERS, TRAINABLE_ARMS, RopeAdapter, adapter_resource_profile,
     hash_prefix_kv, project_qkv, sparse_attention,
 )
 
@@ -138,6 +138,38 @@ def test_step_zero_dense_and_fixed_budget_sparse_references(model, dtype, tol):
             assert out.state.M.dtype == out.state.G.dtype == torch.float32
 
 
+@pytest.mark.parametrize("depth", [3, 28])
+@torch.no_grad()
+def test_every_layer_reads_shared_prefix_and_routes_at_step_zero(model, depth):
+    assert DEFAULT_LAYERS is None
+    config = model.config
+    config.num_hidden_layers = depth
+    config.layer_types = ["full_attention"] * depth
+    model = Qwen2ForCausalLM(config).eval()
+    options = dict(page_size=8, top_k=1, local_window=11)
+    frozen = RopeAdapter(model, "sparse_frozen", **options)
+    assert frozen.writer_layer == (12 if depth == 28 else 1)
+    prefix = frozen.prefill(tokens(69))
+    before = hash_prefix_kv(prefix.prefix_kv)
+    question = tokens(5)
+    baseline = frozen(prefix, question)
+    layers = tuple(range(depth))
+    assert tuple(baseline.page_scores) == layers
+    for arm in (*TRAINABLE_ARMS, "oracle_evidence"):
+        reader = RopeAdapter(model, arm, **options).eval()
+        assert reader.adapted_layers == layers
+        if arm == "oracle_evidence":
+            out = reader(prefix, question, oracle_pages=torch.tensor([2, 3]))
+            assert not torch.equal(out.logits, baseline.logits)
+        else:
+            assert tuple(reader.adapters.reads) == tuple(map(str, layers))
+            out = reader(prefix, question)
+            assert torch.equal(out.logits, baseline.logits)
+            assert reader.adapter_resource_profile() == adapter_resource_profile(config, arm)
+        assert tuple(out.page_scores) == layers
+        assert hash_prefix_kv(prefix.prefix_kv) == before
+
+
 def test_actual_rotary_logit_shift_and_optional_native_normalization(model):
     attn = model.model.layers[1].self_attn
     h, delta = torch.randn(1, 2, 64), torch.randn(1, 2, 64)
@@ -171,17 +203,17 @@ def test_rotary_gqa_page_maxima_joint_softmax_and_causal_online_union():
     q[..., 0] = 1
     q.requires_grad_()
     k, v = torch.randn(1, 2, 13, 4), torch.randn(1, 2, 13, 4)
-    k[0, 0, 6, 0], k[0, 1, 0, 0], k[:, :, 9, 0] = 10, 10, 15
+    k[:, :, 6, 0], k[0, 1, 0, 0], k[:, :, 9, 0] = 10, 20, 25
     result, pages = sparse_attention(q, k, v, 11, page_size=3, top_k=1, local_window=4)
     assert pages.shape == (1, 2, 2, 4)
-    for group, remote in enumerate(([6], [0, 1, 2])):
+    for group in range(2):
         heads = q[0, 2 * group:2 * group + 2]
         logits = heads @ k[0, group].T / 2
         for page, start in enumerate(range(0, 11, 3)):
             score = logits[:, :, start:min(start + 3, 11)].amax((0, 2))
             torch.testing.assert_close(pages[0, group, :, page], score)
         for t in range(2):
-            ids = [*remote, *range(7, 12 + t)]
+            ids = [0, 1, 2, 6, *range(7, 12 + t)]
             expected = logits[:, t, ids].softmax(-1) @ v[0, group, ids]
             torch.testing.assert_close(result[0, group * 2:group * 2 + 2, t], expected)
     # Backpropagate through a page which was not selected in either group.
@@ -189,18 +221,40 @@ def test_rotary_gqa_page_maxima_joint_softmax_and_causal_online_union():
     assert torch.isfinite(q.grad).all() and q.grad.norm() > 0
 
 
-def test_oracle_reserves_one_slot_without_changing_page_logits_or_budget():
+def test_oracle_isolates_sink_and_gold_without_changing_page_logits():
     q = torch.ones(2, 2, 1, 2)
     k = torch.zeros(2, 1, 8, 2)
     k[:, :, 2:4] = 1
     v = torch.arange(8.).view(1, 1, 8, 1).expand(2, 1, 8, 2)
-    kwargs = dict(page_size=2, top_k=1, local_window=1)
+    kwargs = dict(page_size=2, top_k=4, local_window=1)
     normal, scores = sparse_attention(q, k, v, 7, **kwargs)
     forced, same = sparse_attention(q, k, v, 7, oracle_pages=torch.tensor([0, 2]), **kwargs)
     assert torch.equal(scores, same) and not torch.equal(normal, forced)
-    # The forced page, one local token and one online token all have score 0.
+    # The high-scoring distractor on page 1 cannot enter the oracle even with K=4.
+    # For the first example the gold page coincides with the sink.
     assert torch.equal(forced[0], torch.full_like(forced[0], (0 + 1 + 6 + 7) / 4))
-    assert torch.equal(forced[1], torch.full_like(forced[1], (4 + 5 + 6 + 7) / 4))
+    torch.testing.assert_close(forced[1], torch.full_like(forced[1], (0 + 1 + 4 + 5 + 6 + 7) / 6))
+    for invalid in (torch.tensor([0]), torch.tensor([-1, 0]), torch.tensor([0, 4])):
+        with pytest.raises(ValueError, match="oracle"):
+            sparse_attention(q, k, v, 7, oracle_pages=invalid, **kwargs)
+
+
+@pytest.mark.parametrize("prefix_len,window,budget", [
+    (0, 0, 4), (1, 0, 4), (3, 6, 1), (5, 2, 4), (16, 2, 0), (16, 2, 2), (16, 2, 20),
+])
+def test_sink_is_free_and_visible_even_with_no_remote_slots(prefix_len, window, budget):
+    # Identity values expose the exact visible tokens. The sink has the
+    # largest score, so charging it against K would drop a genuine remote page.
+    size = prefix_len + 1
+    q = torch.ones(1, 1, 1, size)
+    k = torch.zeros(1, 1, size, size)
+    k[0, 0, :, 0] = -torch.arange(size).float()
+    v = torch.eye(size)[None, None]
+    out, scores = sparse_attention(q, k, v, prefix_len, page_size=4, top_k=budget, local_window=window)
+    visible = set(range(min(prefix_len, 4 * (1 + budget))))
+    visible.update(range(max(0, prefix_len - window), size))
+    assert out.flatten().nonzero().flatten().tolist() == sorted(visible)
+    assert scores.size(-1) == math.ceil(prefix_len / 4)
 
 
 @torch.no_grad()
@@ -260,18 +314,22 @@ def test_parameter_and_adapter_flop_parity(model):
     real = Qwen2Config(hidden_size=1536, num_hidden_layers=28, intermediate_size=8960,
                        num_attention_heads=12, num_key_value_heads=2, vocab_size=151936)
     assert set(TRAINABLE_ARMS) == {"attuner_qlora", "residual_recurrent", "gdn_residual", "remapkv"}
-    for cfg, layers in ((model.config, LAYERS), (real, (12, 16, 20, 24))):
+    for cfg, layers in ((model.config, LAYERS), (model.config, None), (real, (12, 16, 20, 24)), (real, None)):
         profiles, parity = runner._profiles(cfg, layers)
         assert parity
         ref = profiles["remapkv"]
+        assert profiles["residual_recurrent"] == ref
         backbone = adapter_resource_profile(cfg, "dense_frozen", layers)["total_request_flops_with_backbone"]
         if cfg is real:
             assert backbone == {"4096": 12_298_012_459_008, "16384": 66_212_720_148_480}
         for arm, profile in profiles.items():
             if cfg is model.config:
-                reader = adapter(model, arm)
+                reader = RopeAdapter(model, arm, adapted_layers=layers)
                 assert profile == reader.adapter_resource_profile()
                 assert profile["trainable_params"] == sum(p.numel() for p in reader.parameters() if p.requires_grad)
+            elif layers is None:
+                assert 500_000 <= profile["trainable_params"] < 900_000
+                assert profile == adapter_resource_profile(cfg, arm, tuple(range(28)))
             assert "estimated_adapter_flops_per_token" not in profile
             for metric in ("trainable_params", "online_adapter_flops_per_token"):
                 assert ref[metric] > 0 and abs(profile[metric] / ref[metric] - 1) <= .08
@@ -387,7 +445,7 @@ def test_joint_supervision_through_checkpointed_online_layers(model, arm, device
         out = reader(prefix, q)
         for scores in out.page_scores.values():
             scores.retain_grad()
-        loss = runner.training_loss(out, answer, gold, teacher)
+        loss = runner.training_loss(out, answer, gold, teacher, lambda_kl=.25)
         student = out.logits[:, -3:]
         ce = F.cross_entropy(student.flatten(0, 1), answer.flatten())
         kl = F.kl_div(student.log_softmax(-1), teacher.softmax(-1), reduction="none").sum(-1).mean()
@@ -396,6 +454,9 @@ def test_joint_supervision_through_checkpointed_online_layers(model, arm, device
             for s in out.page_scores.values() for i, page in enumerate(gold)
         ]).mean()
         torch.testing.assert_close(runner.training_loss(out, answer, gold, lambda_kl=0, lambda_route=0), ce)
+        torch.testing.assert_close(runner.training_loss(out, answer, gold), ce + .5 * route)
+        with pytest.raises(ValueError, match="dense teacher"):
+            runner.training_loss(out, answer, gold, lambda_kl=.25)
         torch.testing.assert_close(loss, ce + .25 * kl + .5 * route)
         assert kl > 0 and route > 0
         loss.backward()
@@ -412,7 +473,7 @@ def test_joint_supervision_through_checkpointed_online_layers(model, arm, device
         opt.step()
 
 
-@pytest.mark.parametrize("seq_len", [256, 512, 4096, 16384])
+@pytest.mark.parametrize("seq_len", [256, 512, 1024, 4096, 16384])
 def test_benchmark_counterfactual_content_and_exact_page_metadata(seq_len):
     tokenizer = bench.TinyTokenizer()
     pair = bench.make_pair(tokenizer, seq_len, "dev", 17)
@@ -440,14 +501,55 @@ def test_benchmark_counterfactual_content_and_exact_page_metadata(seq_len):
             assert pos // 64 == (pos + len(ids) - 1) // 64 == page
 
 
+@pytest.mark.parametrize("split", ["train", "dev", "test"])
+@pytest.mark.parametrize("length,page_size,window", [
+    (256, 32, 64), (256, 64, 64), (512, 64, 64), (1024, 64, 512),
+    (4096, 64, 512), (4097, 64, 521), (16384, 64, 512),
+])
+def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, length, page_size, window):
+    tokenizer = bench.TinyTokenizer()
+    pair = bench.make_pair(tokenizer, length, split, 19, page_size=page_size, local_window=window)
+    doc = pair.control_doc
+    sink = tokenizer.decode(doc.prefix_ids[:page_size])
+    assert sink.startswith(bench._HEADER) and "Project " not in sink and "[" not in sink
+    limit = (length - window) // page_size
+    assert 1 <= doc.gold_page < limit and 1 <= doc.stale_page < limit
+    assert doc.gold_page != doc.stale_page
+    for world in runner._worlds(pair):
+        assert "OFFICIAL CONFIRMED UPDATE" in tokenizer.decode(world.prefix_ids[-window:])
+    records = list(re.finditer(r"(?m)^([^\n]+):\n([A-Z0-9]{4})\n", doc.archive))
+    assert len(records) == min(32, max(4, length // 256))
+    names, pages = [], []
+    offset = cursor = 0
+    for record in records:
+        name, = re.findall(r"Project (\w+)", record.group(1))
+        names.append(name)
+        offset += len(tokenizer.encode(doc.archive[cursor:record.start()]))
+        ids = tokenizer.encode(record.group())
+        assert doc.prefix_ids[offset:offset + len(ids)] == tuple(ids)
+        page = offset // page_size
+        assert 1 <= page < limit and (offset + len(ids) - 1) // page_size == page
+        pages.append(page)
+        offset += len(ids)
+        cursor = record.end()
+    assert names.count(doc.entity) == 2 and len(set(names)) == len(names) - 1
+    if length >= 1024:
+        assert len(set(pages)) == len(records)
+    if length in (4096, 16384):
+        assert all(b - a >= 2 for a, b in zip(pages, pages[1:]))
+
+
 def test_split_isolation_and_balanced_order():
     tokenizer = bench.TinyTokenizer()
     panels = []
     for split in ("train", "dev", "test"):
-        first, last, _, records, updates, questions = bench._SPLITS[split]
+        names, relation, records, updates, questions = bench._SPLITS[split]
         initial, shams = bench._NOTICES[split]
-        templates = {*records, *updates, *questions, initial, *shams}
-        entities = {f"{a} {b}" for a in first.split() for b in last.split()}
+        templates = {text.replace(relation, "{relation}")
+                     for text in (*records, *updates, *questions, initial, *shams)}
+        entities = set(names.split())
+        assert len(entities) == len(names.split()) >= 36
+        assert all(name.isalpha() and name.istitle() for name in entities)
         codes = set()
         for length in (512, 4096, 16384):
             pairs = [bench.make_pair(tokenizer, length, split, 13, index=i) for i in range(16)]
@@ -474,13 +576,15 @@ def test_split_isolation_and_balanced_order():
         panels.append((entities, codes, templates))
     for a, b in combinations(panels, 2):
         assert all(not (x & y) for x, y in zip(a, b))
+    names = [name.lower() for entities, _, _ in panels for name in entities]
+    assert all(a not in b and b not in a for a, b in combinations(names, 2))
 
 
 @pytest.mark.parametrize("split", ["train", "dev", "test"])
 def test_sham_order_defeats_last_record_tag_heuristic(split):
     tokenizer = bench.TinyTokenizer()
-    updates = bench._SPLITS[split][4]
-    paired_hits = revision_sham_first = control_sham_b2 = 0
+    updates = bench._SPLITS[split][3]
+    paired_hits = sham_first = 0
 
     def last_tag(world):
         return re.findall(r"\[([A-Z][0-9])\]", world.archive + world.suffix)[-1]
@@ -489,17 +593,21 @@ def test_sham_order_defeats_last_record_tag_heuristic(split):
         pair = bench.make_pair(tokenizer, 4096, split, 31, index=index)
         a, b = pair.control_doc, pair.revision_doc
         assert a.prefix_ids[:a.archive_len] == b.prefix_ids[:b.archive_len]
-        shams = {t.format(tag=tag, name=a.entity) for t in bench._NOTICES[split][1] for tag in ("A1", "B2")}
-        sham, = shams.intersection(a.suffix.splitlines())
-        control_sham_b2 += "[B2]" in sham
-        lines = b.suffix.splitlines()
-        assert shams.intersection(lines) == {sham}
-        update, = {t.format(tag="B2", name=b.entity) for t in updates}.intersection(lines)
-        revision_sham_first += lines.index(sham) < lines.index(update)
+        order = []
+        for world, tag, other in ((a, "A1", "B2"), (b, "B2", "A1")):
+            lines = world.suffix.splitlines()
+            shams = {t.format(tag=other, name=world.entity) for t in bench._NOTICES[split][1]}
+            sham, = shams.intersection(lines)
+            assert sham.startswith(("REJECTED", "UNAPPROVED", "FALSE RUMOR"))
+            update, = {t.format(tag=tag, name=world.entity) for t in updates}.intersection(lines)
+            assert update.startswith("OFFICIAL CONFIRMED UPDATE")
+            assert sorted(re.findall(r"\[([A-Z][0-9])\]", world.suffix)) == ["A1", "B2"]
+            order.append(lines.index(sham) < lines.index(update))
+        assert order[0] == order[1]
+        sham_first += order[0]
         paired_hits += (last_tag(a), last_tag(b)) == ("A1", "B2")
-    assert revision_sham_first == 128
-    assert control_sham_b2 >= 128
-    assert paired_hits / 256 < .60
+    assert sham_first == 128
+    assert paired_hits / 256 <= .55
 
 
 def test_diagnostic_payload_changes_and_uniform_position_translation(model):
@@ -536,27 +644,61 @@ def test_verify_only_cli_distinguishes_numeric_checks_from_oracle_competence(tmp
                  "--seed", "9", "--device", "cpu", "--dtype", "fp32", "--out-json", str(output)])
     run = json.loads(output.read_text())
     assert run["mode"] == "verify-only" and not run["reports"] and not run["verified"]
+    assert run["settings"]["adapted_layers"] == [0, 1, 2]
     report, = run["verification"]
     assert report["oracle_eval_split"] == "test" and report["implementation_eval_split"] == "dev"
     assert report["prefix_kv_sha256_before"] == report["prefix_kv_sha256_after"]
     assert report["resource_parity"] and report["zero_adapter_equivalent"]
     for path in ("dense", "sparse"):
         diffs = report["zero_adapter_max_abs_diff"][path]
-        assert set(diffs) == set(TRAINABLE_ARMS) and max(diffs.values()) <= 1e-5
+        assert set(diffs) == set(TRAINABLE_ARMS) and max(diffs.values()) == 0.
     # Random weights cannot pass this fixed paired decoding canary.
     assert not report["oracle_competent"] and not report["passed"]
+    assert report["sparse_frozen_both_worlds_exact"] == report["dense_both_worlds_exact"] == 0
+    assert not report["sparse_headroom_ok"]
     assert report["evidence_removed"] and report["stripped_exact"] == 0
 
 
-def test_two_step_smoke_cli(tmp_path):
+@pytest.mark.parametrize("oracle,sparse,competent,headroom", [
+    (17, 16, True, True), (16, 14, False, True), (17, 17, True, False),
+    (20, 19, True, True), (20, 20, True, False),
+])
+def test_verification_scores_paired_worlds_and_gates_headroom(monkeypatch, oracle, sparse, competent, headroom):
+    model, tokenizer, options = runner._load("tiny", "cpu", torch.float32)
+    dev = runner.Panel(tokenizer, 256, "dev", 31, 32, 1)
+    test = runner.Panel(tokenizer, 256, "test", 31, 32, 20)
+    controls = {test(i).control_doc.prefix_ids for i in range(test.count)}
+    revisions = {test(i).revision_doc.prefix_ids: i for i in range(test.count)}
+
+    def greedy(reader, prefix, world, **kwargs):
+        # Controls always succeed. Stripped prefixes always fail.
+        limit = {"dense_frozen": 3, "oracle_evidence": oracle, "sparse_frozen": sparse}[reader.arm]
+        if world.prefix_ids in controls or revisions.get(world.prefix_ids, test.count) < limit:
+            return world.answer_ids
+        return world.stale_ids
+
+    monkeypatch.setattr(runner, "_greedy", greedy)
+    report = runner._verification(model, options, dev, test, 31)
+    assert report["oracle_both_worlds_exact"] == oracle / test.count
+    assert report["sparse_frozen_both_worlds_exact"] == sparse / test.count
+    assert report["dense_both_worlds_exact"] == 3 / test.count
+    assert report["oracle_competent"] is competent
+    assert report["sparse_headroom_ok"] is headroom
+    assert report["passed"] is (competent and headroom)
+
+
+@pytest.mark.parametrize("kl_args", [[], ["--lambda-kl", ".25"]])
+def test_two_step_smoke_cli(tmp_path, kl_args):
     output = tmp_path / "smoke.json"
     runner.main(["--smoke", "--model-path", "tiny", "--steps", "2", "--arm", "remapkv",
                  "--batch-size", "1", "--seq-len", "256", "--eval-pairs", "1", "--seed", "9",
-                 "--device", "cpu", "--dtype", "fp32", "--out-json", str(output)])
+                 "--device", "cpu", "--dtype", "fp32", "--out-json", str(output), *kl_args])
     run = json.loads(output.read_text())
     json.dumps(run, allow_nan=False)
     report, = run["reports"]
     assert report["arm"] == "remapkv" and report["steps"] == 2
+    assert report["lambda_kl"] == (.25 if kl_args else 0.) and report["lambda_route"] == .5
+    assert math.isfinite(report["last_train_loss"])
     assert report["trained_eval_prefix_kv_immutable"] and report["trained_eval_prefix_kv_checks"] == 8
     for key in ("both_worlds_exact", "control_exact", "revision_exact", "stale_answer_rate",
                 "evidence_removed_exact", "swapped_payload_paired_exact"):
@@ -567,6 +709,48 @@ def test_two_step_smoke_cli(tmp_path):
     assert sum(bucket["n"] for bucket in report["by_distance"].values()) == 2
     assert set(report["by_position"]) == {"256", str(256 + report["delta_pos"])}
     assert "gate" in run
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),
+                    reason="16K BF16 canary requires a CUDA GPU with BF16 support")
+@pytest.mark.parametrize("production", [False, True], ids=["tiny", "qwen25-1.5B"])
+def test_16k_bf16_peak_allocated_and_all_layer_hash(production):
+    # Exercise full-size weights offline. Random initialization tests memory
+    # and cache behavior only. Oracle competence requires a pretrained model.
+    tokenizer = bench.TinyTokenizer()
+    if production:
+        cfg = Qwen2Config(**runner.PRODUCTION_ARCHITECTURE, attn_implementation="sdpa")
+        dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.bfloat16)
+            with torch.device("cuda"):
+                model = Qwen2ForCausalLM(cfg).requires_grad_(False).eval()
+        finally:
+            torch.set_default_dtype(dtype)
+    else:
+        model, tokenizer, _ = runner._load("tiny", "cuda", torch.bfloat16)
+    options = dict(page_size=64, top_k=4, local_window=512)
+    reader = RopeAdapter(model, "remapkv", **options, gradient_checkpointing=True)
+    world = bench.make_pair(tokenizer, 16384, "dev", 31).control_doc
+    torch.cuda.reset_peak_memory_stats()
+    prefix = reader.prefill(runner._ids(world.prefix_ids, model.device))
+    assert len(prefix.prefix_kv) == (28 if production else 3)
+    assert prefix.writer_hidden.dtype == torch.bfloat16
+    before = hash_prefix_kv(prefix.prefix_kv)
+    prompt = runner._ids(world.question_ids + world.answer_ids[:-1], model.device)
+    answer = runner._ids(world.answer_ids, model.device)
+    gold = torch.tensor([world.gold_page], device=model.device)
+    out = reader(prefix, prompt, logits_to_keep=answer.size(1))
+    assert tuple(out.page_scores) == tuple(range(model.config.num_hidden_layers))
+    assert out.state.M.dtype == out.state.G.dtype == torch.float32
+    loss = runner.training_loss(out, answer, gold)
+    assert torch.isfinite(loss)
+    loss.backward()
+    torch.optim.AdamW(reader.adapters.parameters()).step()
+    assert hash_prefix_kv(prefix.prefix_kv) == before
+    peak = torch.cuda.max_memory_allocated()
+    print(f"{model.config.num_hidden_layers}L 16K BF16 peak {peak:,} bytes")
+    assert peak < 6_500_000_000
 
 
 def test_pilot_oracle_panel_and_trained_kv_corruption(monkeypatch, capsys):
@@ -625,6 +809,29 @@ def test_pilot_boundaries_and_incomplete_panels():
     assert runner.evaluate_stage0a_gate(rows + rows)["decision"] == "INVALID"
     rows[0]["steps"] = 1499
     assert runner.evaluate_stage0a_gate(rows)["decision"] == "INCOMPLETE"
+
+
+def test_merge_24_single_arm_shards_preserves_gate(tmp_path, monkeypatch):
+    def unexpected_load(*args):
+        pytest.fail("merging reports should not load a model")
+
+    monkeypatch.setattr(runner, "_load", unexpected_load)
+    rows = pilot_rows()
+    paths = []
+    for i, row in enumerate(rows):
+        row["lambda_kl"] = 0.
+        path = tmp_path / f"shard-{i}.json"
+        path.write_text(json.dumps(dict(settings=dict(adapted_layers=list(range(28))),
+                                        reports=[row], verified=True, verification=[])))
+        paths.append(path)
+    output = tmp_path / "merged.json"
+    runner.main(["--merge-reports", *map(str, paths), "--out-json", str(output)])
+    merged = json.loads(output.read_text())
+    assert merged["reports"] == rows and len(rows) == 24
+    assert merged["gate"] == runner.evaluate_stage0a_gate(rows)
+    assert merged["gate"]["decision"] == "GO"
+    assert runner._merge_reports(paths[:-1])["gate"]["decision"] == "INCOMPLETE"
+    assert runner._merge_reports(paths + paths[:1])["gate"]["decision"] == "INVALID"
 
 
 @pytest.mark.parametrize("field,value,decision", [
