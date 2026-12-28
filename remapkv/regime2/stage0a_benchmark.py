@@ -64,6 +64,9 @@ class Pair:
     control_doc: World
     revision_doc: World
     mask_ids: tuple[int, ...]
+    split: str
+    page_size: int
+    payload_positions: tuple[int, ...]
 
 
 # Project names and vault names each occupy one Qwen2.5 token after a space.
@@ -112,43 +115,28 @@ _HEADER = (
     "then output that {container}'s 4-digit code. Ignore rejected proposals.\n"
 )
 _QUESTION = "What is Project {name}'s active 4-digit code? Output ONLY the 4 digits."
-_INITIAL = (
-    "{label}: Project {name} initially used {container} {v0}. "
-    "Project {unrelated} officially uses {container} {u0}.\n"
-)
-# Indexed by variant, then by sham_after (rejection first, confirmation first).
-# Each directive is one 15-word sentence with the same neutral lead-in per split.
+_TARGET = "Project {name} initially used {container} {v0}."
+_UNRELATED = "Project {unrelated} officially uses {container} {u0}."
+_INITIAL = "{label}: " + _TARGET + " " + _UNRELATED + "\n"
+_REVERSED_INITIAL = "{label}: " + _UNRELATED + " " + _TARGET + "\n"
+_VERBS = {
+    "train": (("approved", "rejected"), ("selected", "declined")),
+    "dev": (("accepted", "excluded"), ("confirmed", "dismissed")),
+    "test": (("adopted", "dropped"), ("retained", "replaced")),
+}
+_LEAD = "Update for Project {name}:"
+
+
+def _templates(container, pos, neg):
+    approved = f" {container} {{off}} is {pos} now."
+    rejected = f" {container} {{rej}} is {neg} now."
+    return (_LEAD + approved + rejected + "\n", _LEAD + rejected + approved + "\n")
+
+
+# Variant, then order (0 = approved first, 1 = rejected first).
 _NOTICES = {
-    "train": (
-        ("Update notice: Project {name} permanently rejected proposed Cabinet {rej}, "
-         "and now officially selects Cabinet {off}.\n",
-         "Update notice: Project {name} now officially selects active Cabinet {off}, "
-         "permanently rejecting proposed Cabinet {rej}.\n"),
-        ("Update notice: Project {name} permanently declined suggested Cabinet {rej}, "
-         "and now formally adopts Cabinet {off}.\n",
-         "Update notice: Project {name} now formally adopts valid Cabinet {off}, "
-         "permanently declining suggested Cabinet {rej}.\n"),
-    ),
-    "dev": (
-        ("Status notice: Project {name} permanently refused proposed Locker {rej}, "
-         "and now officially uses Locker {off}.\n",
-         "Status notice: Project {name} now officially uses active Locker {off}, "
-         "permanently refusing proposed Locker {rej}.\n"),
-        ("Status notice: Project {name} permanently rejected draft Locker {rej}, "
-         "and now formally approves Locker {off}.\n",
-         "Status notice: Project {name} now formally approves valid Locker {off}, "
-         "permanently rejecting draft Locker {rej}.\n"),
-    ),
-    "test": (
-        ("Final notice: Project {name} permanently rejected proposed Vault {rej}, "
-         "and now officially uses Vault {off}.\n",
-         "Final notice: Project {name} now officially uses active Vault {off}, "
-         "permanently rejecting proposed Vault {rej}.\n"),
-        ("Final notice: Project {name} permanently denied draft Vault {rej}, "
-         "and now formally activates Vault {off}.\n",
-         "Final notice: Project {name} now formally activates valid Vault {off}, "
-         "permanently denying draft Vault {rej}.\n"),
-    ),
+    split: tuple(_templates(_SPLITS[split][1], *verbs) for verbs in variants)
+    for split, variants in _VERBS.items()
 }
 _MASK = "0000"
 _PAGE_INSET = 2  # Fits one complete "OK\n" filler even on a 32-token page.
@@ -205,14 +193,33 @@ def _short_fillers(tokenizer, length):
     return [p for p in _filler_bank(tokenizer) if len(p[1]) <= length and len(p[1]) != length - 1]
 
 
-def _payloads(tokenizer, rng, split, count):
+@lru_cache(maxsize=8)
+def _max_filler_length(tokenizer):
+    return max(len(tokens) for _, tokens in _filler_bank(tokenizer))
+
+
+def _fill(tokenizer, length, rng):
+    bank, longest = _filler_bank(tokenizer), _max_filler_length(tokenizer)
+    chunks, ids = [], []
+    while length:
+        choices = bank if length >= longest + 2 else _short_fillers(tokenizer, length)
+        if not choices:
+            raise ValueError("Cannot fill the gap with complete prose lines for this tokenizer")
+        text, tokens = rng.choice(choices)
+        chunks.append(text)
+        ids.extend(tokens)
+        length -= len(tokens)
+    return "".join(chunks), tuple(ids)
+
+
+def _payloads(tokenizer, rng, split, count, exclude=()):
     # Partition the entire code space. Split collisions are impossible regardless
     # of sampling order, seed, length, and tokenizer rejection sampling.
     partition = tuple(_SPLITS).index(split)
     codes = {}
     for _ in range(count * 100):
         code = "".join(rng.choices(string.digits, k=4))
-        if code == _MASK:
+        if code == _MASK or code in exclude:
             continue
         if zlib.crc32(code.encode()) % 3 != partition:
             continue
@@ -230,53 +237,110 @@ def default_local_window(seq_len):
 
 
 class _Cell(NamedTuple):
-    sham_after: int
-    first_half: int
+    approved_first: int
+    init_first: int
     near_far: int  # 1 = near
     update_idx: int
     same_rejected: int
+    control_first: int  # control payload precedes revision payload in archive
 
 
 @lru_cache(maxsize=128)
 def _design_block(split, seed, seq_len, block):
-    # Every 32 pairs exhaust the five-factor design once. Parity keeps
-    # each shuffled 16-pair half balanced on every individual factor.
+    # Full five-factor design. Independently shuffle archive order within
+    # each (clause order, rejection type, parity) stratum.
     rng = random.Random(f"design/{split}/{seed}/{seq_len}/{block}")
-    cells = [_Cell(*bits) for bits in product((0, 1), repeat=5)]
+    cells = []
+    for approved, same, parity in product((0, 1), repeat=3):
+        orders = rng.sample([0, 0, 1, 1], 4)
+        for init, near in product((0, 1), repeat=2):
+            variant = parity ^ approved ^ same ^ init ^ near
+            cells.append(_Cell(approved, init, near, variant, same, orders.pop()))
     rng.shuffle(cells)
-    parity = rng.randrange(2)
-    return tuple(sorted(cells, key=lambda cell: (sum(cell) + parity) % 2))
+    flip = rng.randrange(2)
+    return tuple(sorted(cells, key=lambda cell: (sum(cell[:5]) + flip) % 2))
 
 
 def _design_cell(split, seed, seq_len, index):
     return _design_block(split, seed, seq_len, index // 32)[index % 32]
 
 
-def _archive_layout(rng, n, region_end, packed, first_half, spacer):
-    """Place the two target answers in opposite halves, randomize the rest."""
-    early, late = (0, 1) if first_half else (1, 0)
+@lru_cache(maxsize=128)
+def _archive_strata(split, seed, seq_len, block, packed=False):
+    """Balanced early/late strata for the three exchangeable candidates.
+
+    Across 16 layouts and their reflections, each role is isolated in one
+    half five times, and all three share a half once. Thus each pair of
+    roles shares a half 6/16 of the time, even conditional on clause order
+    and rejection type for prior vs. revised and prior vs. third vaults.
+    """
+    cells = _design_block(split, seed, seq_len, block)
+    rng = random.Random(f"archive/{split}/{seed}/{seq_len}/{block}")
+    layouts = {}
+    groups = [[0, 0, 1, 1, 1, 2, 2, 2], [0, 0, 0, 1, 1, 2, 2, None]]
+    rng.shuffle(groups)
+    for same, isolated in enumerate(groups):
+        # Match each layout to its reflection with opposite clause order
+        # and control/revision order, independently shuffling the other factors.
+        halves = [[cell for cell in cells if cell.same_rejected == same and cell.approved_first == a]
+                  for a in (0, 1)]
+        for a, half in enumerate(halves):
+            rng.shuffle(half)
+            half.sort(key=lambda cell: cell.control_first ^ a)
+        rng.shuffle(isolated)
+        # Packed fixtures have just one early page. Split the three
+        # layouts with both active vaults late between both archive orders.
+        while packed and sum(role in (2, None) for role in isolated[:4]) in (0, 3):
+            rng.shuffle(isolated)
+        for (left, right), role in zip(zip(*halves), isolated):
+            # 0 denotes an early record. If the two active records share
+            # a half, their relative order is decided within that half.
+            bits = tuple(int(i == role) for i in range(3))
+            flip = (bits[0] ^ (1 - left.control_first) if bits[0] != bits[1]
+                    else rng.randrange(2))
+            layouts[left] = tuple(bit ^ flip for bit in bits)
+            layouts[right] = tuple(bit ^ flip ^ 1 for bit in bits)
+    # Draw unrelated strata from an independent permutation of the
+    # same balanced design. Tiny archives need complementary counts.
+    others = list(layouts.values())
+    if seq_len // 256 >= 12:
+        rng.shuffle(others)
+    else:
+        others = [tuple(1 - bit for bit in layout) for layout in others]
+    perm = rng.sample(range(3), 3)
+    return {cell: layouts[cell] + tuple(other[i] for i in perm)
+            for cell, other in zip(layouts, others)}
+
+
+def _archive_layout(rng, n, region_end, packed, cell, strata, spacer):
+    """Sample slots uniformly within strata, with no fixed opposite-half rule."""
     if packed:
         pages = [p for p in (1, 2, 3) for _ in range(2)]
+        targets = [0, 1] if cell.control_first else [1, 0]
+        targets.insert(0 if strata[0] == strata[1] else 1 + strata[2], 2)
         order = []
-        for target_idx, unrel_idx in zip((early, 2, late), rng.sample((3, 4, 5), 3)):
-            order.extend(rng.sample((target_idx, unrel_idx), 2))
+        for target, other in zip(targets, rng.sample((3, 4, 5), 3)):
+            order.extend(rng.sample((target, other), 2))
         return pages, order
 
-    # Sample uniformly among spaced page sets, then draw one active
-    # payload in each half. Shuffle all other records independently.
     available = region_end - (n - 1) * spacer
     if available < n:
         raise ValueError("Not enough remote pages for spaced archive records")
+    # Keep equal numbers of slots on either side so page and record
+    # halves agree. For an odd archive the extra slot goes in the late half.
+    middle = n // 2
     while True:
         selected = sorted(rng.sample(range(1, available + 1), n))
         pages = [p + j * spacer for j, p in enumerate(selected)]
-        middle = sum(p <= region_end // 2 for p in pages)
-        if 0 < middle < n:
+        if sum(p <= region_end // 2 for p in pages) == middle:
             break
-    order = rng.sample(range(2, n), n - 2)
-    order.insert(rng.randrange(middle), early)
-    order.insert(rng.randrange(middle, n), late)
-    return pages, order
+    slots = [rng.sample(range(middle), middle), rng.sample(range(middle, n), n - middle)]
+    positions = [slots[half].pop() for half in strata]
+    if (positions[0] < positions[1]) != cell.control_first:
+        positions[0], positions[1] = positions[1], positions[0]
+    remaining = slots[0] + slots[1]
+    positions.extend(rng.sample(remaining, len(remaining)))
+    return pages, sorted(range(n), key=positions.__getitem__)
 
 
 def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=None, index=0):
@@ -317,9 +381,10 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=N
         raise ValueError("The instruction header must fit on the sink page")
     query = _QUESTION.format(name=target) + footer
     preservation = _QUESTION.format(name=unrelated) + footer
-    initial = _INITIAL.format(label=initial_label, name=target, container=container, v0=vnames[0],
-                              unrelated=unrelated, u0=vnames[3])
-    notice = _NOTICES[split][cell.update_idx][cell.sham_after]
+    initial = (_INITIAL if cell.init_first else _REVERSED_INITIAL).format(
+        label=initial_label, name=target, container=container, v0=vnames[0],
+        unrelated=unrelated, u0=vnames[3])
+    notice = _NOTICES[split][cell.update_idx][1 - cell.approved_first]
     rejected = (2, 2) if cell.same_rejected else (1, 0)
     directives = [notice.format(name=target, off=vnames[i], rej=vnames[j])
                   for i, j in enumerate(rejected)]
@@ -347,7 +412,8 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=N
     directive_start = directive_page * page_size + directive_offset
     directive_end = directive_start + width
 
-    pages, order = _archive_layout(rng, n, init_page - 1, packed, cell.first_half, int(seq_len >= 4096))
+    strata = _archive_strata(split, seed, seq_len, index // 32, packed)[cell]
+    pages, order = _archive_layout(rng, n, init_page - 1, packed, cell, strata, int(seq_len >= 4096))
     lines = []
     for i in order:
         label = f"{container} {vnames[i]} -> "
@@ -363,20 +429,9 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=N
     if (max(len(row[2]) for row in lines) + _PAGE_INSET > slot_width
             or len(initial_ids) + _PAGE_INSET > page_size):
         raise ValueError("The archive records and initial binding must fit their allocated pages")
-    bank = _filler_bank(tokenizer)
-    longest = max(len(tokens) for _, tokens in bank)
 
     def fill(length):
-        chunks, ids = [], []
-        while length:
-            choices = bank if length >= longest + 2 else _short_fillers(tokenizer, length)
-            if not choices:
-                raise ValueError("Cannot fill the gap with complete prose lines for this tokenizer")
-            text, tokens = rng.choice(choices)
-            chunks.append(text)
-            ids.extend(tokens)
-            length -= len(tokens)
-        return "".join(chunks), tuple(ids)
+        return _fill(tokenizer, length, rng)
 
     archive, ids = [header], list(header_ids)
     positions = {}
@@ -390,10 +445,16 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=N
     init_start = init_page * page_size + _PAGE_INSET
     initial_span = (init_start, init_start + len(initial_ids))
     left, left_ids = fill(init_start - len(ids))
-    end, end_ids = fill(directive_start - initial_span[1])
-    archive = "".join(archive) + left + initial + end
-    archive_ids = tuple(ids) + left_ids + initial_ids + end_ids
-    post, post_ids = fill(seq_len - directive_end)
+    # Both page edges fall between sentences, including after replacing
+    # the complete directive page with a neutral continuation.
+    page_start = directive_page * page_size
+    before, before_ids = fill(page_start - initial_span[1])
+    inset, inset_ids = fill(directive_offset)
+    archive = "".join(archive) + left + initial + before + inset
+    archive_ids = tuple(ids) + left_ids + initial_ids + before_ids + inset_ids
+    rest, rest_ids = fill(page_start + page_size - directive_end)
+    after, after_ids = fill(seq_len - page_start - page_size)
+    post, post_ids = rest + after, rest_ids + after_ids
     candidates = tuple(sorted(positions[i] // page_size for i in (0, 1, 2)))
     unrelated_pages = tuple(sorted(positions[i] // page_size for i in (3, 4, 5)))
     record_pages = tuple(sorted(set(pages)))
@@ -404,10 +465,10 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=N
     def world(i):
         suffix = directives[i] + post
         prefix = archive_ids + directive_ids[i] + post_ids
-        first_clause = directives[i].partition(",")[0] + ","
-        boundary = directive_start + len(encode(first_clause))
-        first_span, second_span = (directive_start, boundary), (boundary, directive_end)
-        confirmed, denied = (first_span, second_span) if cell.sham_after else (second_span, first_span)
+        lead_end = directive_start + len(encode(_LEAD.format(name=target)))
+        boundary = directive_start + len(encode(directives[i].partition(".")[0] + "."))
+        first_span, second_span = (lead_end, boundary), (boundary, directive_end)
+        confirmed, denied = (first_span, second_span) if cell.approved_first else (second_span, first_span)
         assert len(prefix) == seq_len
         assert all(code not in suffix + query + preservation for code, _ in codes)
         return World(
@@ -426,7 +487,7 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=N
             unrelated_answer_ids=codes[3][1],
         )
 
-    return Pair(world(0), world(1), mask_ids)
+    return Pair(world(0), world(1), mask_ids, split, page_size, tuple(sorted(positions.values())))
 
 
 def _rewrite(pair, swap):
@@ -441,7 +502,7 @@ def _rewrite(pair, swap):
                           stale=doc.answer, stale_ids=doc.answer_ids)
         return replace(doc, prefix_ids=tuple(prefix), archive=archive)
 
-    return Pair(rewrite(pair.control_doc), rewrite(pair.revision_doc), pair.mask_ids)
+    return replace(pair, control_doc=rewrite(pair.control_doc), revision_doc=rewrite(pair.revision_doc))
 
 
 def strip_evidence_payloads(pair):
@@ -452,6 +513,78 @@ def strip_evidence_payloads(pair):
 def swap_archive_payloads(pair):
     """Exchange only the archived codes and corresponding answer labels."""
     return _rewrite(pair, swap=True)
+
+
+def make_neutral_directive_pair(pair, tokenizer):
+    """Replace the entire directive page with common prose for decoder prefill."""
+    world = pair.control_doc
+    start = world.directive_page * pair.page_size
+    end = start + pair.page_size
+    _, ids = _fill(tokenizer, pair.page_size, random.Random("v5.2/neutral"))
+
+    def neutral(doc):
+        return doc.prefix_ids[:start] + ids + doc.prefix_ids[end:]
+
+    prefix = neutral(world)
+    assert prefix == neutral(pair.revision_doc)
+    assert world.question_ids == pair.revision_doc.question_ids
+    # The archive/suffix text boundary lies inside the replaced page.
+    common = dict(prefix_ids=prefix, archive=tokenizer.decode(prefix[:world.archive_len]),
+                  suffix=tokenizer.decode(prefix[world.archive_len:]))
+    return replace(pair, control_doc=replace(world, **common),
+                   revision_doc=replace(pair.revision_doc, **common))
+
+
+_CODE = re.compile(r"(?<= -> )\d{4}(?=\n)")
+
+
+def _replace_payloads(pair, replacements, *, rebind):
+    """Edit only the recorded four-token slices, never retokenizing the archive."""
+    doc = pair.control_doc
+    originals = _CODE.findall(doc.archive)
+    assert len(originals) == len(replacements) == len(pair.payload_positions)
+    prefix = list(doc.prefix_ids[:doc.archive_len])
+    for pos, (_, ids) in zip(pair.payload_positions, replacements):
+        assert len(ids) == 4
+        prefix[pos:pos + 4] = ids
+    new = dict(zip(originals, replacements))
+    archive = _CODE.sub(lambda m: new[m.group()][0], doc.archive)
+
+    def rewrite(world):
+        if rebind:
+            answer, answer_ids = new[world.answer]
+            stale, stale_ids = new[world.stale]
+            unrelated, unrelated_ids = new[world.unrelated_answer]
+            world = replace(world, answer=answer, answer_ids=answer_ids, stale=stale, stale_ids=stale_ids,
+                            unrelated_answer=unrelated, unrelated_answer_ids=unrelated_ids)
+        return replace(world, archive=archive, prefix_ids=tuple(prefix) + world.prefix_ids[world.archive_len:])
+
+    return replace(pair, control_doc=rewrite(doc), revision_doc=rewrite(pair.revision_doc))
+
+
+def redact_archive_payloads_for_writer(pair, tokenizer):
+    """Mask every record, including all distractors. Keep original evaluation labels."""
+    assert _encode(tokenizer, _MASK) == pair.mask_ids
+    doc = pair.control_doc
+    forbidden = {doc.prefix_ids[pos:pos + 4] for pos in pair.payload_positions}
+    forbidden.discard(pair.mask_ids)  # May already have stripped the two target records.
+    forbidden.update((doc.answer_ids, doc.stale_ids, doc.unrelated_answer_ids))
+    masks = [(_MASK, pair.mask_ids)] * len(pair.payload_positions)
+    redacted = _replace_payloads(pair, masks, rebind=False)
+    for world in (redacted.control_doc, redacted.revision_doc):
+        ids = world.prefix_ids
+        assert forbidden.isdisjoint(zip(ids, ids[1:], ids[2:], ids[3:]))
+    return redacted
+
+
+def rebind_archive_payloads(pair, tokenizer, rng_seed):
+    """Draw a fresh split-consistent codebook without changing any record position."""
+    original = set(_CODE.findall(pair.control_doc.archive))
+    count = len(pair.payload_positions)
+    if len(original) != count or _MASK in original:
+        raise ValueError("Rebinding requires a complete, unredacted archive")
+    replacements = _payloads(tokenizer, random.Random(rng_seed), pair.split, count, exclude=original)
+    return _replace_payloads(pair, replacements, rebind=True)
 
 
 def shift_position_ids(position_ids, delta_pos):

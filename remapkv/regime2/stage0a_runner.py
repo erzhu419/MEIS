@@ -5,11 +5,19 @@ one 4K held-out oracle pair on local Qwen2.5 weights. Smoke defaults to a tiny
 offline fixture. A pilot defaults to seeds 31-33, both lengths, 1,500 updates
 at effective batch four, and 1,024 test pairs. Use --arm, --seed, --seq-len
 and --out-json for individual shards, then --merge-reports with their paths.
+
+For the v5.2 screen run --smoke --arm remapkv_hybrid --seed 78 --seq-len
+4096 --steps 250 --batch-size 4 --eval-pairs 64 --lr .001 --model-path PATH
+with each combination of --directive-kv retained/evicted and --writer-gate
+hard/smooth. Use --arm remapkv_hybrid attuner_qlora in one evicted run
+for the integrity control. Merge the five rows for the joint screen_gate.
 """
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -56,9 +64,13 @@ def training_loss(output, answer_ids, gold_pages, teacher_logits=None, *,
     if limit is None:
         limit = scores.size(-1)
     pages = limit if eligible_remote_pages is None else eligible_remote_pages
+    excluded = getattr(output, "excluded_pages", None)
     if isinstance(pages, int):
         if not 1 <= pages <= limit:
             raise ValueError("invalid eligible remote page bound")
+        if excluded is not None:
+            pages = torch.arange(1, pages, device=scores.device)
+    if isinstance(pages, int):
         eligible = scores[..., 1:pages]
         gold = gold_pages - 1
     else:
@@ -70,6 +82,8 @@ def training_loss(output, answer_ids, gold_pages, teacher_logits=None, *,
         pages = pages.long().unique()
         if ((pages < 1) | (pages >= limit)).any():
             raise ValueError("sink and local pages are ineligible")
+        if excluded is not None:
+            pages = pages[~torch.isin(pages, torch.as_tensor(excluded, device=pages.device))]
         eligible = scores.index_select(-1, pages)
         matches = gold_pages[:, None] == pages
         if not matches.any(-1).all():
@@ -106,6 +120,9 @@ FROZEN_METRICS = ("sparse_frozen_both_worlds_exact", "dense_frozen_both_worlds_e
 # Exact free generation from a large random codebook. Allow 1 percentage
 # point above the effectively zero floor, applied to individual answers.
 REMOVAL_LIMIT = 0.01
+PAIRED_LOSS_FLOOR = .129965
+EVICTED_INVARIANTS = ("evicted_kv_identical_across_worlds", "evicted_directive_page_excluded",
+                      "evicted_writer_redacted_no_answer_codes", "evicted_common_future_identical")
 
 
 def _load(model_path, device, dtype):
@@ -150,6 +167,35 @@ def _prefilled_worlds(reader, pair, position_ids=None):
     return zip(_worlds(pair), reader.prefill_pair(*inputs, position_ids=position_ids), strict=True)
 
 
+def _hosts(reader, pair, tokenizer, evicted, position_ids=None, *, fixed_state=False):
+    """Every evicted call shares a single neutral decoder cache, including interventions."""
+    if not evicted:
+        return reader.prefill_pair(*_pair_inputs(pair, reader.backbone.device), position_ids=position_ids)
+    c, r = _worlds(pair)
+    if (c.question_ids != r.question_ids or c.unrelated_question_ids != r.unrelated_question_ids
+            or c.directive_page != r.directive_page or c.answer_ids == r.answer_ids):
+        raise AssertionError("eviction requires matched prompts and masks with distinct answers")
+    if fixed_state:
+        safe = bench.make_neutral_directive_pair(pair, tokenizer)
+        host = reader.prefill(_ids(safe.control_doc.prefix_ids, reader.backbone.device), position_ids)
+        return host, host
+    # The adapter checks writer redaction and exact common-future splicing.
+    host, left, right = reader.prefill_evicted_pair(pair, tokenizer, position_ids=position_ids)
+    return replace(host, writer_hidden=left), replace(host, writer_hidden=right)
+
+
+def _check_exclusion(output, directive_page, pending=None):
+    """Check actual sparse selections for all heads, queries, and routed layers."""
+    if output.page_scores:
+        if output.selected_pages.keys() != output.page_scores.keys():
+            raise AssertionError("missing selected pages for an audited layer")
+        selected = [x.flatten() for x in output.selected_pages.values()]
+        if pending is not None:
+            pending.extend(selected)
+        elif (torch.cat(selected) == directive_page).any():
+            raise AssertionError("evicted directive entered top-k")
+
+
 def _profiles(config, layers=DEFAULT_LAYERS):
     profiles = {arm: adapter_resource_profile(config, arm, layers) for arm in TRAINABLE_ARMS}
     ref = profiles["remapkv"]
@@ -182,11 +228,12 @@ def _request_parity(profiles):
 
 
 @torch.no_grad()
-def _verify_implementations(model, options, world, seed):
+def _verify_implementations(model, options, world, seed, writer_gate="hard"):
     """Hash before/after every checked call, including the oracle-only path."""
     def reader(arm, dense=False):
         torch.manual_seed(seed)
-        return RopeAdapter(model, arm, **options, verify=True, dense_reference=dense).eval()
+        return RopeAdapter(model, arm, **options, verify=True, dense_reference=dense,
+                           writer_gate=writer_gate).eval()
 
     device = model.device
     dense = reader("dense_frozen")
@@ -230,23 +277,28 @@ def _oracle_pages(world, oracle, device):
     raise ValueError(f"unknown oracle {oracle}")
 
 
+def _record_trace(output, trace):
+    trace["logits"] = output.logits[:, -1].float()
+    chosen = torch.stack([s[:, :, -1] for s in output.selected_pages.values()])
+    trace["pages"] = chosen.sort(dim=-1).values
+
+
 @torch.no_grad()
 def _greedy(reader, prefix, world, state=None, *, unrelated=False, override=None, oracle=False, trace=None,
-            exact_only=False):
+            exact_only=False, excluded_pages=None):
     """Decode greedily. Verification can stop at the first irreversible mismatch."""
     device = prefix.writer_hidden.device
     ids = _ids(world.unrelated_question_ids if unrelated else world.question_ids, device)
     pages = _oracle_pages(world, oracle, device)
-    kv, generated = None, []
+    kv, generated, selected = None, [], []
     answer = world.unrelated_answer_ids if unrelated else world.answer_ids
     for expected in answer:
         output = reader(prefix, ids, state=state, online_kv=kv, logits_to_keep=1,
-                        oracle_pages=pages, state_override=override)
+                        oracle_pages=pages, state_override=override, excluded_pages=excluded_pages)
+        if excluded_pages is not None:
+            _check_exclusion(output, world.directive_page, selected)
         if trace is not None and not generated:
-            trace["logits"] = output.logits[:, -1].float()
-            ranking = torch.stack([s[:, :, -1, 1:output.n_remote] for s in output.page_scores.values()])
-            chosen = ranking.topk(min(reader.top_k, ranking.size(-1)), dim=-1).indices
-            trace["pages"] = chosen.sort(dim=-1).values
+            _record_trace(output, trace)
         ids = output.logits[:, -1].argmax(-1, keepdim=True)
         generated.append(ids)
         # Never short-circuit intervention traces, which require all four
@@ -254,14 +306,17 @@ def _greedy(reader, prefix, world, state=None, *, unrelated=False, override=None
         if exact_only and ids.item() != expected:
             break
         kv = output.online_kv
+    # Synchronize the page audit once for the whole generated answer.
+    if selected and (torch.cat(selected) == world.directive_page).any():
+        raise AssertionError("evicted directive entered top-k")
     return tuple(torch.cat(generated, dim=1)[0].tolist())
 
 
 @torch.no_grad()
-def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
+def _verification(model, options, dev, primary, seed, *, verify_decoding=False, writer_gate="hard"):
     if model.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(model.device)
-    result = _verify_implementations(model, options, dev(0).control_doc, seed)
+    result = _verify_implementations(model, options, dev(0).control_doc, seed, writer_gate)
     oracle = RopeAdapter(model, "oracle_evidence", **options, verify=False).eval()
     sparse = RopeAdapter(model, "sparse_frozen", **options, verify=False).eval()
     dense = RopeAdapter(model, "dense_frozen", **options, verify=False).eval()
@@ -305,6 +360,7 @@ def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
     sparse_exact = result["sparse_frozen_both_worlds_exact"]
     result.update(
         implementation_eval_split=dev.split, split=primary.split, oracle_eval_split=primary.split,
+        oracle_directive_kv="retained", writer_gate=writer_gate,
         eval_pairs=primary.count, dense_both_worlds_exact=result["dense_frozen_both_worlds_exact"],
         oracle_competent=oracle_exact >= .85,
         composition_competent=result["composition_oracle_both_worlds_exact"] >= .60,
@@ -321,7 +377,10 @@ def _verification(model, options, dev, primary, seed, *, verify_decoding=False):
 
 def _backward_world(reader, teacher, world, args, prefix=None):
     device = reader.backbone.device
+    excluded = (world.directive_page,) if args.directive_kv == "evicted" else None
     if prefix is None:
+        if excluded:
+            raise ValueError("evicted training requires a paired neutral prefill")
         prefix = reader.prefill(_ids(world.prefix_ids, device))
     remote = max(0, len(world.prefix_ids) - reader.local_window)
     n_remote = (remote + reader.page_size - 1) // reader.page_size
@@ -333,8 +392,11 @@ def _backward_world(reader, teacher, world, args, prefix=None):
         prompt = _ids(question + answer[:-1], device)
         gold = torch.tensor([page], device=device)
         with torch.no_grad():
-            target = teacher(prefix, prompt, logits_to_keep=len(answer)).logits if args.lambda_kl else None
-        output = reader(prefix, prompt, logits_to_keep=len(answer))
+            target = (teacher(prefix, prompt, logits_to_keep=len(answer), excluded_pages=excluded).logits
+                      if args.lambda_kl else None)
+        output = reader(prefix, prompt, logits_to_keep=len(answer), excluded_pages=excluded)
+        if excluded:
+            _check_exclusion(output, world.directive_page)
         loss = scale * training_loss(
             output, _ids(answer, device), gold, target, lambda_kl=args.lambda_kl,
             lambda_route=args.lambda_route, route_margin=args.route_margin,
@@ -352,33 +414,75 @@ def _backward_world(reader, teacher, world, args, prefix=None):
     return total
 
 
-def _train(reader, teacher, train, args):
+def _grad_norm(module):
+    if module is None:
+        return 0.
+    norms = [p.grad.detach().norm() for p in module.parameters() if p.grad is not None]
+    return torch.stack(norms).norm().item() if norms else 0.
+
+
+def _train(reader, teacher, train, args, dev=None):
     """Accumulate one world at a time. Consecutive examples form a balanced pair."""
-    if reader.arm not in TRAINABLE_ARMS or not args.steps:
-        return None
+    if reader.arm not in TRAINABLE_ARMS:
+        return None, [], None
+    evicted = getattr(args, "directive_kv", "retained") == "evicted"
+    integrity = evicted and reader.arm == "attuner_qlora"
+    if integrity and args.steps and args.batch_size % 2:
+        raise ValueError("evicted C0 requires complete paired batches (even --batch-size)")
+    log_steps = {0, 1, 5, 10, 25, 50, 100, args.steps}
+    trajectory = []
+    if dev is not None:
+        trajectory.append(_probe(reader, dev, evicted, 0))
+    if not args.steps:
+        return None, trajectory, None
     reader.train()
     optimizer = torch.optim.AdamW(reader.adapters.parameters(), lr=args.lr)
     order = list(range((args.steps * args.batch_size + 1) // 2))
     random.Random(f"presentation/{train.seed}/{train.length}").shuffle(order)
     # The backbone is frozen, so a revision cache may span an odd batch boundary.
     revision = None
-    for step in range(args.steps):
+    window, paired_losses = [], []
+    for step in range(1, args.steps + 1):
         optimizer.zero_grad(set_to_none=True)
         total = 0
         for j in range(args.batch_size):
-            index = step * args.batch_size + j
+            index = (step - 1) * args.batch_size + j
             if index % 2 == 0:
                 pair = train(order[index // 2])
                 prefix = None
-                if args.batch_size >= 2 and index + 1 < args.steps * args.batch_size:
-                    prefix, revision = reader.prefill_pair(*_pair_inputs(pair, reader.backbone.device))
+                if evicted or (args.batch_size >= 2 and index + 1 < args.steps * args.batch_size):
+                    prefix, revision = _hosts(reader, pair, train.tokenizer, evicted, fixed_state=integrity)
+                    if evicted:
+                        before = fingerprint_prefix_kv(prefix.prefix_kv)
             else:
                 prefix, revision = revision, None
             total = total + _backward_world(reader, teacher, _worlds(pair)[index % 2], args, prefix)
+            if evicted and (index % 2 or index + 1 == args.steps * args.batch_size):
+                if fingerprint_prefix_kv(prefix.prefix_kv) != before:
+                    raise AssertionError("evicted training KV changed across worlds")
             del prefix
+        loss = total / args.batch_size
+        window.append(loss)
+        if integrity:
+            paired_losses.append(loss.item())
+            # At the locked 75/25 mixture the first differing digit alone
+            # contributes at least 0.75 * log(2) / 4, even before routing.
+            if paired_losses[-1] < (1 - args.preserve_weight) * math.log(2) / 4 - 1e-4:
+                raise AssertionError("evicted C0 paired loss below the state-blind floor")
+        log = dev is not None and step in log_steps
+        if log:
+            writer_grad = _grad_norm(reader.adapters.writer)
+            read_grad = _grad_norm(reader.adapters.reads)
         torch.nn.utils.clip_grad_norm_(reader.adapters.parameters(), 1., error_if_nonfinite=True)
         optimizer.step()
-    return (total / args.batch_size).item()
+        if log:
+            mean_loss = torch.stack(window).mean().item()
+            snapshot = _probe(reader, dev, evicted, step, mean_loss, writer_grad, read_grad)
+            if integrity:
+                snapshot["mean_paired_train_loss"] = mean_loss
+            trajectory.append(snapshot)
+            window.clear()
+    return loss.item(), trajectory, statistics.mean(paired_losses) if paired_losses else None
 
 
 class Panel:
@@ -429,8 +533,8 @@ def _strata(bins):
     return {key: dict(n=len(items), exact=statistics.mean(items)) for key, items in sorted(bins.items())}
 
 
-def _writer_admissions(world, page_size, alpha):
-    """Classify writer blocks by overlap, excluding the sink and prior from filler."""
+def _writer_regions(world, page_size, count):
+    """Classify writer blocks by overlap with the corresponding content."""
     def blocks(start, end):
         return set(range(start // BLOCK, (end + BLOCK - 1) // BLOCK))
 
@@ -438,11 +542,74 @@ def _writer_admissions(world, page_size, alpha):
     for page in world.archive_record_pages:
         archive.update(blocks(page * page_size, (page + 1) * page_size))
     directive = blocks(world.directive_start, world.directive_end)
-    filler = (set(range(alpha.size(1))) - blocks(0, page_size) - archive - directive
-              - blocks(*world.initial_span))
-    regions = dict(archive=archive, directive=directive, filler=filler,
-                   confirmed=blocks(*world.confirmed_span), rejected=blocks(*world.rejected_span))
+    if hasattr(world, "directive_page"):
+        directive = blocks(world.directive_page * page_size, (world.directive_page + 1) * page_size)
+    sink, init = blocks(0, page_size), blocks(*world.initial_span)
+    all_blocks = set(range(count))
+    return dict(sink=sink, init_binding=init, archive=archive, directive=directive,
+                filler=all_blocks - sink - init - archive - directive, all=all_blocks)
+
+
+def _writer_admissions(world, page_size, alpha):
+    regions = _writer_regions(world, page_size, alpha.size(1))
+    for label, (start, end) in (("confirmed", world.confirmed_span), ("rejected", world.rejected_span)):
+        regions[label] = range(start // BLOCK, (end + BLOCK - 1) // BLOCK)
     return {k: alpha[:, sorted(indices)].mean() for k, indices in regions.items() if indices}
+
+
+@torch.no_grad()
+def _probe(reader, dev, evicted, step, loss=None, writer_grad=None, read_grad=None):
+    """Probe dev(0) after the update. Gradients are from the preceding unclipped backward."""
+    pair = dev(0)
+    hosts = _hosts(reader, pair, dev.tokenizer, evicted, fixed_state=reader.adapters.writer is None)
+    states, diagnostics = [], []
+    norms = defaultdict(list)
+    snapshot = dict(step=step, mean_train_loss=loss, writer_grad_norm=writer_grad, read_grad_norm=read_grad)
+
+    def observe(module, inputs, correction):
+        # Hold each normalized input fixed at the first answer prediction.
+        total = correction[:, -1].float()
+        norms["delta_q_norm"].append(total.norm())
+        if module.dyn_scale is not None:
+            static = module.out(module.probe(inputs[0].float()))[:, -1]
+            norms["static_delta_q_norm"].append(static.norm())
+            norms["dynamic_delta_q_norm"].append((total - static).norm())
+
+    with ExitStack() as hooks:
+        for read in reader.adapters.reads.values():
+            hooks.enter_context(read.register_forward_hook(observe))
+        for world, host in zip(_worlds(pair), hosts, strict=True):
+            state = None
+            if reader.adapters.writer is not None:
+                end = (world.directive_page + 1) * reader.page_size
+                state, diag = reader.build_state_with_diagnostics(host, (end - 1) // BLOCK)
+                states.append(state)
+                diagnostics.append(diag)
+            excluded = (world.directive_page,) if evicted else None
+            output = reader(host, _ids(world.question_ids, reader.backbone.device), state=state,
+                            logits_to_keep=1, excluded_pages=excluded)
+            if evicted:
+                _check_exclusion(output, world.directive_page)
+    snapshot.update({name: torch.stack(values).mean().item() for name, values in norms.items()})
+    if diagnostics:
+        alpha = torch.cat([diag.alpha for diag in diagnostics])
+        logits = torch.cat([diag.pre_gate_logits for diag in diagnostics])
+        snapshot.update(within_pair_delta_M_frob=(states[0].M - states[1].M).norm().item(),
+                        mean_M_frob=torch.stack([state.M.norm() for state in states]).mean().item(),
+                        writer_gate=diagnostics[0].writer_gate,
+                        blocks=dict(pre_gate_logits=logits.tolist(), alpha=alpha.tolist(),
+                                    active_fraction=(alpha > 0).float().mean(0).tolist()))
+        regions = _writer_regions(pair.control_doc, reader.page_size, alpha.size(1))
+        snapshot["regions"] = {}
+        for name, indices in regions.items():
+            ids = sorted(indices)
+            if ids:
+                gates = alpha[:, ids]
+                snapshot["regions"][name] = dict(
+                    mean_pre_gate_logit=logits[:, ids].mean().item(), mean_alpha=gates.mean().item(),
+                    active_fraction=(gates > 0).float().mean().item(),
+                )
+    return snapshot
 
 
 def _state_geometry(worlds, states, diagnostics, page_size):
@@ -462,12 +629,13 @@ def _state_geometry(worlds, states, diagnostics, page_size):
     return dict(zip(values, torch.stack(list(values.values())).tolist()))
 
 
-def _paired_swap(reader, host, world, state, donor, predicted, trace, results):
+def _paired_swap(reader, host, world, state, donor, predicted, trace, results, excluded_pages=None):
     swapped_trace = {}
     # Hold each swapped host's normalized layer input fixed and compare to
     # its own state, outside the timed baseline decode.
     with reader.projected_query_differences(state) as diffs:
-        swapped = _greedy(reader, host, world, state, override=donor, trace=swapped_trace)
+        swapped = _greedy(reader, host, world, state, override=donor, trace=swapped_trace,
+                          excluded_pages=excluded_pages)
     if diffs:
         pre, post = torch.stack(diffs).mean(0).tolist()
         results["projected_delta_q_diff_frob"].append(pre)
@@ -480,134 +648,186 @@ def _paired_swap(reader, host, world, state, donor, predicted, trace, results):
     results["paired_swap_pred_flip_rate"].append(swapped != predicted)
     # Distinguish redirection from an unchanged, already stale answer.
     results["paired_swap_donor_redirect_rate"].append(swapped != predicted and swapped == world.stale_ids)
-    return swapped == world.answer_ids
+    return swapped
 
 
 @torch.no_grad()
-def _evaluate(reader, test, delta_pos):
-    """All intervention scores are measured on the same final checkpoint and pairs."""
+def _evaluate(reader, test, delta_pos, train=None, *, directive_kv="retained"):
+    """Score one checkpoint. Only training histories contribute to the fixed mean."""
     reader.eval()
     device = reader.backbone.device
     remap = reader.arm in STATEFUL_QUERY_ARMS
+    evicted = directive_kv == "evicted"
     results = defaultdict(list)
     distance, position = defaultdict(list), defaultdict(list)
     prefill_ms = build_ms = decode_ms = decoded = 0
     immutable, checks = True, 0
     positions = bench.shift_position_ids(torch.arange(test.length, device=device)[None], delta_pos)
 
-    def check_prefix(prefix, before):
-        # Bracket the entire lifetime of each cache, outside timing windows.
-        nonlocal immutable, checks
-        if digest(prefix.prefix_kv) != before:
-            immutable = False
-        checks += 1
+    def audit(hosts, index):
+        # Bracket the entire lifetime of each host outside timing windows.
+        digest = hash_prefix_kv if index == 0 else fingerprint_prefix_kv
+        before = [digest(host.prefix_kv) for host in hosts]
+        if evicted and before[0] != before[1]:
+            raise AssertionError("evicted decoder KV differs between worlds")
+        if evicted and index == 0:
+            if fingerprint_prefix_kv(hosts[0].prefix_kv) != fingerprint_prefix_kv(hosts[1].prefix_kv):
+                raise AssertionError("evicted decoder fingerprints differ between worlds")
+
+        def finish():
+            nonlocal immutable, checks
+            for host, expected in zip(hosts, before, strict=True):
+                unchanged = digest(host.prefix_kv) == expected
+                if evicted and not unchanged:
+                    raise AssertionError("evicted historical prefix KV mutated")
+                immutable &= unchanged
+                checks += 1
+        return finish
 
     if remap:
-        # Fix the panel mean and cyclic donors before decoding. Retain just
-        # the small states, never a whole panel of KV caches.
-        panel_states = []
-        for index in range(test.count):
-            digest = hash_prefix_kv if index == 0 else fingerprint_prefix_kv
-            pair = test(index)
-            states, diagnostics = [], []
-            for world, prefix in _prefilled_worlds(reader, pair):
-                before = digest(prefix.prefix_kv)
-                state, diag = reader.build_state_with_diagnostics(prefix, (world.directive_end - 1) // BLOCK)
-                check_prefix(prefix, before)
-                states.append(state)
-                diagnostics.append(diag)
-                del prefix
-            panel_states.append(states)
-            for key, value in _state_geometry(_worlds(pair), states, diagnostics, reader.page_size).items():
-                results[key].append(value)
-        all_states = [s for pair_states in panel_states for s in pair_states]
-        mean_state = State(torch.stack([s.M for s in all_states]).mean(0),
-                           torch.stack([s.G for s in all_states]).mean(0))
+        if train is None:
+            train = Panel(test.tokenizer, test.length, "train", test.seed, test.page_size, 32, test.local_window)
+        if train.split != "train" or train.count < 1:
+            raise ValueError("mean state requires a nonempty training panel")
+        mean_pairs = min(32, train.count)
+        samples = []
+        for i in range(mean_pairs):
+            hosts = _hosts(reader, train(i), train.tokenizer, evicted)
+            finish = audit(hosts, i)
+            samples.extend(reader.build_state(host) for host in hosts)
+            finish()
+            del hosts, finish
+        mean_state = State(torch.stack([s.M for s in samples]).mean(0), torch.stack([s.G for s in samples]).mean(0))
 
+    def cross_donor(pending, donors):
+        # Delay only this intervention until the next pair's states exist.
+        # This preserves cyclic donors without a second prefill of the panel.
+        pair, hosts, states, excluded, finish = pending
+        hits = []
+        for world, host, state, donor in zip(_worlds(pair), hosts, states, donors, strict=True):
+            results["cross_history_delta_M_frob"].append((state.M - donor.M).norm().item())
+            predicted = _greedy(reader, host, world, state, override=donor, excluded_pages=excluded)
+            hits.append(predicted == world.answer_ids)
+        results["cross_donor_both_worlds_exact"].append(all(hits))
+        finish()
+
+    pending = None
     for index in range(test.count):
-        digest = hash_prefix_kv if index == 0 else fingerprint_prefix_kv
         pair = test(index)
         worlds = _worlds(pair)
-        hosts, elapsed = _time_call(device, reader.prefill_pair, *_pair_inputs(pair, device))
+        excluded = (worlds[0].directive_page,) if evicted else None
+        hosts, elapsed = _time_call(device, _hosts, reader, pair, test.tokenizer, evicted)
         prefill_ms += elapsed
-        states, digests = [], []
-        for prefix in hosts:
-            digests.append(digest(prefix.prefix_kv))
-            state, elapsed = _time_call(device, reader.build_state, prefix)
+        finish = audit(hosts, index)
+        states = []
+        for host in hosts:
+            state, elapsed = _time_call(device, reader.build_state, host)
             build_ms += elapsed
             states.append(state)
-        del prefix
-        predictions, hits, unrelated = [], [], []
+        if remap:
+            end = (worlds[0].directive_page + 1) * reader.page_size
+            diagnostics = [reader.build_state_with_diagnostics(h, (end - 1) // BLOCK)[1] for h in hosts]
+            for key, value in _state_geometry(worlds, states, diagnostics, reader.page_size).items():
+                results[key].append(value)
+            if pending is None:
+                first_states = states
+            else:
+                cross_donor(pending, states)
+            pending = (pair, hosts, states, excluded, finish)
+        predictions, hits, unrelated, swapped = [], [], [], []
+        fixed_predictions = {}
         interventions = defaultdict(list)
         for side, world in enumerate(worlds):
-            trace = {} if remap else None
             host, state = hosts[side], states[side]
-            predicted, elapsed = _time_call(device, _greedy, reader, host, world, state, trace=trace)
+            predicted, elapsed = _time_call(device, _greedy, reader, host, world, state,
+                                            excluded_pages=excluded)
             decode_ms += elapsed
             decoded += len(predicted)
             predictions.append(predicted)
             hits.append(predicted == world.answer_ids)
             if side:
                 results["stale_answer_rate"].append(predicted == world.stale_ids)
-            unrelated.append(_greedy(reader, host, world, state, unrelated=True)
+            unrelated.append(_greedy(reader, host, world, state, unrelated=True, excluded_pages=excluded)
                              == world.unrelated_answer_ids)
-            # Within-pair exchange controls for archive, entities, length and question.
             if remap:
-                cross = panel_states[(index + 1) % test.count][side]
-                results["cross_history_delta_M_frob"].append((state.M - cross.M).norm().item())
-                interventions["shuffled"].append(
-                    _paired_swap(reader, host, world, state, states[1-side], predicted, trace, results)
-                )
-                for label, override in (("zero", "zero"), ("mean_state", mean_state), ("cross_donor", cross)):
-                    prediction = _greedy(reader, host, world, state, override=override)
+                # First-token traces and projected-query hooks are outside timed generation.
+                trace = {}
+                out = reader(host, _ids(world.question_ids, device), state=state,
+                             logits_to_keep=1, excluded_pages=excluded)
+                if evicted:
+                    _check_exclusion(out, world.directive_page)
+                _record_trace(out, trace)
+                del out
+                swapped.append(_paired_swap(reader, host, world, state, states[1-side], predicted,
+                                            trace, results, excluded))
+                interventions["shuffled"].append(swapped[-1] == world.answer_ids)
+                for label, override in (("zero", "zero"), ("mean_state", mean_state)):
+                    prediction = _greedy(reader, host, world, state, override=override, excluded_pages=excluded)
+                    if evicted and fixed_predictions.setdefault(label, prediction) != prediction:
+                        raise AssertionError(f"{label} distinguished evicted worlds")
                     interventions[label].append(prediction == world.answer_ids)
-            check_prefix(host, digests[side])
-            del host
             bin_size = test.length // 4
             start = world.retrieval_distance // bin_size * bin_size
             distance[f"{start}-{start + bin_size - 1}"].append(hits[-1])
             position[str(world.query_position)].append(hits[-1])
-        del hosts
+        if not remap:
+            finish()
+        del hosts, host, finish
         results["control_exact"].append(hits[0])
         results["revision_exact"].append(hits[1])
         results["both_worlds_exact"].append(all(hits))
         results["unrelated_control_exact"].append(unrelated[0])
         results["unrelated_revision_exact"].append(unrelated[1])
+        if evicted and reader.adapters.writer is None and (predictions[0] != predictions[1] or all(hits)):
+            raise AssertionError("state-blind reader distinguished evicted worlds")
         if remap:
             for label, outcomes in interventions.items():
                 results[f"{label}_both_worlds_exact"].append(all(outcomes))
             was_correct, now_correct = all(hits), all(interventions["shuffled"])
             results["paired_swap_pairs_lost"].append(was_correct and not now_correct)
             results["paired_swap_pairs_gained"].append(now_correct and not was_correct)
-            # Regenerate KV with exchanged evidence and retain the ORIGINAL pointer state.
-            swap_hits = []
-            for side, (world, swapped) in enumerate(_prefilled_worlds(reader, bench.swap_archive_payloads(pair))):
-                before = digest(swapped.prefix_kv)
-                swap_hits.append(_greedy(reader, swapped, world, states[side]) == world.answer_ids)
-                check_prefix(swapped, before)
-                del swapped
-            results["swapped_payload_paired_exact"].append(all(swap_hits))
-            for world, stripped in _prefilled_worlds(reader, bench.strip_evidence_payloads(pair)):
-                before = digest(stripped.prefix_kv)
-                rebuilt = reader.build_state(stripped)
-                results["evidence_removed_exact"].append(_greedy(reader, stripped, world, rebuilt) == world.answer_ids)
-                check_prefix(stripped, before)
-                del stripped
-        translated = []
-        for (world, shifted), original in zip(_prefilled_worlds(reader, pair, positions), predictions):
-            before = digest(shifted.prefix_kv)
-            prediction = _greedy(reader, shifted, world, reader.build_state(shifted))
-            check_prefix(shifted, before)
-            results["position_prediction_change_rate"].append(prediction != original)
-            translated.append(prediction == world.answer_ids)
-            position[str(world.query_position + delta_pos)].append(translated[-1])
-            del shifted
-        results["shifted_both_worlds_exact"].append(all(translated))
+            exchange = [swapped[i] == predictions[1-i] for i in (0, 1)]
+            results["paired_swap_pred_exchange_rate"].extend(exchange)
+            if evicted and (not all(exchange) or all(interventions["zero"]) or all(interventions["mean_state"])):
+                raise AssertionError("evicted state exchange or fixed-state control failed")
+
+        def intervention(current, *, fixed=False, shifted=False):
+            altered = _hosts(reader, current, test.tokenizer, evicted, positions if shifted else None,
+                             fixed_state=fixed)
+            check = audit(altered, index)
+            exact = []
+            for side, (world, host) in enumerate(zip(_worlds(current), altered, strict=True)):
+                state = states[side] if fixed else reader.build_state(host)
+                prediction = _greedy(reader, host, world, state, excluded_pages=excluded)
+                exact.append(prediction == world.answer_ids)
+                if shifted:
+                    results["position_prediction_change_rate"].append(prediction != predictions[side])
+                    position[str(world.query_position + delta_pos)].append(exact[-1])
+            check()
+            return exact
+
+        if remap:
+            exchanged = bench.swap_archive_payloads(pair)
+            results["swapped_payload_paired_exact"].append(all(intervention(exchanged, fixed=True)))
+        if reader.arm in TRAINABLE_ARMS:
+            results["evidence_removed_exact"].extend(intervention(bench.strip_evidence_payloads(pair)))
+            if evicted:
+                redacted = bench.redact_archive_payloads_for_writer(pair, test.tokenizer)
+                fresh = bench.rebind_archive_payloads(pair, test.tokenizer, f"fresh/{test.seed}/{test.length}/{index}")
+                results["fixed_state_archive_redacted_exact"].extend(intervention(redacted, fixed=True))
+                results["fresh_payload_rebinding_exact"].append(all(intervention(fresh, fixed=True)))
+        results["shifted_both_worlds_exact"].append(all(intervention(pair, shifted=True)))
+    if remap:
+        cross_donor(pending, first_states)
     metrics = {k: statistics.mean(v) for k, v in results.items()}
+    if evicted:
+        # Every paired prefill, cache lifetime and routed decoding step was checked.
+        metrics.update(dict.fromkeys(EVICTED_INVARIANTS, True))
     both = metrics["both_worlds_exact"]
     if remap:
         metrics.update(
-            mean_state_source="evaluation_panel", mean_state_delta=both - metrics["mean_state_both_worlds_exact"],
+            mean_state_source="train_32_pairs", mean_state_pairs=mean_pairs,
+            mean_state_delta=both - metrics["mean_state_both_worlds_exact"],
             dynamic_state_benefit=both - metrics["zero_both_worlds_exact"],
             counterfactual_shuffle_cost=both - metrics["shuffled_both_worlds_exact"],
             paired_swap_pred_flips=sum(results["paired_swap_pred_flip_rate"]),
@@ -623,7 +843,7 @@ def _evaluate(reader, test, delta_pos):
         delta_pos=delta_pos, position_shift_delta=both - metrics["shifted_both_worlds_exact"],
         by_distance=_strata(distance), by_position=_strata(position),
         prefill_ms=prefill_ms / (2 * test.count), state_build_ms=build_ms / (2 * test.count),
-        decode_ms_per_tok=decode_ms / decoded,
+        decode_ms_per_tok=decode_ms / decoded, decode_includes_page_audit=evicted,
     )
     return metrics
 
@@ -698,8 +918,19 @@ def _prefix_check_error(row):
     count, pairs = row.get("trained_eval_prefix_kv_checks"), row.get("eval_pairs")
     if type(pairs) is not int or pairs <= 0:
         return _gate_failure("missing or invalid eval_pairs for prefix checks")
-    # Stateful readers also check both hosts used to compute the panel mean.
-    required = (10 if row.get("arm") in STATEFUL_QUERY_ARMS else 4) * pairs
+    # v5.2 shares the main prefill with cyclic donor scoring and brackets
+    # training-mean caches separately. Preserve the archived pilot contract.
+    remap = row.get("arm") in STATEFUL_QUERY_ARMS
+    required = (10 if remap else 4) * pairs
+    if row.get("protocol") in ("v5.2_retained", "v5.2_evicted") and row.get("arm") in TRAINABLE_ARMS:
+        required = (8 if remap else 6) * pairs
+        if row["protocol"] == "v5.2_evicted":
+            required += 4 * pairs
+        if remap:
+            sample = row.get("mean_state_pairs")
+            if type(sample) is not int or not 1 <= sample <= 32 or row.get("mean_state_source") != "train_32_pairs":
+                return _gate_failure("invalid training mean state")
+            required += 2 * sample
     if type(count) is not int or count < required:
         return _gate_failure("insufficient or invalid trained_eval_prefix_kv_checks")
 
@@ -738,11 +969,8 @@ def _verification_error(reports, verification):
         if not all(_in_range(v.get(key)) for key in required):
             return _gate_failure("missing or invalid verification accuracies")
         budgets = v.get("request_parity_by_arm")
-        if budgets is not None and not isinstance(budgets, dict):
-            return _gate_failure("invalid verification request budgets")
         for row in panels[panel]:
-            if (budgets is not None and row["arm"] in TRAINABLE_ARMS and row["arm"] != "attuner_qlora"
-                    and budgets.get(row["arm"]) is not True):
+            if not _request_certified(row["arm"], budgets):
                 return _gate_failure("failed or missing request FLOP parity")
             for key in (*ORACLE_METRICS, *FROZEN_METRICS):
                 if key in v and not _in_range(v[key]):
@@ -765,6 +993,12 @@ def _verification_error(reports, verification):
             return _gate_failure("insufficient sparse headroom", "DIAGNOSTICALLY_INADEQUATE")
     if any(v.get("passed") is not True for v in verification):
         return _gate_failure("verification passed flag is false")
+
+
+def _request_certified(arm, budgets):
+    if arm not in TRAINABLE_ARMS or arm == "attuner_qlora":
+        return True
+    return isinstance(budgets, dict) and budgets.get(arm) is True
 
 
 def _consistency_error(row, require_pilot_eligibility):
@@ -804,6 +1038,9 @@ def _consistency_error(row, require_pilot_eligibility):
 
 def _pilot_error(row, first):
     """Validate a pilot row before comparing any experimental outcomes."""
+    if (row.get("directive_kv", "retained") != "retained"
+            or row.get("writer_gate", "hard") != first.get("writer_gate", "hard")):
+        return _gate_failure("pilot requires matched retained-directive arms")
     locked = dict(mode="pilot", split="test", steps=1500, batch_size=4, eval_pairs=1024)
     for key, expected in locked.items():
         if type(row.get(key)) is not type(expected):
@@ -905,6 +1142,8 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True, verificati
             error = _pilot_error(r, first)
             if error:
                 return error
+            if verification is None and not _request_certified(r["arm"], r.get("request_parity_by_arm")):
+                return _gate_failure("failed or missing request FLOP parity")
         for check in ("zero_adapter_equivalent", "resource_parity"):
             if r.get(check) is not True:
                 return _gate_failure(f"failed or missing {check}")
@@ -1003,6 +1242,185 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True, verificati
                 candidate=candidate, seeds=seeds, checks=checks, lengths=details, removal_limit=REMOVAL_LIMIT)
 
 
+# The development screens use absolute thresholds at one fixed checkpoint.
+# They cannot establish a comparative pilot GO.
+_FACTORIAL = {
+    ("retained", "hard"): "E0", ("retained", "smooth"): "E1",
+    ("evicted", "hard"): "E2", ("evicted", "smooth"): "E3",
+}
+
+
+def _screen_panel_error(rows, factorial):
+    locked = dict(mode="smoke", split="dev", oracle_eval_split="dev", oracle_directive_kv="retained",
+                  seq_len=4096, eval_pairs=64, steps=250, batch_size=4, lr=.001,
+                  preserve_weight=.25, lambda_kl=0., lambda_route=.5, route_margin=.25)
+    if factorial:
+        locked["seed"] = 78
+    reference = rows[0]
+    for row in rows:
+        for field, value in locked.items():
+            if type(row.get(field)) is bool or row.get(field) != value:
+                return _gate_failure(f"screen requires {field}={value}", "INCOMPLETE")
+        if (row.get("production_model") is not True or row.get("model_architecture") != PRODUCTION_ARCHITECTURE
+                or _normalize_settings(row.get("reader_settings")) != PRODUCTION_SETTINGS
+                or not row.get("model_path") or row["model_path"] == "tiny"
+                or row.get("dtype") not in ("bf16", "fp32") or type(row.get("seed")) is not int):
+            return _gate_failure("screen requires the production reader and backbone")
+        if row.get("protocol") != "v5.2_" + row["directive_kv"]:
+            return _gate_failure("inconsistent screen protocol")
+        if row.get("writer_gate") not in ("hard", "smooth"):
+            return _gate_failure("missing or invalid writer gate")
+        if row.get("zero_adapter_equivalent") is not True:
+            return _gate_failure("missing zero-adapter equivalence")
+        if factorial and row.get("resource_parity") is not True:
+            return _gate_failure("failed or missing factorial resource parity")
+        error = _prefix_check_error(row) or _consistency_error(row, False)
+        if error:
+            return error
+        for key in ("seed", "dtype", "model_path", ORACLE_METRICS[0], ORACLE_METRICS[2]):
+            if row.get(key) != reference.get(key):
+                return _gate_failure(f"unmatched screen {key}")
+        for key in ("both_worlds_exact", "unrelated_control_exact", "unrelated_revision_exact",
+                    "evidence_removed_exact", ORACLE_METRICS[0], ORACLE_METRICS[2]):
+            if not _in_range(row.get(key)):
+                return _gate_failure(f"missing or invalid screen {key}")
+        if row["directive_kv"] == "evicted":
+            for key in EVICTED_INVARIANTS:
+                if row.get(key) is not True:
+                    return _gate_failure(f"failed or missing {key}")
+            if row["arm"] == "attuner_qlora":
+                if row["both_worlds_exact"] or not _in_range(row.get("mean_paired_train_loss"),
+                                                            PAIRED_LOSS_FLOOR - 1e-4, math.inf):
+                    return _gate_failure("C0 violates evicted paired accuracy or loss floor")
+            else:
+                for key, expected in (("zero_both_worlds_exact", 0), ("mean_state_both_worlds_exact", 0),
+                                      ("paired_swap_pred_exchange_rate", 1)):
+                    if not _in_range(row.get(key)) or row[key] != expected:
+                        return _gate_failure(f"eviction invariant failed for {key}")
+        if row["arm"] in STATEFUL_QUERY_ARMS:
+            if row.get("mean_state_pairs") != 32:
+                return _gate_failure("screen requires 32 fixed training pairs")
+            for delta, metric in (("dynamic_state_benefit", "zero_both_worlds_exact"),
+                                  ("counterfactual_shuffle_cost", "shuffled_both_worlds_exact")):
+                if (not _in_range(row.get(delta), -1, 1) or not _in_range(row.get(metric))
+                        or abs(row[delta] - row["both_worlds_exact"] + row[metric]) > 1e-12):
+                    return _gate_failure(f"invalid or inconsistent {delta}")
+            if row["directive_kv"] == "evicted":
+                # Exact permutation forces two flips for every pair solved
+                # in either orientation, and two redirects for a full hit.
+                flips = row.get("paired_swap_pred_flip_rate")
+                redirects = row.get("paired_swap_donor_redirect_rate")
+                full, swapped = row["both_worlds_exact"], row["shuffled_both_worlds_exact"]
+                if (not _in_range(flips) or not _in_range(redirects)
+                        or not full <= redirects <= flips or full + swapped > flips):
+                    return _gate_failure("inconsistent evicted swap outcomes")
+    if reference[ORACLE_METRICS[0]] < .85 or reference[ORACLE_METRICS[2]] < .60:
+        return _gate_failure("insufficient accessible-directive oracle competence", "DIAGNOSTICALLY_INADEQUATE")
+
+
+def _screen_result(checks, **details):
+    failed = [name for name, passed in checks.items() if not passed]
+    decision = "STOP" if failed else "GO"
+    return dict(decision=decision, verdict=decision, reasons=failed, checks=checks, **details)
+
+
+def evaluate_stage0a_screen_gate(reports):
+    """Turn-8 §6.3 retained 250-step screen against a matched static Q-LoRA."""
+    rows = {}
+    for row in reports:
+        if (not isinstance(row, dict) or row.get("directive_kv") != "retained"
+                or row.get("arm") not in (*STATEFUL_QUERY_ARMS, "attuner_qlora")):
+            return _gate_failure("expected retained stateful and static screen rows")
+        if row["arm"] in rows:
+            return _gate_failure("duplicate retained screen arm")
+        rows[row["arm"]] = row
+    if "attuner_qlora" not in rows or len(rows) < 2:
+        return _gate_failure("need a retained candidate and retained C0", "INCOMPLETE")
+    error = _screen_panel_error(list(rows.values()), False)
+    if error:
+        return error
+    static = rows.pop("attuner_qlora")
+    candidates = {}
+    for name, row in rows.items():
+        if not _in_range(row.get("paired_swap_pred_flip_rate")):
+            return _gate_failure("invalid paired_swap_pred_flip_rate")
+        candidates[name] = _screen_result(dict(
+            dynamic_state_benefit=row["dynamic_state_benefit"] >= .03,
+            counterfactual_shuffle_cost=row["counterfactual_shuffle_cost"] >= .03,
+            prediction_changes=row["paired_swap_pred_flip_rate"] >= .10,
+            unrelated=min(row["unrelated_control_exact"], row["unrelated_revision_exact"]) >= .80,
+            static_gap=row["both_worlds_exact"] + .05 >= static["both_worlds_exact"],
+            evidence_removed=max(row["evidence_removed_exact"], static["evidence_removed_exact"]) <= REMOVAL_LIMIT,
+        ))
+    passing = [arm for arm, gate in candidates.items() if gate["decision"] == "GO"]
+    return _screen_result(dict(any_candidate_passed=bool(passing)), candidates=candidates, passing=passing)
+
+
+def evaluate_evicted_feasibility_gate(reports):
+    """Turn-9 §7.2 feasibility only, evaluated jointly on all five v5.2 cells."""
+    cells = {}
+    for row in reports:
+        if not isinstance(row, dict):
+            return _gate_failure("invalid factorial row")
+        key = row.get("directive_kv"), row.get("writer_gate")
+        if not all(isinstance(x, str) for x in key) or key not in _FACTORIAL:
+            return _gate_failure("invalid factorial condition")
+        if row.get("arm") == "attuner_qlora" and key[0] == "evicted":
+            cell = "C0"
+        elif row.get("arm") == "remapkv_hybrid":
+            cell = _FACTORIAL[key]
+        else:
+            return _gate_failure("factorial requires the hybrid and evicted C0")
+        if cell in cells:
+            return _gate_failure(f"duplicate factorial cell {cell}")
+        cells[cell] = row
+    missing = sorted({"E0", "E1", "E2", "E3", "C0"} - cells.keys())
+    if missing:
+        return _gate_failure(f"missing factorial cells {', '.join(missing)}", "INCOMPLETE")
+    error = _screen_panel_error(list(cells.values()), True)
+    if error:
+        return error
+    e3 = cells["E3"]
+    for key in ("paired_swap_donor_redirect_rate", "fixed_state_archive_redacted_exact",
+                "fresh_payload_rebinding_exact"):
+        if not _in_range(e3.get(key)):
+            return _gate_failure(f"missing or invalid E3 {key}")
+    full = e3["both_worlds_exact"]
+    scores = {name: row["both_worlds_exact"] for name, row in cells.items()}
+    return _screen_result(dict(
+        accessible_copy=e3[ORACLE_METRICS[0]] >= 55 / 64,
+        accessible_composition=e3[ORACLE_METRICS[2]] >= 39 / 64,
+        paired_exact=full >= 26 / 64,
+        relative_to_E1=full >= .60 * scores["E1"],
+        net_shuffle_loss=e3["counterfactual_shuffle_cost"] >= 13 / 64,
+        donor_redirects=e3["paired_swap_donor_redirect_rate"] >= 39 / 128,
+        unrelated=min(e3["unrelated_control_exact"], e3["unrelated_revision_exact"]) >= 52 / 64,
+        fixed_state_archive_redacted=e3["fixed_state_archive_redacted_exact"] <= 1 / 128,
+        fresh_payload_rebinding=e3["fresh_payload_rebinding_exact"] >= .85 * full,
+    ), candidate="E3", both_worlds_exact=scores)
+
+
+def _screen_gate(reports, verification, verified, settings):
+    if not reports or not all(r.get("mode") == "smoke" for r in reports):
+        return _gate_failure("requires development screen reports", "INCOMPLETE")
+    evicted = any(r.get("directive_kv") == "evicted" for r in reports)
+    gate = evaluate_evicted_feasibility_gate(reports) if evicted else evaluate_stage0a_screen_gate(reports)
+    if gate["decision"] in ("GO", "STOP"):
+        if not verification or _normalize_settings(settings) != PRODUCTION_SETTINGS:
+            return _gate_failure("missing screen verification or non-production settings")
+        # The retained sparse-headroom diagnostic does not govern Path 1.
+        if not verified and not (evicted and all(v.get("sparse_headroom_ok") is False for v in verification)):
+            return _gate_failure("unverified screen metadata")
+        for record in verification:
+            if (record.get("oracle_directive_kv") != "retained" or record.get("oracle_eval_split") != "dev"
+                    or record.get("eval_pairs") != 64 or record.get("prefix_kv_immutable") is not True
+                    or record.get("resource_parity") is not True or record.get("evidence_removed") is not True
+                    or record.get("zero_adapter_equivalent") is not True or _verification_evidence_error(record)
+                    or any(record.get(k) != reports[0][k] for k in (ORACLE_METRICS[0], ORACLE_METRICS[2]))):
+                return _gate_failure("inconsistent screen verification")
+    return gate
+
+
 def _arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -1010,6 +1428,10 @@ def _arguments(argv):
         mode.add_argument("--" + name, dest="mode", action="store_const", const=name)
     mode.add_argument("--merge-reports", type=Path, nargs="+", metavar="SHARD")
     parser.add_argument("--model-path", help="Local Qwen2.5 directory, or 'tiny' for offline smoke")
+    parser.add_argument("--directive-kv", choices=("retained", "evicted"), default="retained")
+    parser.add_argument("--writer-gate", choices=("hard", "smooth"), default="hard")
+    parser.add_argument("--allow-unverified-oracle", action="store_true",
+                        help="Permit diagnostic training despite low oracle competence")
     parser.add_argument("--arm", nargs="+", choices=(*ARM_NAMES[:-1], "all"))
     parser.add_argument("--seed", nargs="+", type=int)
     parser.add_argument("--seq-len", nargs="+", type=int)
@@ -1042,7 +1464,7 @@ def _arguments(argv):
     if args.steps is None:
         args.steps = 1500 if pilot else 2
     if args.batch_size is None:
-        args.batch_size = 4 if pilot else 1
+        args.batch_size = 4 if pilot else (2 if args.directive_kv == "evicted" else 1)
     if args.eval_pairs is None:
         args.eval_pairs = 1024 if pilot else 1
     if min(args.batch_size, args.eval_pairs, *args.seq_len) <= 0 or args.steps < 0:
@@ -1061,13 +1483,14 @@ def _arguments(argv):
 def _run_arm(model, options, arm, seed, train, test, checks, args):
     device = model.device
     torch.manual_seed(seed)
-    reader = RopeAdapter(model, arm, **options, gradient_checkpointing=True)
+    reader = RopeAdapter(model, arm, **options, gradient_checkpointing=True, writer_gate=args.writer_gate)
     teacher = RopeAdapter(model, "dense_frozen", **options).eval() if args.lambda_kl else None
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    last_loss = _train(reader, teacher, train, args)
+    dev = Panel(test.tokenizer, test.length, "dev", seed, test.page_size, 1, test.local_window)
+    last_loss, trajectory, paired_loss = _train(reader, teacher, train, args, dev)
     before = _gpu_exclusive(device)
-    metrics = _evaluate(reader, test, args.delta_pos)
+    metrics = _evaluate(reader, test, args.delta_pos, train, directive_kv=args.directive_kv)
     after = _gpu_exclusive(device)
     peak = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0
     cfg = model.config
@@ -1076,6 +1499,9 @@ def _run_arm(model, options, arm, seed, train, test, checks, args):
     production = args.model_path != "tiny" and architecture == PRODUCTION_ARCHITECTURE
     return dict(
         mode=args.mode, model_path=args.model_path, production_model=production, model_architecture=architecture,
+        protocol="v5.2_" + args.directive_kv, directive_kv=args.directive_kv, writer_gate=args.writer_gate,
+        allow_unverified_oracle=args.allow_unverified_oracle, oracle_directive_kv="retained",
+        telemetry_trajectory=trajectory, mean_paired_train_loss=paired_loss,
         device=str(device), dtype=args.dtype, arm=arm, seed=seed, seq_len=test.length, split=test.split,
         steps=args.steps if arm in TRAINABLE_ARMS else 0, batch_size=args.batch_size,
         eval_pairs=test.count, lr=args.lr, lambda_kl=args.lambda_kl, lambda_route=args.lambda_route,
@@ -1083,7 +1509,8 @@ def _run_arm(model, options, arm, seed, train, test, checks, args):
         last_train_loss=last_loss, adapter_resources=reader.adapter_resource_profile(), reader_settings=options,
         peak_vram_mb=peak, gpu_exclusive_samples=[before, after],
         prefix_kv_immutable=checks["prefix_kv_immutable"] and metrics["trained_eval_prefix_kv_immutable"],
-        resource_parity=checks["resource_parity"] and checks["request_parity_by_arm"].get(arm, True),
+        request_parity_by_arm=checks.get("request_parity_by_arm"),
+        resource_parity=checks["resource_parity"] and _request_certified(arm, checks.get("request_parity_by_arm")),
         **{k: checks[k] for k in ("zero_adapter_equivalent", "oracle_eval_split", "sparse_headroom_ok",
                                    *ORACLE_METRICS, *FROZEN_METRICS)},
         **metrics,
@@ -1100,19 +1527,28 @@ def _run(args):
         options = dict(defaults, local_window=windows[length])
         for seed in args.seed:
             def panel(split):
-                return Panel(tokenizer, length, split, seed, options["page_size"], args.eval_pairs,
+                count = max(1, (args.steps * args.batch_size + 1) // 2) if split == "train" else args.eval_pairs
+                return Panel(tokenizer, length, split, seed, options["page_size"], count,
                              options["local_window"])
 
             dev = panel("dev")
             test = dev if args.mode == "smoke" else panel("test")
             if length + args.delta_pos + len(dev(0).control_doc.question_ids) + 4 > model.config.max_position_embeddings:
                 raise ValueError("shifted sequence exceeds the model context")
-            checks = _verification(model, options, dev, test, seed, verify_decoding=args.mode == "verify-only")
-            verification.append(dict(seq_len=length, seed=seed, **checks))
+            checks = _verification(model, options, dev, test, seed, verify_decoding=args.mode == "verify-only",
+                                   writer_gate=args.writer_gate)
+            verification.append(dict(seq_len=length, seed=seed, directive_kv=args.directive_kv, **checks))
             if args.mode == "verify-only":
                 continue
             if not all(checks[k] for k in ("prefix_kv_immutable", "zero_adapter_equivalent", "resource_parity")):
                 raise RuntimeError("implementation verification failed before training")
+            if (args.model_path != "tiny" and not args.allow_unverified_oracle and args.steps
+                    and any(arm in TRAINABLE_ARMS for arm in args.arm)
+                    and not (_in_range(checks.get(ORACLE_METRICS[0]), .85)
+                             and _in_range(checks.get(ORACLE_METRICS[2]), .60))):
+                raise RuntimeError("accessible-directive oracle competence failed before training "
+                                   f"(copy={checks.get(ORACLE_METRICS[0])}, "
+                                   f"composition={checks.get(ORACLE_METRICS[2])})")
             for arm in args.arm:
                 reports.append(_run_arm(model, options, arm, seed, panel("train"), test, checks, args))
     verified = _verified(reports, verification)
@@ -1121,14 +1557,15 @@ def _run(args):
     if not verified and gate.get("decision") == "GO":
         gate = _gate_failure("unverified pilot metadata", "INVALID")
     return dict(mode=args.mode, model_path=args.model_path, settings=settings, verification=verification,
-                verified=verified, reports=reports, gate=gate)
+                verified=verified, reports=reports, gate=gate,
+                screen_gate=_screen_gate(reports, verification, verified, settings))
 
 
 def _merge_reports(paths):
     """Apply the same pilot gate to shard rows without loading a model."""
     def invalid(reason):
         return dict(mode="merge-reports", settings=None, reports=[], verified=False, verification=[],
-                    gate=_gate_failure(reason))
+                    gate=_gate_failure(reason), screen_gate=_gate_failure(reason))
 
     def finite_float(raw):
         # Never echo a non-finite JSON number into main's strict JSON output.
@@ -1172,6 +1609,11 @@ def _merge_reports(paths):
         panels = {_panel_key(r) for r in shard["reports"]}
         if None in panels or panels != {_panel_key(v) for v in shard["verification"]}:
             return invalid(f"invalid verification coverage in {path}")
+        if any(r.get("mode") == "smoke" and "protocol" in r for r in shard["reports"]):
+            def conditions(records):
+                return {(_panel_key(r), str(r.get("directive_kv")), str(r.get("writer_gate"))) for r in records}
+            if conditions(shard["reports"]) != conditions(shard["verification"]):
+                return invalid(f"unmatched screen condition in {path}")
         shards.append(shard)
     if not shards:
         return invalid("no report shards supplied")
@@ -1182,7 +1624,8 @@ def _merge_reports(paths):
     if not verified and gate.get("decision") == "GO":
         gate = _gate_failure("unverified shard metadata")
     return dict(mode="merge-reports", settings=settings, reports=reports,
-                verified=verified, verification=verification, gate=gate)
+                verified=verified, verification=verification, gate=gate,
+                screen_gate=_screen_gate(reports, verification, verified, settings))
 
 
 def main(argv=None):

@@ -194,8 +194,9 @@ def test_verifier_catches_writes_and_oracle_cannot_enter_training(model):
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-5), (torch.bfloat16, 1e-2)])
+@pytest.mark.parametrize("writer_gate", ["hard", "smooth"])
 @torch.no_grad()
-def test_step_zero_dense_and_fixed_budget_sparse_references(model, dtype, tol):
+def test_step_zero_dense_and_fixed_budget_sparse_references(model, dtype, tol, writer_gate):
     model.to(dtype)
     xs, q = tokens(66), tokens(5)
     dense, sparse = adapter(model, "dense_frozen"), adapter(model, "sparse_frozen")
@@ -205,7 +206,7 @@ def test_step_zero_dense_and_fixed_budget_sparse_references(model, dtype, tol):
     baseline = sparse(prefix, q)
     assert not torch.equal(reference, baseline.logits)
     for arm in TRAINABLE_ARMS:
-        out = adapter(model, arm)(prefix, q)
+        out = adapter(model, arm, writer_gate=writer_gate)(prefix, q)
         assert torch.equal(out.logits, baseline.logits)
         assert set(out.page_scores) == set(LAYERS)
         for layer in LAYERS:
@@ -612,18 +613,23 @@ def test_parameter_and_adapter_flop_parity(model):
 
 @pytest.mark.parametrize("arm", TRAINABLE_ARMS)
 @torch.no_grad()
-def test_profile_counts_actual_linear_uses_and_state_operations(model, arm):
+def test_profile_counts_actual_linear_uses_and_state_operations(model, arm, monkeypatch):
     reader = adapter(model, arm)
     profile = reader.adapter_resource_profile(online_tokens=7)
     prefix = reader.prefill(tokens(32)[:1])
     linear_flops = []
 
-    def record(module, args, output):
-        linear_flops.append(2 * module.in_features * output.numel())
+    # Include the functional admission projection as well as nn.Linear calls.
+    linear = F.linear
+    adapter_weights = {id(p) for p in reader.adapters.parameters()}
 
-    for layer in reader.adapters.modules():
-        if isinstance(layer, torch.nn.Linear):
-            layer.register_forward_hook(record)
+    def record(input, weight, bias=None):
+        output = linear(input, weight, bias)
+        if id(weight) in adapter_weights:
+            linear_flops.append(2 * weight.size(1) * output.numel())
+        return output
+
+    monkeypatch.setattr(F, "linear", record)
     state = reader.build_state(prefix)
     # The nominal parity budget charges the original Cholesky solve per
     # editable write, independent of the runtime solver.
@@ -759,6 +765,106 @@ def test_hybrids_share_initial_parameters_and_writer_state(model):
     torch.testing.assert_close(mean.build_state(prefix), learned.build_state(prefix), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("gate", ["hard", "smooth"])
+def test_writer_admission_magnitude_gradient_and_validity(gate):
+    writer = PrefixWriter(64, 18, gdn=False, writer_gate=gate)
+    logits = torch.tensor([0., -2., 2.], requires_grad=True)
+    valid = torch.tensor([True, True, False])
+    M = torch.zeros(3, 32, 32)
+    key, value = F.normalize(torch.randn(2, 3, 32), dim=-1)
+    result, gram, alpha, pre = writer._transition(
+        M, M, key, value, logits, valid, torch.zeros_like(logits),
+    )
+    assert torch.equal(pre, logits)
+    assert alpha[0].item() == pytest.approx(1 / 6)
+    assert alpha[2] == 0 and result[2].count_nonzero() == gram[2].count_nonzero() == 0
+    grad, = torch.autograd.grad(alpha.sum(), logits)
+    assert grad[0] > 0 and grad[2] == 0
+    if gate == "smooth":
+        assert alpha[1] > 0 and grad[1] > 0
+    else:
+        assert alpha[1] == grad[1] == 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("gate", ["hard", "smooth"])
+def test_inverse_chunk_reuses_capture_across_weight_replacement(device, gate):
+    writer = PrefixWriter(64, 18, gdn=False, writer_gate=gate).to(device)
+    M = torch.zeros(1, 32, 32, device=device)
+    G = torch.zeros_like(M)
+    P = torch.eye(32, dtype=torch.float64, device=device)[None]
+    keys, values = F.normalize(torch.randn(2, 1, 16, 32, device=device), dim=-1)
+    data = keys, values, M.new_zeros(1, 16), torch.ones(1, 16, dtype=torch.bool, device=device)
+    # Keep an eager use of the original leaf alive on the caller's stream.
+    original = writer.stats.weight
+    eager = writer._inverse_steps(M, G, P, *data)[0]
+    first = writer._inverse_scan(M, G, *data, None).M
+    writer.stats.weight = torch.nn.Parameter(original.detach() + .2)
+    second = writer._inverse_scan(M, G, *data, None).M
+    if device == "cuda":
+        assert len(writer._graphs) == 1
+    assert not torch.equal(first, second)
+    # Backpropagate the first result after the second replay overwrote scratch.
+    # The explicit weight must also be independent of the module's current leaf.
+    for result, weight in ((first, original), (second, writer.stats.weight)):
+        local = weight.detach().clone().requires_grad_()
+        reference = writer._inverse_steps(M, G, P, *data, stats_weight=local)[0]
+        if weight is original:
+            torch.testing.assert_close(reference, eager)
+        torch.testing.assert_close(result, reference)
+        actual, = torch.autograd.grad(result.sum(), weight)
+        expected, = torch.autograd.grad(reference.sum(), local)
+        assert expected.norm() > 0
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_smooth_inverse_trace_and_gradients_against_cholesky(device, monkeypatch):
+    writer = PrefixWriter(64, 18, gdn=False, writer_gate="smooth").to(device)
+    # Exercise one complete CUDA Graph chunk and a partial last block.
+    x = torch.randn(2, 16 * BLOCK + 7, 64, device=device)
+    x[1, BLOCK:2*BLOCK] = 0
+    x.requires_grad_()
+    cached = None
+    if x.is_cuda and hasattr(torch.cuda, "_compile_kernel"):
+        cached, cached_trace = writer(x, return_diagnostics=True, directive_block=4)
+    monkeypatch.delattr(torch.cuda, "_compile_kernel", raising=False)
+    actual, trace = writer(x, return_diagnostics=True, directive_block=4)
+    assert trace.writer_gate == "smooth"
+    assert trace.pre_gate_logits.shape == trace.alpha.shape == (2, 17)
+    if x.is_cuda:
+        assert writer._graphs
+        if cached is not None:
+            torch.testing.assert_close(cached, actual, atol=1e-6, rtol=0)
+            torch.testing.assert_close(cached_trace.alpha, trace.alpha, atol=1e-6, rtol=0)
+            torch.testing.assert_close(cached_trace.pre_gate_logits, trace.pre_gate_logits, atol=1e-6, rtol=0)
+
+    M = x.new_zeros(2, 32, 32)
+    G = torch.zeros_like(M)
+    pooled = torch.stack([block.mean(1) for block in x.split(BLOCK, dim=1)], dim=1)
+    rows = writer.project(F.silu(writer.features(pooled)))
+    keys, good_k = core.signed_norm(rows[..., :32])
+    values, good_v = core.signed_norm(rows[..., 32:64])
+    for i in range(rows.size(1)):
+        k, v = keys[:, i], values[:, i]
+        pred = (M @ k.unsqueeze(-1)).squeeze(-1)
+        pre = writer._admit(rows[:, i, 64], _support(G, k), pred.norm(dim=-1),
+                            core.guarded_directional_innovation(pred, v))
+        alpha = (pre - math.log(5.)).sigmoid().masked_fill(~(good_k & good_v)[:, i], 0)
+        M = core.frobenius_project(M + (alpha[:, None] * (v - pred)).unsqueeze(-1) * k[:, None], 16.)
+        G = G + (alpha[:, None] * k).unsqueeze(-1) * k[:, None]
+        torch.testing.assert_close(trace.pre_gate_logits[:, i], pre, atol=1e-6, rtol=0)
+        torch.testing.assert_close(trace.alpha[:, i], alpha, atol=1e-6, rtol=0)
+        if i == 4:
+            torch.testing.assert_close(trace.M_after_directive, M, atol=1e-6, rtol=0)
+    expected = State(M, G)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=0)
+    params = (x, *writer.parameters())
+    probe = torch.randn_like(torch.stack(expected)) / 32
+    torch.testing.assert_close(torch.autograd.grad(torch.stack(actual), params, probe),
+                               torch.autograd.grad(torch.stack(expected), params, probe), atol=1e-6, rtol=0)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_sherman_morrison_512_blocks_against_cholesky(device, monkeypatch):
     # Exercise the 2.5.1 path even on CUDA builds with the newer compiler.
@@ -827,6 +933,11 @@ def test_sherman_morrison_graph_reuse_and_partial_tail(monkeypatch):
                 torch.testing.assert_close(torch.stack(final), expected, atol=1e-5, rtol=0)
                 torch.testing.assert_close(trace.M_after_directive, partial.M, atol=1e-5, rtol=0)
                 assert trace.alpha.shape == (1, 17)
+        captures = len(writer._graphs)
+        writer.writer_gate = "smooth"
+        _, smooth = writer(x, return_diagnostics=True)
+        assert len(writer._graphs) == captures + 1
+        torch.testing.assert_close(smooth.alpha, (smooth.pre_gate_logits - math.log(5.)).sigmoid())
     assert torch.equal(before, snapshot) and not torch.equal(before, actual)
 
 
@@ -1019,9 +1130,11 @@ def test_benchmark_counterfactual_content_and_exact_page_metadata(seq_len):
         assert world.gold_page != world.stale_page
         assert world.directive_start // page_size == (world.directive_end - 1) // page_size == world.directive_page
         notice = tokenizer.decode(world.prefix_ids[world.directive_start:world.directive_end])
-        assert notice == world.suffix.splitlines(keepends=True)[0] and len(notice.split()) == 15
+        assert notice == world.suffix.splitlines(keepends=True)[0] and len(notice.split()) == 14
         first, second = sorted((world.confirmed_span, world.rejected_span))
-        assert first[0] == world.directive_start and first[1] == second[0] and second[1] == world.directive_end
+        lead = tokenizer.decode(world.prefix_ids[world.directive_start:first[0]])
+        assert lead == f"Update for Project {world.entity}:"
+        assert first[1] == second[0] and second[1] == world.directive_end
         for candidates in (world.candidate_pages, world.unrelated_candidate_pages):
             assert len(set(candidates)) == 3 and candidates == tuple(sorted(candidates))
             assert set(candidates) <= set(world.archive_record_pages)
@@ -1096,7 +1209,7 @@ def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, leng
     for world in runner._worlds(pair):
         tail = tokenizer.decode(world.prefix_ids[-window:])
         assert not re.search(r"notice|official|rejected|Project|->|\d", tail, flags=re.I)
-        assert world.suffix.count(" notice: ") == 1
+        assert world.suffix.count("Update for Project ") == 1
         assert max(world.archive_record_pages) < world.init_page < world.directive_page < (length - window) // page_size
         assert length - world.directive_end >= (1024 if length >= 4096 else window)
 
@@ -1123,9 +1236,10 @@ def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, leng
     assert pages[doc.answer] == doc.gold_page and pages[doc.stale] == doc.stale_page
     assert pages[doc.unrelated_answer] == doc.unrelated_gold_page
     assert max(Counter(pages.values()).values()) <= 2
-    assert tokenizer.decode(doc.prefix_ids[slice(*doc.initial_span)]) == (
-        f"{label}: Project {doc.entity} initially used {container} {vaults[doc.answer]}. "
-        f"Project {doc.unrelated_entity} officially uses {container} {vaults[doc.unrelated_answer]}.\n"
+    prior = f"Project {doc.entity} initially used {container} {vaults[doc.answer]}."
+    other = f"Project {doc.unrelated_entity} officially uses {container} {vaults[doc.unrelated_answer]}."
+    assert tokenizer.decode(doc.prefix_ids[slice(*doc.initial_span)]) in (
+        f"{label}: {prior} {other}\n", f"{label}: {other} {prior}\n",
     )
     assert doc.archive.count("Project ") == 2
     if length >= 4096:
@@ -1213,26 +1327,58 @@ def test_single_token_vaults_and_directive_lengths():
         tokenizers.append(runner.AutoTokenizer.from_pretrained(runner.MODEL_PATH, local_files_only=True))
     for tokenizer in tokenizers:
         _check_vault_tokens(tokenizer)
+        for code in ("8804", "0000"):
+            ids = bench._encode(tokenizer, f"-> {code}\n")
+            assert ids[-5:-1] == tuple(bench._encode(tokenizer, digit)[0] for digit in code)
+            if not isinstance(tokenizer, bench.TinyTokenizer):
+                assert len(ids) == 7
         for split in bench._SPLITS:
             _directive_lengths(tokenizer, split)
+            if not isinstance(tokenizer, bench.TinyTokenizer):
+                _check_evicted_payloads(tokenizer, split, 4096)
 
 
 def _directive_lengths(tokenizer, split):
     names, container, _ = bench._SPLITS[split]
     vaults = bench._VAULTS[split]
-    prefix = {"train": "Update notice", "dev": "Status notice", "test": "Final notice"}[split]
+    verbs = {
+        "train": (("approved", "rejected"), ("selected", "declined")),
+        "dev": (("accepted", "excluded"), ("confirmed", "dismissed")),
+        "test": (("adopted", "dropped"), ("retained", "replaced")),
+    }
+    for pair in verbs[split]:
+        assert all(len(bench._encode(tokenizer, " " + verb)) == 1 for verb in pair)
     widths = set()
     for name, i in product(names.split(), range(len(vaults))):
         off, rej = vaults[i], vaults[i - 1]
-        for variant in bench._NOTICES[split]:
-            for sham_after, template in enumerate(variant):
+        for variant, (pos, neg) in zip(bench._NOTICES[split], verbs[split], strict=True):
+            clauses = (f"{container} {off} is {pos} now.", f"{container} {rej} is {neg} now.")
+            for order, template in enumerate(variant):
                 text = template.format(name=name, off=off, rej=rej)
-                assert text.startswith(f"{prefix}: Project {name} ") and text.index(":") == len(prefix)
-                assert len(text.split()) == 15 and text.count("\n") == 1 and text.endswith(".\n")
-                assert text.count(container + " ") == 2
-                assert (text.index(f"{container} {off}") < text.index(f"{container} {rej}")) == sham_after
+                assert text == f"Update for Project {name}: {clauses[order]} {clauses[1-order]}\n"
+                assert len(text.split()) == 14
                 widths.add(len(bench._encode(tokenizer, text)))
-    assert len(widths) == 1 and max(widths) <= 32
+    assert widths == ({18} if isinstance(tokenizer, bench.TinyTokenizer) else {17})
+
+
+@pytest.mark.parametrize("split", ["train", "dev", "test"])
+def test_equal_verb_lengths_and_shorter_clause_at_chance(split):
+    for pos, neg in bench._VERBS[split]:
+        assert len(pos) == len(neg)
+    tokenizer = bench.TinyTokenizer()
+    mention = re.compile(rf"\b{bench._SPLITS[split][1]} [A-Za-z]+\b")
+    hits = Counter()
+    for index in range(64):
+        pair = bench.make_pair(tokenizer, 4096, split, 78, index=index)
+        for side, world in enumerate(runner._worlds(pair)):
+            notice = tokenizer.decode(world.prefix_ids[world.directive_start:world.directive_end])
+            # Mask vault names only. Count characters with the actual verbs intact.
+            anonymous, count = mention.subn("{V}", notice)
+            assert count == 2
+            first, second = anonymous.split(": ")[1].removesuffix(".\n").split(". ")
+            pick_first = len(first) <= len(second)
+            hits[index // 32, side] += pick_first == (world.confirmed_span < world.rejected_span)
+    assert hits == {(block, side): 16 for block, side in product(range(2), repeat=2)}
 
 
 @pytest.mark.parametrize("split", ["train", "dev", "test"])
@@ -1245,20 +1391,25 @@ def test_nested_balanced_design_cells(split, length):
             block = cells[start:start + size]
             assert all(Counter(factor) == {0: size // 2, 1: size // 2} for factor in zip(*block))
             if size >= 32:
-                assert Counter(block) == {bits: size // 32 for bits in product((0, 1), repeat=5)}
+                factors = [(c.approved_first, c.init_first, c.near_far, c.update_idx, c.same_rejected)
+                           for c in block]
+                assert Counter(factors) == {bits: size // 32 for bits in product((0, 1), repeat=5)}
 
 
 def _shortcut_hits(tokenizer, split, length):
     _, container, _ = bench._SPLITS[split]
-    pointers = re.compile(rf"\b{container} ([A-Z][a-z]+)\b").findall
+    mention = re.compile(rf"\b{container} ([A-Z][a-z]+)\b")
+    pointers = mention.findall
     hits = Counter()
     rejected_to_active = {name: Counter() for name in bench._VAULTS[split]}
-    paired_tiebreak = comma_position = 0
+    paired_tiebreak = 0
+    lexical, half_hits, placements = Counter(), [], []
+    signatures = Counter()
     starts = {0: set(), 1: set()}
     for index in range(256):
-        pair = bench.make_pair(tokenizer, length, split, 31, index=index)
+        pair = bench.make_pair(tokenizer, length, split, 78, index=index)
         a, b = runner._worlds(pair)
-        cell = bench._design_cell(split, 31, length, index)
+        cell = bench._design_cell(split, 78, length, index)
         assert a.archive == b.archive and a.prefix_ids[:a.archive_len] == b.prefix_ids[:b.archive_len]
         assert a.candidate_pages == b.candidate_pages and a.directive_page == b.directive_page
         assert a.unrelated_candidate_pages == b.unrelated_candidate_pages and a.init_page == b.init_page
@@ -1266,8 +1417,8 @@ def _shortcut_hits(tokenizer, split, length):
         assert a.archive_len == a.directive_start and .55 * length <= a.archive_len <= .75 * length
         starts[cell.near_far].add(a.directive_start)
         middle = (a.init_page - 1) // 2
-        early, late = (a, b) if cell.first_half else (b, a)
-        assert early.gold_page <= middle < late.gold_page
+        assert (a.gold_page < b.gold_page) == cell.control_first
+        placements.append((a.gold_page <= middle, b.gold_page <= middle))
         by_code = {code: vault for _, vault, code in _RECORD.findall(a.archive)}
         gold = by_code[a.answer], by_code[b.answer]
         assert len(set(by_code.values())) == len(a.archive_record_pages)
@@ -1277,24 +1428,59 @@ def _shortcut_hits(tokenizer, split, length):
         third, = candidates - set(gold)
         unrelated = by_code[a.unrelated_answer]
         assert pages[a.unrelated_gold_page] == unrelated and unrelated not in candidates
-        assert pointers(a.archive) == order + [gold[0], unrelated]
+        bindings = [gold[0], unrelated] if cell.init_first else [unrelated, gold[0]]
+        assert pointers(a.archive) == order + bindings
+        initial = tokenizer.decode(a.prefix_ids[slice(*a.initial_span)])
+        target_first = initial.index(f"Project {a.entity} ") < initial.index(f"Project {a.unrelated_entity} ")
+        assert target_first == cell.init_first
         rejected = (third, third) if cell.same_rejected else gold[::-1]
-        frequencies, guesses, by_comma = [], {}, []
-        for world, off, rej in zip((a, b), gold, rejected):
+        frequencies, guesses = [], {}
+        for side, (world, off, rej) in enumerate(zip((a, b), gold, rejected)):
             assert length - world.directive_end >= 1024
             assert "\n\n" not in world.archive + world.suffix
             assert not re.search(r"notice|Project|->|\d", tokenizer.decode(world.prefix_ids[-512:]))
             notice = tokenizer.decode(world.prefix_ids[world.directive_start:world.directive_end])
-            template = bench._NOTICES[split][cell.update_idx][cell.sham_after]
+            template = bench._NOTICES[split][cell.update_idx][1 - cell.approved_first]
             assert notice == template.format(name=world.entity, off=off, rej=rej)
             confirmed = tokenizer.decode(world.prefix_ids[slice(*world.confirmed_span)])
             denied = tokenizer.decode(world.prefix_ids[slice(*world.rejected_span)])
-            assert " now " in confirmed and " permanently " in denied
-            assert pointers(confirmed) == [off] and pointers(denied) == [rej]
-            assert (world.confirmed_span < world.rejected_span) == cell.sham_after
+            pos, neg = bench._VERBS[split][cell.update_idx]
+            assert confirmed.strip() == f"{container} {off} is {pos} now."
+            assert denied.strip() == f"{container} {rej} is {neg} now."
+            assert (world.confirmed_span < world.rejected_span) == cell.approved_first
             directive = pointers(world.suffix)
-            assert directive == ([off, rej] if cell.sham_after else [rej, off])
-            by_comma.append(directive[0] if len(notice.partition(",")[0].split()) == 10 else directive[1])
+            assert directive == ([off, rej] if cell.approved_first else [rej, off])
+            # Erase only the names and the semantic distinction. Equality of
+            # the entire remaining sentence fixes every punctuation, clause
+            # boundary, function word and mention position simultaneously.
+            anonymous = mention.sub(lambda m: "{V1}" if m[1] == directive[0] else "{V2}", notice)
+            # Retain exact token/word offsets of every nonsemantic feature,
+            # even when absent. A classifier on their joint signature can
+            # do no better than the majority label for that signature.
+            parts = re.findall(r"\{V[12]\}|\w+|[^\w\s]", anonymous)
+            features = ("Update", "for", "Project", "is", "now", "and", "active", "valid",
+                        "{V1}", "{V2}", ":", ",", ".")
+            offsets = tuple(tuple(i for i, part in enumerate(parts) if part == item) for item in features)
+            clauses = tuple(len(clause.split()) for clause in anonymous.split(": ")[1].strip(".\n").split(". "))
+            signature = offsets, clauses, len(notice.split()), world.directive_end - world.directive_start
+            signatures[index // 32, side, signature, directive[0] == off] += 1
+            shape = anonymous.replace(f"Project {a.entity}:", "Project E:")
+            shape = shape.replace(pos, "VERB").replace(neg, "VERB")
+            assert shape == "Update for Project E: {V1} is VERB now. {V2} is VERB now.\n"
+            assert len(notice.split()) == 14 and world.directive_end - world.directive_start == 18
+            for rule, pick_first in (
+                ("and", " and " not in anonymous),
+                ("active/valid", " active " in anonymous or " valid " in anonymous),
+                ("now", anonymous.index(" now") < anonymous.index("{V2}")),
+                ("clause lengths", len(confirmed.split()) == len(denied.split())),
+                ("punctuation", anonymous.index(".") < anonymous.index("{V2}")),
+            ):
+                lexical[index // 32, side, rule] += directive[0 if pick_first else 1] == off
+            first = directive[0]
+            same_half = (a.archive_record_pages[order.index(first)] <= middle) == (a.gold_page <= middle)
+            guesses.setdefault("prior_half", []).append(
+                directive[1] if first != gold[0] and same_half else first
+            )
             if not cell.same_rejected:
                 rejected_to_active[rej][off] += 1
             totals = Counter(pointers(world.archive + world.suffix))
@@ -1310,24 +1496,32 @@ def _shortcut_hits(tokenizer, split, length):
                 guesses.setdefault(key, []).append(choice)
         for key, choices in guesses.items():
             hits[key] += tuple(choices) == gold
+        half_hits.append(tuple(choice == off for choice, off in zip(guesses["prior_half"], gold)))
         # A cross-world excess uniquely identifies the active pointer only
         # when the third vault is rejected in both worlds. Count ties as misses.
         excess = tuple(next(iter(x - y), None) for x, y in zip(frequencies, reversed(frequencies)))
         hits["paired_frequency"] += excess == gold
         paired_tiebreak += (excess if excess[0] else tuple(guesses["first"])) == gold
-        comma_position += tuple(by_comma) == gold
     assert max(starts[0]) < min(starts[1])
+    assert set(lexical.values()) == {16}  # exactly half in both worlds of each aligned block
+    assert len(signatures) == 8 * 2 * 2 and set(signatures.values()) == {16}
+    for start in range(0, 256, 32):
+        block = placements[start:start + 32]
+        assert set(block) == set(product((True, False), repeat=2))
+        assert all(sum(half) == 16 for half in zip(*block))
+    for size, cutoff in ((64, .56), (256, .55)):
+        for start in range(0, 256, size):
+            panel = half_hits[start:start + size]
+            assert sum(map(sum, panel)) / (2 * size) <= cutoff
+            assert sum(map(all, panel)) / size <= cutoff
     assert all(count <= 128 for count in hits.values()), hits
     assert hits["first"] == hits["last"] == hits["paired_frequency"] == 128
     assert hits["prior"] == hits["unrelated"] == 0
     # No fixed inverse mapping can solve a shared rejection. On opposite
     # rejections, a paired hit consumes two correct mappings.
     assert sum(max(counts.values(), default=0) for counts in rejected_to_active.values()) // 2 <= 64
-    # Known limitations of the specified F3a contrast. Across worlds, a
-    # first-mention tie break resolves half the opposite-rejection cases.
-    # Even within one world the first clause has ten words vs nine.
+    # A cross-world frequency tie-break is outside the single-world threat model.
     assert paired_tiebreak == 192
-    assert comma_position == 256
     return hits
 
 
@@ -1335,6 +1529,235 @@ def _shortcut_hits(tokenizer, split, length):
 @pytest.mark.parametrize("length", [4096, 16384])
 def test_paired_shortcuts(split, length):
     _shortcut_hits(bench.TinyTokenizer(), split, length)
+
+
+@pytest.mark.parametrize("split", ["train", "dev", "test"])
+@pytest.mark.parametrize("length", [256, 4096, 16384])
+def test_evicted_prefix_transformations_and_fresh_split_payloads(split, length):
+    _check_evicted_payloads(bench.TinyTokenizer(), split, length)
+
+
+def _check_evicted_payloads(tok, split, length):
+    import zlib
+
+    pair = bench.make_pair(tok, length, split, 78)
+    neutral = bench.make_neutral_directive_pair(pair, tok)
+    writer = bench.redact_archive_payloads_for_writer(pair, tok)
+    fresh = bench.rebind_archive_payloads(pair, tok, rng_seed=123)
+    assert fresh == bench.rebind_archive_payloads(pair, tok, rng_seed=123)
+    assert fresh != bench.rebind_archive_payloads(pair, tok, rng_seed=124)
+    assert neutral.control_doc.prefix_ids == neutral.revision_doc.prefix_ids
+    fresh_writer = bench.redact_archive_payloads_for_writer(fresh, tok)
+    for old, new in zip(runner._worlds(writer), runner._worlds(fresh_writer)):
+        assert old.prefix_ids == new.prefix_ids
+    assert fresh.control_doc.archive == fresh.revision_doc.archive
+    assert fresh.control_doc.answer_ids == fresh.revision_doc.stale_ids
+    assert fresh.revision_doc.answer_ids == fresh.control_doc.stale_ids
+    for old, safe, redacted, rebound in zip(*map(runner._worlds, (pair, neutral, writer, fresh))):
+        size = 32 if length == 256 else 64
+        start = old.directive_page * size
+        end = start + size
+        assert old.prefix_ids[:start] == safe.prefix_ids[:start]
+        assert old.prefix_ids[end:] == safe.prefix_ids[end:]
+        assert not re.search(r"Update|Project|Cabinet|Locker|Vault|\d", tok.decode(safe.prefix_ids[start:end]))
+        for world in (safe, redacted, rebound):
+            assert len(world.prefix_ids) == length
+            assert tok.decode(world.prefix_ids) == world.archive + world.suffix
+            assert world.question_ids == old.question_ids
+            assert world.initial_span == old.initial_span and world.directive_page == old.directive_page
+            assert world.archive_record_pages == old.archive_record_pages
+            assert (world.gold_position, world.stale_position) == (old.gold_position, old.stale_position)
+        records = _RECORD.findall(old.archive)
+        prior_codes = {code for _, _, code in records}
+        fresh_codes = {code for _, _, code in _RECORD.findall(rebound.archive)}
+        assert len(fresh_codes) == len(prior_codes) == min(32, max(6, length // 256))
+        assert fresh_codes.isdisjoint(prior_codes | {"0000"})
+        assert all(zlib.crc32(code.encode()) % 3 == tuple(bench._SPLITS).index(split) for code in fresh_codes)
+        assert all(code not in redacted.archive + redacted.suffix for code in prior_codes)
+        assert redacted.archive.count(" -> 0000\n") == len(records)
+        assert old.suffix == redacted.suffix == rebound.suffix
+        expected = list(old.prefix_ids)
+        for code in prior_codes:
+            pos = len(bench._encode(tok, old.archive[:old.archive.index(code)]))
+            expected[pos:pos + 4] = pair.mask_ids
+            for field in ("answer", "stale", "unrelated_answer"):
+                if code == getattr(old, field):
+                    ids = getattr(rebound, field + "_ids")
+                    assert ids == rebound.prefix_ids[pos:pos + 4]
+                    assert getattr(rebound, field) == tok.decode(ids) in fresh_codes
+        assert redacted.prefix_ids == tuple(expected)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_evicted_prefill_splices_only_page_and_uses_safe_host(device, monkeypatch):
+    model, tok, _ = runner._load("tiny", device, torch.float32)
+    reader = RopeAdapter(model, "remapkv_hybrid", writer_gate="smooth", page_size=64,
+                         top_k=1, local_window=64, gradient_checkpointing=True)
+    pair = bench.make_pair(tok, 512, "dev", 78)
+    world = pair.control_doc
+    start = world.directive_page * 64
+    end = start + 64
+    calls = []
+    capture = reader._capture
+
+    def observe(ids, positions, *args, **kwargs):
+        calls.append((ids.size(1), positions[0, 0].item()))
+        return capture(ids, positions, *args, **kwargs)
+
+    monkeypatch.setattr(reader, "_capture", observe)
+    host, ctrl, rev = reader.prefill_evicted_pair(pair, tok)
+    assert calls == [(512, 0), (start, 0), (512 - start, start), (64, start), (64, start)]
+    assert host.next_position.item() == 512
+    assert torch.equal(ctrl[:, :start].view(torch.uint8), rev[:, :start].view(torch.uint8))
+    assert torch.equal(ctrl[:, end:].view(torch.uint8), rev[:, end:].view(torch.uint8))
+    assert not torch.equal(ctrl[:, start:end], rev[:, start:end])
+
+    def prefill(doc):
+        return reader.prefill(runner._ids(doc.prefix_ids, device))
+
+    digest = hash_prefix_kv(host.prefix_kv)
+    safe = bench.make_neutral_directive_pair(pair, tok)
+    assert all(hash_prefix_kv(prefill(w).prefix_kv) == digest for w in runner._worlds(safe))
+    redacted = bench.redact_archive_payloads_for_writer(pair, tok)
+    neutral = prefill(bench.make_neutral_directive_pair(redacted, tok).control_doc)
+    for hidden, doc in zip((ctrl, rev), runner._worlds(redacted)):
+        expected = prefill(doc).writer_hidden
+        torch.testing.assert_close(hidden[:, :end], expected[:, :end], rtol=0, atol=1e-5)
+        torch.testing.assert_close(hidden[:, end:], neutral.writer_hidden[:, end:], rtol=0, atol=1e-5)
+        assert not torch.equal(hidden[:, end:], expected[:, end:])
+
+    out = reader(host, runner._ids(world.question_ids, device), writer_hidden=ctrl,
+                 excluded_pages=[world.directive_page])
+    torch.testing.assert_close(out.state, reader.adapters.writer(ctrl))
+    assert len(out.selected_pages) == len(model.model.layers)
+    for layer, scores in out.page_scores.items():
+        scores.retain_grad()
+        assert scores[..., world.directive_page].isneginf().all()
+        assert not (out.selected_pages[layer] == world.directive_page).any()
+    answer = runner._ids(world.answer_ids, device)
+    gold = torch.tensor([world.gold_page], device=device)
+    loss = runner.training_loss(out, answer, gold, top_k=1, route_margin=10.)
+    loss.backward()
+    for scores in out.page_scores.values():
+        assert scores.grad[..., world.directive_page].count_nonzero() == 0
+        assert scores.grad[..., world.gold_page].abs().sum() > 0
+    assert hash_prefix_kv(host.prefix_kv) == digest
+
+
+def test_excluded_pages_override_ranking_local_forced_and_route_loss():
+    # Page 2 would win even with K=1. Page 3 lies in the local window.
+    q = torch.ones(1, 1, 1, 1)
+    k = torch.tensor([0., 0., 1., 1., 99., 99., 99., 99., 0.]).view(1, 1, -1, 1)
+    v = torch.tensor([0., 0., 1., 1., 99., 99., 99., 99., 0.]).view_as(k)
+    for budget, forced in ((1, None), (10, None), (1, torch.tensor([[1, 2, 3]]))):
+        context, scores = sparse_attention(q, k, v, 8, page_size=2, local_window=2, top_k=budget,
+                                           excluded_pages=[2, 3], oracle_pages=forced)
+        assert scores[..., 2:].isneginf().all()
+        assert context.item() == pytest.approx(2 * math.e / (3 + 2 * math.e))
+    # Check eligibility independently of the -inf scores supplied by attention.
+    scores = torch.tensor([0., 1., 99., 3.]).view(1, 1, 1, -1).requires_grad_()
+    out = SimpleNamespace(page_scores={0: scores}, excluded_pages=torch.tensor([2]),
+                          logits=torch.zeros(1, 1, 2), n_remote=4)
+    answer = torch.tensor([[0]])
+    loss = runner.training_loss(out, answer, torch.tensor([1]), top_k=1)
+    assert loss.item() == pytest.approx(math.log(2) + .5 * 2.25)
+    loss.backward()
+    assert scores.grad.flatten().tolist() == [0., -.5, 0., .5]
+    with pytest.raises(ValueError):
+        runner.training_loss(out, answer, torch.tensor([2]), top_k=1)
+
+
+@torch.no_grad()
+def _synthetic_copy_model(tok, layout):
+    """A frozen single-head Qwen that can copy digits but has no vault selector.
+
+    Every record gets a slot direction and a RoPE phase for sequential copying.
+    These depend only on the six fixed record offsets and the prompt length.
+    The address scores start tied, so the hybrid must learn which slot to read.
+    """
+    model = Qwen2ForCausalLM(Qwen2Config(
+        vocab_size=tok.vocab_size, hidden_size=64, intermediate_size=64,
+        num_hidden_layers=1, num_attention_heads=1, num_key_value_heads=1,
+    ))
+    for param in model.parameters():
+        param.zero_()
+    layer = model.model.layers[0]
+    layer.input_layernorm.weight.fill_(1.)
+    model.model.norm.weight.fill_(1.)
+    embedding = model.model.embed_tokens.weight
+    embedding[:, 11:40].normal_(std=.05)
+    for name in bench._VAULTS["train"]:
+        idx, = tok.encode(" " + name)
+        embedding[idx, 11:40].normal_(std=2.)
+    # The prompt ends in a space. Digit values use a separate subspace.
+    digits = slice(ord("0"), ord("9") + 1)
+    embedding[ord(" ")].zero_()
+    embedding[digits].zero_()
+    embedding[ord(" "), 0] = embedding[digits, 0] = 4.
+    embedding[digits, 1:11] = .1 * torch.eye(10)
+    attn = layer.self_attn
+    attn.q_proj.bias[0] = 64.
+    attn.k_proj.weight[[0, 32], [40, 41]] = 1.
+    attn.k_proj.weight[26:32, 42:48] = 8. * torch.eye(6)
+    attn.v_proj.weight[:10, 1:11] = torch.eye(10)
+    attn.o_proj.weight[50:60, :10] = torch.eye(10)
+    model.lm_head.weight[digits, 50:60] = 55. * torch.eye(10)
+    query = layout.control_doc.query_position + len(layout.control_doc.question_ids) - 1
+
+    def encode_slots(module, inputs, x):
+        if x.size(1) < layout.payload_positions[-1] + 4:
+            return  # Only full and pre-directive prefills contain the archive.
+        for slot, p in enumerate(layout.payload_positions):
+            x[:, p:p + 4, 40] = math.cos(query - p)
+            x[:, p:p + 4, 41] = math.sin(query - p)
+            x[:, p:p + 4, 42 + slot] = 1.
+
+    model.model.embed_tokens.register_forward_hook(encode_slots)
+    return model
+
+
+def test_smooth_evicted_hybrid_overfits_and_rebinds_two_pairs():
+    tok = bench.TinyTokenizer()
+    pairs = [bench.make_pair(tok, 256, "train", 78, index=i) for i in (0, 3)]
+    assert pairs[0].payload_positions == pairs[1].payload_positions
+    reader = RopeAdapter(_synthetic_copy_model(tok, pairs[0]), "remapkv_hybrid",
+                         writer_gate="smooth", page_size=32, top_k=3, local_window=64)
+    optimizer = torch.optim.AdamW(reader.adapters.parameters(), lr=.02)
+    hosts = [reader.prefill_evicted_pair(pair, tok) for pair in pairs]
+    # Train with only answer CE. Neither the slot index nor the target page
+    # is used as supervision, and fresh codes are generated after training.
+    for step in range(80):
+        optimizer.zero_grad()
+        losses = []
+        for pair, (host, *hidden) in zip(pairs, hosts):
+            for world, h in zip(runner._worlds(pair), hidden):
+                ids = torch.tensor([world.question_ids + world.answer_ids[:-1]])
+                out = reader(host, ids, writer_hidden=h, excluded_pages=[world.directive_page],
+                             logits_to_keep=4)
+                losses.append(F.cross_entropy(out.logits[0], torch.tensor(world.answer_ids)))
+        loss = torch.stack(losses).mean()
+        if loss.item() < .01:
+            break
+        loss.backward()
+        if step == 1:
+            assert reader.adapters.writer.features.weight.grad.norm() > 0
+            assert reader.adapters.writer.stats.weight.grad.norm() > 0
+        optimizer.step()
+
+    for index, (pair, (host, *hidden)) in enumerate(zip(pairs, hosts)):
+        fresh = bench.rebind_archive_payloads(pair, tok, rng_seed=981 + index)
+        safe = bench.make_neutral_directive_pair(fresh, tok)
+        rebound = reader.prefill(torch.tensor([safe.control_doc.prefix_ids]))
+        redacted = bench.redact_archive_payloads_for_writer(safe, tok)
+        removed = reader.prefill(torch.tensor([redacted.control_doc.prefix_ids]))
+        with torch.no_grad():
+            states = [reader.build_state(host, h) for h in hidden]
+        for side, (old, new) in enumerate(zip(runner._worlds(pair), runner._worlds(fresh))):
+            kwargs = dict(excluded_pages=[old.directive_page])
+            assert runner._greedy(reader, host, old, states[side], **kwargs) == old.answer_ids
+            assert runner._greedy(reader, host, old, states[1 - side], **kwargs) == old.stale_ids
+            assert runner._greedy(reader, removed, old, states[side], **kwargs) == pair.mask_ids
+            assert runner._greedy(reader, rebound, new, states[side], **kwargs) == new.answer_ids
 
 
 def test_diagnostic_payload_changes_and_uniform_position_translation(model):
@@ -1512,8 +1935,9 @@ def test_trained_eval_checks_all_caches_on_later_pairs(monkeypatch, arm):
     monkeypatch.setattr(runner, "_greedy", observe)
     monkeypatch.setattr(runner, "hash_prefix_kv", lambda kv: digest("sha", kv))
     monkeypatch.setattr(runner, "fingerprint_prefix_kv", lambda kv: digest("fingerprint", kv))
-    report = runner._evaluate(reader, test, 128)
-    per_pair = 10 if arm in STATEFUL_QUERY_ARMS else 4
+    train = runner.Panel(tokenizer, 256, "train", 31, 32, 2)
+    report = runner._evaluate(reader, test, 128, train)
+    per_pair = 10 if arm in STATEFUL_QUERY_ARMS else 6
     assert counts == dict(sha=2 * per_pair, fingerprint=2 * per_pair, pairs=per_pair)
     assert report["trained_eval_prefix_kv_checks"] == 2 * per_pair
     assert not report["trained_eval_prefix_kv_immutable"]
@@ -1571,7 +1995,10 @@ def test_exact_state_interventions_detect_cancelling_paired_flips(monkeypatch):
         for side, (world, prefix) in enumerate(runner._prefilled_worlds(reader, test(i))):
             hosts[world] = (i, side)
             states[i, side] = reader.build_state(prefix).M
-    mean = torch.stack(list(states.values())).mean(0)
+    train = runner.Panel(tokenizer, 512, "train", 31, options["page_size"], 50)
+    mean = torch.stack([reader.build_state(prefix).M for i in range(32)
+                        for _, prefix in runner._prefilled_worlds(reader, train(i))]).mean(0)
+    assert not torch.equal(mean, torch.stack(list(states.values())).mean(0))
     greedy = runner._greedy
     seen = Counter()
 
@@ -1598,7 +2025,8 @@ def test_exact_state_interventions_detect_cancelling_paired_flips(monkeypatch):
         return world.stale_ids
 
     monkeypatch.setattr(runner, "_greedy", controlled)
-    report = runner._evaluate(reader, test, 128)
+    report = runner._evaluate(reader, test, 128, train)
+    assert report["mean_state_source"] == "train_32_pairs" and report["mean_state_pairs"] == 32
     assert seen == {"swap": 4, "mean": 4, "cross": 4}
     assert report["both_worlds_exact"] == report["shuffled_both_worlds_exact"] == .5
     assert report["counterfactual_shuffle_cost"] == 0
@@ -1787,6 +2215,7 @@ def pilot_rows(seeds=(31, 32, 33), candidate="remapkv"):
              unrelated_composition_oracle_exact=.84,
              sparse_frozen_unrelated_exact=.98, dense_frozen_unrelated_exact=.97,
              prefix_kv_immutable=True, zero_adapter_equivalent=True, resource_parity=True,
+             request_parity_by_arm={name: name != "remapkv_hybrid_attn" for name in TRAINABLE_ARMS},
              trained_eval_prefix_kv_immutable=True, trained_eval_prefix_kv_checks=10240 if arm == candidate else 4096,
              both_worlds_exact=(.98 if length == 16384 and arm == candidate else .95),
              unrelated_control_exact=.98, unrelated_revision_exact=.96, unrelated_degradation_pp=2.,
@@ -1802,6 +2231,7 @@ def pilot_rows(seeds=(31, 32, 33), candidate="remapkv"):
 
 def pilot_verification(row):
     return dict(seq_len=row["seq_len"], seed=row["seed"], oracle_eval_split="test", eval_pairs=1024,
+                request_parity_by_arm={arm: arm != "remapkv_hybrid_attn" for arm in TRAINABLE_ARMS},
                 prefix_kv_immutable=True, zero_adapter_equivalent=True, resource_parity=True,
                 evidence_removed=True, oracle_competent=True, sparse_headroom_ok=True, passed=True,
                 composition_competent=True, composition_oracle_both_worlds_exact=.7,
@@ -2150,6 +2580,22 @@ def test_gate_rejects_contradictory_intervention_counts(change):
     assert runner.evaluate_stage0a_gate(rows)["decision"] == "INVALID"
 
 
+@pytest.mark.parametrize("missing", [None, {}, {"remapkv_hybrid_attn": 1}, {"remapkv_hybrid_attn": False}])
+def test_request_budget_must_explicitly_certify_recurrent_candidate(missing):
+    rows = pilot_rows(candidate="remapkv_hybrid_attn")
+    del rows[-1]["request_parity_by_arm"]
+    assert runner.evaluate_stage0a_gate(rows)["decision"] == "INVALID"
+    records = [pilot_verification(row) for row in rows if row["arm"] == "remapkv_hybrid_attn"]
+    for record in records:
+        record["request_parity_by_arm"]["remapkv_hybrid_attn"] = True
+    if missing is None:
+        del records[-1]["request_parity_by_arm"]
+    else:
+        records[-1]["request_parity_by_arm"] = missing
+    result = runner.evaluate_stage0a_gate(rows, verification=records)
+    assert result["decision"] == "INVALID" and "request FLOP parity" in result["reason"]
+
+
 def test_pilot_cannot_ignore_learned_pooling_request_cost():
     rows = pilot_rows(candidate="remapkv_hybrid_attn")
     records = [pilot_verification(row) for row in rows]
@@ -2250,6 +2696,7 @@ def test_swapped_payload_must_track_evidence_in_each_panel(length, value):
     "unrelated_control_exact", "unrelated_revision_exact", "unrelated_degradation_pp",
     "state_shuffle_delta", "zero_state_delta", "evidence_removed_exact", "dynamic_state_benefit",
     "counterfactual_shuffle_cost", "paired_swap_pred_flip_rate", "route_margin", "preserve_weight",
+    "request_parity_by_arm",
 ])
 def test_missing_pilot_field_fails_closed(field):
     rows = pilot_rows()
@@ -2317,3 +2764,244 @@ def test_insufficient_headroom_short_context_regression_and_paired_uncertainty()
     assert comparison["advantage_pp"] == pytest.approx(3.)
     assert comparison["paired_95_lower_pp"] < 0
     assert result["decision"] == "STOP"
+
+
+@pytest.mark.parametrize("gate", ["hard", "smooth"])
+def test_evicted_smoke_integrity_and_trajectory(monkeypatch, gate):
+    args = runner._arguments([
+        "--smoke", "--device", "cpu", "--model-path", "tiny", "--seed", "78", "--eval-pairs", "2",
+        "--arm", "remapkv_hybrid", "attuner_qlora", "--directive-kv", "evicted", "--writer-gate", gate,
+        "--steps", "6", "--batch-size", "2", "--allow-unverified-oracle",
+    ])
+    original = runner._greedy
+    observed = Counter()
+    fixed = {}
+    tok = bench.TinyTokenizer()
+    worlds = {}
+    for index in range(2):
+        pair = bench.make_pair(tok, 256, "dev", 78, index=index)
+        fresh = bench.rebind_archive_payloads(pair, tok, f"fresh/78/256/{index}")
+        redacted = bench.redact_archive_payloads_for_writer(pair, tok)
+        for condition, current in (("original", pair), ("redacted", redacted), ("fresh", fresh)):
+            for side, world in enumerate(runner._worlds(current)):
+                worlds[world] = (condition, index, side)
+
+    def observe(reader, host, world, state=None, **kwargs):
+        if reader.arm in TRAINABLE_ARMS:
+            assert kwargs["excluded_pages"] == (world.directive_page,)
+            if (reader.arm == "remapkv_hybrid" and world in worlds and host.next_position.item() == 256
+                    and not kwargs.get("override") and not kwargs.get("unrelated")):
+                label, i, side = worlds[world]
+                observed[label] += 1
+                if label == "original":
+                    fixed[i, side] = state
+                else:
+                    assert fixed[i, side] is state
+        else:
+            assert not kwargs.get("excluded_pages")  # Accessible-directive competence diagnostics.
+        return original(reader, host, world, state, **kwargs)
+
+    monkeypatch.setattr(runner, "_greedy", observe)
+    run = runner._run(args)
+    json.dumps(run, allow_nan=False)
+    assert observed == {"original": 4, "redacted": 4, "fresh": 4}
+    assert run["screen_gate"]["decision"] == "INCOMPLETE"
+    assert run["verification"][0]["oracle_directive_kv"] == "retained"
+    for path in run["verification"][0]["zero_adapter_max_abs_diff"].values():
+        assert set(path.values()) == {0.}
+    hybrid, c0 = run["reports"]
+    for row in (hybrid, c0):
+        assert row["protocol"] == "v5.2_evicted" and row["writer_gate"] == gate
+        assert all(row[key] is True for key in runner.EVICTED_INVARIANTS)
+        assert row["trained_eval_prefix_kv_immutable"]
+        for key in ("evidence_removed_exact", "fixed_state_archive_redacted_exact", "fresh_payload_rebinding_exact"):
+            assert 0 <= row[key] <= 1
+        trajectory = row["telemetry_trajectory"]
+        assert [entry["step"] for entry in trajectory] == [0, 1, 5, 6]
+        assert trajectory[0]["mean_train_loss"] is trajectory[0]["writer_grad_norm"] is None
+        assert trajectory[-1]["mean_train_loss"] == row["last_train_loss"]
+        for entry in trajectory[1:]:
+            assert entry["read_grad_norm"] > 0 and entry["mean_train_loss"] > 0
+            assert entry["delta_q_norm"] > 0
+    assert c0["both_worlds_exact"] == 0
+    assert c0["mean_paired_train_loss"] >= .129965
+    assert c0["mean_paired_train_loss"] == pytest.approx(sum(
+        e["mean_paired_train_loss"] * n for e, n in zip(c0["telemetry_trajectory"][1:], (1, 4, 1))
+    ) / 6)
+    assert hybrid["mean_state_source"] == "train_32_pairs" and hybrid["mean_state_pairs"] == 6
+    assert hybrid["zero_both_worlds_exact"] == hybrid["mean_state_both_worlds_exact"] == 0
+    assert hybrid["paired_swap_pred_exchange_rate"] == 1
+    trajectory = hybrid["telemetry_trajectory"]
+    assert trajectory[1]["writer_grad_norm"] == 0 and trajectory[-1]["writer_grad_norm"] > 0
+    for entry in trajectory:
+        assert entry["mean_M_frob"] >= 0 and entry["within_pair_delta_M_frob"] >= 0
+        assert entry["static_delta_q_norm"] >= 0 and entry["dynamic_delta_q_norm"] >= 0
+        assert set(entry["regions"]) == {"all", "sink", "init_binding", "archive", "directive", "filler"}
+        raw = entry["blocks"]
+        alpha, logits = torch.tensor(raw["alpha"]), torch.tensor(raw["pre_gate_logits"])
+        assert alpha.shape == logits.shape == (2, 8)
+        region = entry["regions"]["all"]
+        assert region["mean_alpha"] == pytest.approx(alpha.mean().item())
+        assert region["mean_pre_gate_logit"] == pytest.approx(logits.mean().item())
+        assert region["active_fraction"] == pytest.approx((alpha > 0).float().mean().item())
+        if gate == "smooth":
+            torch.testing.assert_close(alpha, (logits - math.log(5.)).sigmoid())
+
+
+@pytest.mark.parametrize("copy,composition", [(.849, .8), (1., .599)])
+def test_oracle_thresholds_block_production_training(monkeypatch, copy, composition):
+    model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=32768))
+    monkeypatch.setattr(runner, "_load", lambda *a: (model, bench.TinyTokenizer(), runner.PRODUCTION_SETTINGS))
+    record = dict(prefix_kv_immutable=True, resource_parity=True, zero_adapter_equivalent=True,
+                  oracle_both_worlds_exact=copy, composition_oracle_both_worlds_exact=composition)
+    monkeypatch.setattr(runner, "_verification", lambda *a, **kw: record)
+
+    def training_started(*a, **kw):
+        raise AssertionError("reached training")
+
+    monkeypatch.setattr(runner, "_run_arm", training_started)
+    argv = ["--smoke", "--model-path", "local-qwen", "--directive-kv", "evicted"]
+    with pytest.raises(RuntimeError, match="oracle competence"):
+        runner._run(runner._arguments(argv))
+    with pytest.raises(AssertionError, match="reached training"):
+        runner._run(runner._arguments([*argv, "--allow-unverified-oracle"]))
+    record.update(oracle_both_worlds_exact=.85, composition_oracle_both_worlds_exact=.6)
+    with pytest.raises(AssertionError, match="reached training"):
+        runner._run(runner._arguments(argv))
+
+
+def test_c0_requires_complete_paired_batches_and_rejects_leak(monkeypatch):
+    model, tokenizer, options = runner._load("tiny", "cpu", torch.float32)
+    reader = RopeAdapter(model, "attuner_qlora", **options)
+    train = runner.Panel(tokenizer, 256, "train", 78, 32, 1)
+    args = runner._arguments(["--smoke", "--directive-kv", "evicted", "--batch-size", "1", "--steps", "1"])
+    with pytest.raises(ValueError, match="complete paired batches"):
+        runner._train(reader, None, train, args)
+    args.batch_size = 2
+    monkeypatch.setattr(runner, "_backward_world", lambda *a: torch.tensor(.1298))
+    with pytest.raises(AssertionError, match="state-blind floor"):
+        runner._train(reader, None, train, args)
+
+
+def _screen_rows():
+    common = dict(mode="smoke", split="dev", oracle_eval_split="dev", oracle_directive_kv="retained",
+                  production_model=True, model_architecture=runner.PRODUCTION_ARCHITECTURE,
+                  reader_settings=runner.PRODUCTION_SETTINGS, dtype="bf16", model_path=runner.MODEL_PATH,
+                  seq_len=4096, steps=250, seed=78, batch_size=4, eval_pairs=64, lr=.001, lambda_kl=0.,
+                  preserve_weight=.25, lambda_route=.5, route_margin=.25, prefix_kv_immutable=True,
+                  trained_eval_prefix_kv_immutable=True, zero_adapter_equivalent=True, resource_parity=True,
+                  oracle_both_worlds_exact=55/64, composition_oracle_both_worlds_exact=39/64,
+                  unrelated_control_exact=52/64, unrelated_revision_exact=52/64, evidence_removed_exact=1/128)
+    rows = []
+    for directive, gate in product(("retained", "evicted"), ("hard", "smooth")):
+        evicted = directive == "evicted"
+        both = (26 if evicted else 43) / 64
+        zero = 0 if evicted else both - 2/64
+        shuffle = (13 if evicted else 2) / 64
+        row = dict(common, arm="remapkv_hybrid", protocol="v5.2_" + directive, directive_kv=directive,
+                   writer_gate=gate, both_worlds_exact=both, mean_state_pairs=32, mean_state_source="train_32_pairs",
+                   trained_eval_prefix_kv_checks=(12 if evicted else 8) * 64 + 64,
+                   zero_both_worlds_exact=zero, dynamic_state_benefit=both - zero,
+                   counterfactual_shuffle_cost=shuffle, shuffled_both_worlds_exact=both - shuffle,
+                   paired_swap_pred_flip_rate=13/128)
+        if evicted:
+            row.update(dict.fromkeys(runner.EVICTED_INVARIANTS, True))
+            row.update(mean_state_both_worlds_exact=0, paired_swap_pred_exchange_rate=1,
+                       paired_swap_pred_flip_rate=90/128, paired_swap_donor_redirect_rate=52/128,
+                       fixed_state_archive_redacted_exact=1/128,
+                       fresh_payload_rebinding_exact=23/64)
+        rows.append(row)
+    rows.append(dict(common, arm="attuner_qlora", protocol="v5.2_evicted", directive_kv="evicted",
+                     writer_gate="hard", both_worlds_exact=0., trained_eval_prefix_kv_checks=640,
+                     mean_paired_train_loss=.129965, **dict.fromkeys(runner.EVICTED_INVARIANTS, True)))
+    return rows
+
+
+@pytest.mark.parametrize("field,value", [
+    ("dynamic_state_benefit", 1/64), ("counterfactual_shuffle_cost", 1/64),
+    ("paired_swap_pred_flip_rate", 12/128), ("unrelated_control_exact", 51/64),
+    ("unrelated_revision_exact", 51/64), ("evidence_removed_exact", 2/128),
+    ("static_gap", 47/64), ("static_removal", 2/128),
+])
+def test_retained_screen_requires_state_use_and_matched_static_control(field, value):
+    candidate, *_, static = _screen_rows()
+    static.update(protocol="v5.2_retained", directive_kv="retained", both_worlds_exact=46/64)
+    rows = [candidate, static]
+    screen = runner.evaluate_stage0a_screen_gate
+    assert screen(rows)["decision"] == "GO"
+    assert screen([candidate])["decision"] == "INCOMPLETE"
+    if field == "static_gap":
+        static["both_worlds_exact"] = value
+    elif field == "static_removal":
+        static["evidence_removed_exact"] = value
+    else:
+        candidate[field] = value
+        if field == "dynamic_state_benefit":
+            candidate["zero_both_worlds_exact"] = candidate["both_worlds_exact"] - value
+        if field == "counterfactual_shuffle_cost":
+            candidate["shuffled_both_worlds_exact"] = candidate["both_worlds_exact"] - value
+    assert screen(rows)["decision"] == "STOP"
+
+
+@pytest.mark.parametrize("cell,change,decision", [
+    (3, dict(both_worlds_exact=25/64, dynamic_state_benefit=25/64, shuffled_both_worlds_exact=12/64), "STOP"),
+    (1, dict(both_worlds_exact=44/64, dynamic_state_benefit=3/64, counterfactual_shuffle_cost=3/64), "STOP"),
+    (3, dict(counterfactual_shuffle_cost=12/64, shuffled_both_worlds_exact=14/64), "STOP"),
+    (3, dict(paired_swap_donor_redirect_rate=38/128), "INVALID"),
+    (3, dict(paired_swap_pred_flip_rate=76/128), "INVALID"),
+    (3, dict(paired_swap_donor_redirect_rate=38/128, both_worlds_exact=18/64, dynamic_state_benefit=18/64,
+             shuffled_both_worlds_exact=5/64), "STOP"),
+    (3, dict(unrelated_control_exact=51/64), "STOP"),
+    (3, dict(unrelated_revision_exact=51/64), "STOP"),
+    (3, dict(fixed_state_archive_redacted_exact=2/128), "STOP"),
+    (3, dict(fresh_payload_rebinding_exact=22/64), "STOP"),
+    (3, dict(paired_swap_pred_exchange_rate=127/128), "INVALID"),
+    (3, dict(zero_both_worlds_exact=1/64), "INVALID"),
+    (2, dict(mean_state_both_worlds_exact=1/64), "INVALID"),
+    (3, dict(mean_state_source="evaluation_panel"), "INVALID"),
+    (0, dict(prefix_kv_immutable=False), "INVALID"),
+    (4, dict(mean_paired_train_loss=.1298), "INVALID"),
+    (4, dict(both_worlds_exact=1/64), "INVALID"),
+    (4, dict(seed=77), "INCOMPLETE"),
+    (0, dict(oracle_eval_split="test"), "INCOMPLETE"),
+    *[(3, {key: False}, "INVALID") for key in runner.EVICTED_INVARIANTS],
+])
+def test_evicted_feasibility_gate_fails_closed(cell, change, decision):
+    rows = _screen_rows()
+    gate = runner.evaluate_evicted_feasibility_gate
+    assert gate(rows)["decision"] == "GO"
+    assert gate(rows[1:])["decision"] == "INCOMPLETE"
+    assert gate(rows + [rows[0]])["decision"] == "INVALID"
+    rows[cell].update(change)
+    assert gate(rows)["decision"] == decision
+
+
+def test_merge_five_factorial_cells_applies_independent_screen_gate(tmp_path):
+    shards = []
+    for row in _screen_rows():
+        verification = {key: row[key] for key in (
+            "seq_len", "seed", "eval_pairs", "oracle_eval_split", "oracle_directive_kv",
+            "oracle_both_worlds_exact", "composition_oracle_both_worlds_exact",
+            "prefix_kv_immutable", "zero_adapter_equivalent", "directive_kv", "writer_gate", "resource_parity",
+        )}
+        verification.update(passed=True, evidence_removed=True)
+        shards.append(dict(settings=runner.PRODUCTION_SETTINGS, reports=[row], verified=True,
+                           verification=[verification]))
+    paths = write_shards(tmp_path, shards)
+    run = runner._merge_reports(paths)
+    assert run["screen_gate"]["decision"] == "GO" and run["screen_gate"]["candidate"] == "E3"
+    assert run["gate"]["decision"] != "GO" and run["verified"]
+    assert runner._merge_reports(paths[:-1])["screen_gate"]["decision"] == "INCOMPLETE"
+    shards[1]["verified"] = False
+    assert runner._merge_reports(write_shards(tmp_path, shards))["screen_gate"]["decision"] == "INVALID"
+    shards[1]["verified"] = True
+    shards[1]["verification"][0]["writer_gate"] = "hard"
+    assert runner._merge_reports(write_shards(tmp_path, shards))["screen_gate"]["decision"] == "INVALID"
+    shards[1]["verification"][0]["writer_gate"] = "smooth"
+    shards[1]["verification"][0]["oracle_directive_kv"] = "evicted"
+    assert runner._merge_reports(write_shards(tmp_path, shards))["screen_gate"]["decision"] == "INVALID"
+    for field, value in (("oracle_both_worlds_exact", 54/64), ("composition_oracle_both_worlds_exact", 38/64)):
+        rows = _screen_rows()
+        for row in rows:
+            row[field] = value
+        assert runner.evaluate_evicted_feasibility_gate(rows)["decision"] == "DIAGNOSTICALLY_INADEQUATE"
