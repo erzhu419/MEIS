@@ -1,13 +1,13 @@
 """Frozen prefix and online Qwen2 readers. All positions and layers are zero-based.
 
-The sixth model (ReMapKV) also supports two interventions on its trained state.
-The seventh arm is a verification-only sparse reader with forced evidence.
+All three stateful query arms support state interventions. Forced evidence
+is confined to the verification-only sparse reader.
 """
 from __future__ import annotations
 
 import hashlib
 import zlib
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple
@@ -30,7 +30,8 @@ except ImportError:
     triton = None
 
 
-TRAINABLE_ARMS = ("attuner_qlora", "residual_recurrent", "gdn_residual", "remapkv")
+STATEFUL_QUERY_ARMS = ("remapkv", "remapkv_hybrid", "remapkv_hybrid_attn")
+TRAINABLE_ARMS = ("attuner_qlora", "residual_recurrent", "gdn_residual", *STATEFUL_QUERY_ARMS)
 ARM_NAMES = ("dense_frozen", "sparse_frozen", *TRAINABLE_ARMS, "oracle_evidence")
 DEFAULT_LAYERS = None
 LENGTHS = (4096, 16384)
@@ -43,6 +44,11 @@ _QWEN_BF16_ROWS = 1536
 class State(NamedTuple):
     M: Tensor
     G: Tensor | None
+
+
+class WriterDiagnostics(NamedTuple):
+    alpha: Tensor
+    M_after_directive: Tensor
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,7 @@ class OnlineOutput:
     state: State | None
     page_scores: dict[int, Tensor]
     online_kv: KV
+    n_remote: int | None = None
 
 
 def cache_tensors(cache) -> KV:
@@ -182,13 +189,34 @@ def _causal_mask(q, k):
     return pos <= pos[-q.size(2):, None]
 
 
+class _ForcedPages(NamedTuple):
+    ids: Tensor
+
+
+def _prepare_oracle(oracle_pages, batch, n_pages, device):
+    """Validate and deduplicate once per forward, outside the decoder layer loop."""
+    if (oracle_pages.ndim not in (1, 2) or oracle_pages.size(0) != batch
+            or oracle_pages.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("oracle needs integer page indices of shape [B] or [B, N]")
+    # Single-page copy needs a real page. A multi-page set permits -1 padding.
+    minimum = 0 if oracle_pages.ndim == 1 else -1
+    if ((oracle_pages < minimum) | (oracle_pages >= n_pages)).any():
+        raise ValueError("oracle page outside prefix")
+    forced = oracle_pages.to(device=device, dtype=torch.long).reshape(batch, -1)
+    if forced.size(1) > 1:
+        forced = forced.sort(dim=-1).values
+        duplicates = F.pad(forced[:, 1:] == forced[:, :-1], (1, 0))
+        forced = forced.masked_fill(duplicates, -1)
+    return _ForcedPages(forced)
+
+
 def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, oracle_pages=None,
                      online_k=None, online_v=None):
     """Exact diagnostic scan in native rotary space, without duplicating GQA keys.
 
     Accept either combined K/V or a frozen prefix and separate online K/V.
     Page zero is a free sink. Other pages with any remote tokens compete by
-    their full score. The oracle replaces that competition with one page.
+    their full score. The oracle replaces that competition with a page set.
     """
     if (online_k is None) != (online_v is None):
         raise ValueError("provide both online keys and values")
@@ -217,12 +245,10 @@ def sparse_attention(q, k, v, prefix_len, *, page_size, top_k, local_window, ora
     n_remote = (remote_end + page_size - 1) // page_size
     chosen = None
     if oracle_pages is not None:
-        if oracle_pages.shape != (batch,):
-            raise ValueError("oracle needs one gold page per example")
-        if ((oracle_pages < 0) | (oracle_pages >= pages.size(-1))).any():
-            raise ValueError("oracle page outside prefix")
+        if not isinstance(oracle_pages, _ForcedPages):
+            oracle_pages = _prepare_oracle(oracle_pages, batch, pages.size(-1), q.device)
         if n_remote > 1:
-            chosen = oracle_pages.long()[:, None, None, None].expand(batch, groups, time, 1)
+            chosen = oracle_pages.ids[:, None, None, :].expand(batch, groups, time, -1)
     elif n_remote > 1 and top_k:
         ranking = pages[..., 1:n_remote].detach()
         chosen = ranking.topk(min(top_k, n_remote - 1), dim=-1).indices + 1
@@ -298,10 +324,16 @@ def _capture_writer_graph():
         graph.capture_end()
 
 
+class _PoolScore(nn.Linear):
+    def reset_parameters(self):
+        # Keep all shared parameters identical for the two same-seed hybrids.
+        nn.init.zeros_(self.weight)
+
+
 class PrefixWriter(nn.Module):
     """One learned candidate per completed block, including the partial tail."""
 
-    def __init__(self, hidden, bottleneck, gdn):
+    def __init__(self, hidden, bottleneck, gdn, attn_pool=False):
         super().__init__()
         self.gdn = gdn
         self.features = nn.Linear(hidden, bottleneck, bias=False)
@@ -316,13 +348,30 @@ class PrefixWriter(nn.Module):
         else:
             self.stats = nn.Linear(3, 1, bias=False)
             self._graphs = {}
+        self.pool_score = _PoolScore(hidden, 1, bias=False) if attn_pool else None
+
+    def _pool(self, blocks):
+        """Pool [batch, blocks, real tokens, hidden] in FP32, including short tails."""
+        if self.pool_score is None:
+            return blocks.mean(-2, dtype=torch.float32)
+        h = blocks.float()
+        normed = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + 1e-6)
+        weights = self.pool_score(normed).squeeze(-1).softmax(-1)
+        if h.size(-2) != BLOCK:
+            # On a short tail, 1/n need not be exactly representable. Center
+            # the weighted sum so zero logits reproduce the FP32 mean exactly.
+            deviation = weights - 1 / h.size(-2)
+            return blocks.mean(-2, dtype=torch.float32) + (deviation.unsqueeze(-1) * h).sum(-2)
+        return (weights.unsqueeze(-1) * h).sum(-2)
 
     def _admit(self, logit, support, response, innovation):
         statistics = torch.stack((support, response, innovation), dim=-1)
         return logit + self.stats(statistics).squeeze(-1)
 
-    def _inverse_steps(self, M, G, P, keys, values, logits, valid):
+    def _inverse_steps(self, M, G, P, keys, values, logits, valid, *, trace=False):
         """Sherman-Morrison for P = (G + I)^-1, with rho = lambda_g = 1."""
+        if trace:
+            admissions, snapshots = [], []
         for t in range(keys.size(1)):
             key = keys[:, t]
             k64 = key.double()
@@ -339,9 +388,14 @@ class PrefixWriter(nn.Module):
             P_next = 0.5 * (P_next + P_next.mT)
             P = torch.where((alpha == 0)[:, None, None], P, P_next)
             M = core.frobenius_project(M, 16.0)
+            if trace:
+                admissions.append(alpha)
+                snapshots.append(M)
+        if trace:
+            return M, G, P, torch.stack(admissions, 1), torch.stack(snapshots, 1)
         return M, G, P
 
-    def _capture_inverse_chunk(self, sample):
+    def _capture_inverse_chunk(self, sample, trace):
         """Capture one sequence of writes and its autograd derivative on CUDA."""
         grad = torch.is_grad_enabled()
         weight = self.stats.weight
@@ -353,13 +407,13 @@ class PrefixWriter(nn.Module):
             # the first chunk starts from constants. The last input is a mask.
             buffers = tuple(x.detach().clone(memory_format=torch.contiguous_format)
                             .requires_grad_(grad and x.is_floating_point()) for x in sample)
-            warmup = self._inverse_steps(*buffers)
+            warmup = self._inverse_steps(*buffers, trace=trace)
             if grad:
                 incoming = tuple(torch.zeros_like(x) for x in warmup)
                 variables = (*buffers[:-1], weight)
                 torch.autograd.grad(warmup, variables, incoming)
             with _capture_writer_graph() as forward:
-                outputs = self._inverse_steps(*buffers)
+                outputs = self._inverse_steps(*buffers, trace=trace)
             if grad:
                 with _capture_writer_graph() as backward:
                     gradients = torch.autograd.grad(outputs, variables, incoming)
@@ -391,45 +445,62 @@ class PrefixWriter(nn.Module):
 
         return Chunk.apply
 
-    def _inverse_scan(self, M, G, keys, values, logits, valid):
+    def _inverse_scan(self, M, G, keys, values, logits, valid, directive_block):
         P = torch.eye(WIDTH, device=G.device, dtype=torch.float64).expand_as(G)
         chunk = 16
         state = M, G, P
         data = keys, values, logits, valid
         weight = self.stats.weight
         grad = torch.is_grad_enabled()
-        if not G.is_cuda or keys.size(1) < chunk or (grad and not weight.requires_grad):
-            return State(*self._inverse_steps(*state, *data)[:2])
+        trace = directive_block is not None
+        run = None
 
         # Amortize the many small eager launches on PyTorch 2.5. Keep scratch
         # local to the stream and invalidate capture if parameter storage moves.
-        with torch.cuda.device(G.device):
-            if torch.cuda.is_current_stream_capturing():
-                return State(*self._inverse_steps(*state, *data)[:2])
-            key = (torch.cuda.current_stream(), G.size(0), grad, weight, weight.data_ptr())
-            if key not in self._graphs:
-                sample = (*state, *(x[:, :chunk] for x in data))
-                # CUDA graph capture initializes mutable RNG state that
-                # subsequent training and no_grad calls must be able to reuse.
-                with torch.inference_mode(False), torch.set_grad_enabled(grad):
-                    self._graphs[key] = self._capture_inverse_chunk(sample)
-            run = self._graphs[key]
+        capture = G.is_cuda and keys.size(1) >= chunk and (not grad or weight.requires_grad)
+        with torch.cuda.device(G.device) if capture else nullcontext():
+            if capture and not torch.cuda.is_current_stream_capturing():
+                key = (torch.cuda.current_stream(), G.size(0), grad, trace, weight, weight.data_ptr())
+                if key not in self._graphs:
+                    sample = (*state, *(x[:, :chunk] for x in data))
+                    # Capture initializes mutable RNG state reused by training and no_grad.
+                    with torch.inference_mode(False), torch.set_grad_enabled(grad):
+                        self._graphs[key] = self._capture_inverse_chunk(sample, trace)
+                run = self._graphs[key]
+
+            # The optional history is local to a chunk. One capture works for
+            # every directive position and the ordinary writer pays no trace cost.
+            admissions = []
             for start in range(0, keys.size(1), chunk):
                 part = tuple(x[:, start:start + chunk] for x in data)
-                if part[0].size(1) == chunk:
-                    state = run(*state, *part, weight)
+                if run is not None and part[0].size(1) == chunk:
+                    out = run(*state, *part, weight)
                 else:
-                    state = self._inverse_steps(*state, *part)
+                    out = self._inverse_steps(*state, *part, trace=trace)
+                state = out[:3]
+                if trace:
+                    admissions.append(out[3])
+                    if start <= directive_block < start + chunk:
+                        after = out[4][:, directive_block - start]
+        if trace:
+            return State(*state[:2]), WriterDiagnostics(torch.cat(admissions, 1), after)
         return State(*state[:2])
 
-    def forward(self, hidden):
+    def forward(self, hidden, *, return_diagnostics=False, directive_block=None):
+        """Optionally report gates and post-write M at a zero-based block (default last)."""
         with torch.autocast(device_type=hidden.device.type, enabled=False):
             # Avoid padding the final partial candidate into a smaller magnitude.
             full, tail = divmod(hidden.size(1), BLOCK)
-            pooled = hidden[:, :full * BLOCK].unflatten(1, (full, BLOCK)).mean(2, dtype=torch.float32)
+            pooled = self._pool(hidden[:, :full * BLOCK].unflatten(1, (full, BLOCK)))
             if tail:
-                last = hidden[:, -tail:].mean(1, keepdim=True, dtype=torch.float32)
+                last = self._pool(hidden[:, None, -tail:])
                 pooled = torch.cat((pooled, last), dim=1)
+            if return_diagnostics:
+                if directive_block is None:
+                    directive_block = pooled.size(1) - 1
+                if not 0 <= directive_block < pooled.size(1):
+                    raise ValueError("directive block outside writer input")
+                admissions = []
             projected = self.project(F.silu(self.features(pooled)))
             k, v = projected[..., :2 * WIDTH].chunk(2, dim=-1)
             if self.gdn:
@@ -447,13 +518,15 @@ class PrefixWriter(nn.Module):
                 L_chol = torch.eye(WIDTH, device=G.device, dtype=G.dtype).expand_as(G).contiguous()
                 last_alpha = G.new_zeros(hidden.size(0))
             elif G is not None:
-                return self._inverse_scan(M, G, k, v, gates[..., 0], valid_k & valid_v)
+                return self._inverse_scan(M, G, k, v, gates[..., 0], valid_k & valid_v,
+                                          directive_block if return_diagnostics else None)
             for t in range(pooled.size(1)):
                 key, value, logit = k[:, t], v[:, t], gates[:, t, 0]
                 if self.gdn:
                     damped = gates[:, t, 1].sigmoid()[:, None, None] * M
                     error = value - (damped @ key.unsqueeze(-1)).squeeze(-1)
-                    M = damped + (logit.sigmoid()[:, None] * error).unsqueeze(-1) * key[:, None]
+                    alpha = logit.sigmoid()
+                    M = damped + (alpha[:, None] * error).unsqueeze(-1) * key[:, None]
                 else:
                     key = key.contiguous()
                     L_chol, y = core.cached_solve32(G, key, last_alpha, L_chol)
@@ -464,12 +537,20 @@ class PrefixWriter(nn.Module):
                     )
                     last_alpha = alpha.detach()
                     M = core.frobenius_project(M, 16.0)
+                if return_diagnostics:
+                    admissions.append(alpha)
+                    if t == directive_block:
+                        after = M
+            if return_diagnostics:
+                return State(M, G), WriterDiagnostics(torch.stack(admissions, 1), after)
             return State(M, G)
 
 
 class _Read(nn.Module):
-    def __init__(self, hidden, output, rank, recurrent):
+    def __init__(self, hidden, output, rank, recurrent, hybrid=False):
         super().__init__()
+        if hybrid and not recurrent:
+            raise ValueError("a hybrid read needs a recurrent state")
         self.probe = nn.Linear(hidden, rank, bias=False)
         self.out = nn.Linear(rank, output, bias=False)
         nn.init.zeros_(self.out.weight)
@@ -477,6 +558,12 @@ class _Read(nn.Module):
         if recurrent:
             self.to_state = nn.Linear(rank, WIDTH, bias=False)
             self.from_state = nn.Linear(WIDTH, rank, bias=False)
+        self.dyn_scale = nn.Parameter(torch.tensor(1.0)) if hybrid else None
+        if hybrid:
+            # For unit-RMS z, probe(z) has RMS 1/sqrt(3). A unit direction
+            # through M has expected squared norm ||M||_F^2 / WIDTH. Match
+            # those two scales at ||M||_F=1.25 before the ~0.5 gate.
+            nn.init.normal_(self.from_state.weight, std=(WIDTH / 3)**0.5 / 1.25)
 
     def forward(self, x, state):
         with torch.autocast(device_type=x.device.type, enabled=False):
@@ -486,7 +573,10 @@ class _Read(nn.Module):
                 return self.out(q)
             probe, _ = core.signed_norm(self.to_state(q))
             response = self.from_state(probe @ state.M.mT)
-            return self.gamma(x).sigmoid() * self.out(response)
+            gate = self.gamma(x).sigmoid()
+            if self.dyn_scale is not None:
+                return self.out(q + self.dyn_scale * gate * response)
+            return gate * self.out(response)
 
 
 def _resolve_layers(config, layers):
@@ -538,24 +628,30 @@ class _Adapters(nn.Module):
         if arm in ("gdn_residual", "residual_recurrent"):
             output = hidden
         if arm != "attuner_qlora":
-            self.writer = PrefixWriter(hidden, bottleneck, arm == "gdn_residual")
+            self.writer = PrefixWriter(hidden, bottleneck, arm == "gdn_residual",
+                                       attn_pool=arm == "remapkv_hybrid_attn")
             rank = READ_RANK
+        hybrid = arm in ("remapkv_hybrid", "remapkv_hybrid_attn")
         for i in layers:
-            self.reads[str(i)] = _Read(hidden, output, rank, self.writer is not None)
+            self.reads[str(i)] = _Read(hidden, output, rank, self.writer is not None, hybrid)
 
     def profile(self, config, online_tokens):
         """Nominal forward matrix FLOPs for one request, keyed by prefix length as in JSON.
 
         Count two FLOPs per MAC, including each use of a shared projection.
-        Exclude elementwise work, pooling, mask construction and page ranking.
+        Include the learned pooling projection once per real prefix token.
+        Exclude elementwise work, reductions, mask construction and page ranking.
         Both workloads contain whole writer blocks. No prefix LM head is run.
         """
         n = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        online = 2 * sum(p.numel() for p in self.reads.parameters())
-        block = 0
+        online = 2 * sum(p.numel() for p in self.reads.parameters() if p.ndim == 2)
+        block = pool = 0
         if self.writer is not None:
             online += 2 * len(self.reads) * WIDTH**2
             block = 2 * sum(p.numel() for p in self.writer.parameters())
+            if self.writer.pool_score is not None:
+                pool = 2 * self.writer.pool_score.weight.numel()
+                block += (BLOCK - 1) * pool  # one application already counted
             block += 4 * WIDTH**2  # prediction and rank-one state update
             if self.writer.gdn:
                 shared = sum(p.numel() for p in self.writer.kv_mix.parameters())
@@ -568,6 +664,8 @@ class _Adapters(nn.Module):
         return dict(
             trainable_params=n, online_adapter_flops_per_token=online,
             prefix_write_flops_per_token=block / BLOCK, prefix_flops_per_block=block,
+            pool_score_flops_per_token=pool,
+            recurrent_request_adapter_flops={str(s): totals[str(s)] - s * pool for s in LENGTHS},
             static_zero_prefix_write_flops=self.writer is None and bool(self.reads),
             online_tokens=online_tokens, total_request_adapter_flops=totals,
             total_request_flops_with_backbone={
@@ -640,18 +738,19 @@ class RopeAdapter(nn.Module):
         captured = []
         mask = None
         padding = 0
-        qwen_bf16 = (input_ids.is_cuda and model.dtype == torch.bfloat16
-                     and model.config._attn_implementation == "sdpa" and model.config.hidden_size == 1536)
-        if (qwen_bf16 and cache is not None and total_length in LENGTHS
-                and input_ids.size(1) < _QWEN_BF16_ROWS):
-            # On Qwen2.5-1.5B short BF16 projections select different cuBLAS
-            # reductions, and a dense suffix mask changes the SDPA backend.
-            # A 1536-row tile and lower-right FlashAttention reproduce the
-            # full prefill reductions. Only real tokens supply keys/values.
-            padding = cache.padding = _QWEN_BF16_ROWS - input_ids.size(1)
-            input_ids = F.pad(input_ids, (padding, 0))
-            position_ids = F.pad(position_ids, (padding, 0))
-            mask = {"full_attention": _SuffixBias(CausalVariant.LOWER_RIGHT, _QWEN_BF16_ROWS, total_length)}
+        cuda_bf16 = (input_ids.is_cuda and model.dtype == torch.bfloat16
+                     and model.config._attn_implementation == "sdpa")
+        qwen_bf16 = cuda_bf16 and model.config.hidden_size == 1536
+        if cuda_bf16 and cache is not None:
+            # A materialized rectangular mask changes the SDPA backend even
+            # on small fixtures. Keep lower-right FlashAttention for suffixes.
+            # Only short full-width projections need extra rows to reproduce
+            # full-prefill cuBLAS reductions. Discard them before caching.
+            if qwen_bf16 and total_length in LENGTHS and input_ids.size(1) < _QWEN_BF16_ROWS:
+                padding = cache.padding = _QWEN_BF16_ROWS - input_ids.size(1)
+                input_ids = F.pad(input_ids, (padding, 0))
+                position_ids = F.pad(position_ids, (padding, 0))
+            mask = {"full_attention": _SuffixBias(CausalVariant.LOWER_RIGHT, input_ids.size(1), total_length)}
 
         def capture(module, args, output):
             captured.append(output[0] if isinstance(output, tuple) else output)
@@ -709,15 +808,61 @@ class RopeAdapter(nn.Module):
     def build_state(self, prefix):
         return self.adapters.writer(prefix.writer_hidden) if self.adapters.writer is not None else None
 
+    def build_state_with_diagnostics(self, prefix, directive_block=None):
+        if self.adapters.writer is None:
+            raise ValueError("writer diagnostics require a recurrent adapter")
+        return self.adapters.writer(prefix.writer_hidden, return_diagnostics=True,
+                                    directive_block=directive_block)
+
+    @contextmanager
+    def projected_query_differences(self, donor):
+        """Compare two states at fixed host inputs for the first answer prediction.
+
+        Each layer contributes [FP32 correction distance, distance after the
+        native Q addition]. Observe the original projection without changing
+        the host pass or feeding the donor correction into subsequent layers.
+        """
+        if self.arm not in STATEFUL_QUERY_ARMS:
+            raise ValueError("query contrasts require a stateful query reader")
+        differences = []
+        pending = {}
+
+        def observe_read(module, inputs, correction):
+            if module in pending:
+                return
+            other = module.forward(inputs[0], donor)
+            pending[module] = correction[:, -1], other[:, -1]
+
+        def observe_query(read):
+            def compare(module, inputs, query):
+                if pending.get(read) is None:
+                    return
+                host, other = pending[read]
+                pending[read] = None  # Ignore later autoregressive steps.
+                q = query[:, -1]
+                native_host, native_other = q + host.to(q.dtype), q + other.to(q.dtype)
+                differences.append(torch.stack(((host - other).norm(),
+                                                (native_host.float() - native_other.float()).norm())))
+            return compare
+
+        with ExitStack() as hooks:
+            for i in self.adapted_layers:
+                read = self.adapters.reads[str(i)]
+                q_proj = self.backbone.model.layers[i].self_attn.q_proj
+                hooks.enter_context(read.register_forward_hook(observe_read))
+                hooks.enter_context(q_proj.register_forward_hook(observe_query(read)))
+            yield differences
+
     def _layer(self, i, x, prefix_kv, previous, cos, sin, state, oracle_pages):
         layer = self.backbone.model.layers[i]
         adapted = i in self.adapted_layers
         residual = self.arm in ("residual_recurrent", "gdn_residual")
-        if adapted and residual:
-            x = x + self.adapters.reads[str(i)](x, state).to(x.dtype)
         normed = layer.input_layernorm(x)
         delta = None
-        if adapted and self.arm in ("attuner_qlora", "remapkv"):
+        if adapted and residual:
+            x = x + self.adapters.reads[str(i)](normed, state).to(x.dtype)
+            normed = layer.input_layernorm(x)
+        elif adapted and self.arm in ("attuner_qlora", *STATEFUL_QUERY_ARMS):
             delta = self.adapters.reads[str(i)](normed, state)
         attn = layer.self_attn
         q, k, v = project_qkv(attn, normed, cos, sin, delta)
@@ -746,13 +891,17 @@ class RopeAdapter(nn.Module):
             raise ValueError("only the verification reader requires and accepts oracle_pages")
         if self.arm == "oracle_evidence" and torch.is_grad_enabled() and self.training:
             raise ValueError("oracle evidence is evaluation-only")
+        prefix_len = prefix.prefix_kv[0][0].size(2)
+        if oracle_pages is not None:
+            n_pages = (prefix_len + self.page_size - 1) // self.page_size
+            oracle_pages = _prepare_oracle(oracle_pages, online_ids.size(0), n_pages, online_ids.device)
         if self.verify:
             before = hash_prefix_kv(prefix.prefix_kv)
         if state is None:
             state = self.build_state(prefix)
         if state_override is not None:
-            if self.arm != "remapkv":
-                raise ValueError("state intervention requires remapkv")
+            if self.arm not in STATEFUL_QUERY_ARMS:
+                raise ValueError("state intervention requires a stateful query reader")
             if isinstance(state_override, State):
                 state = state_override
             elif state_override == "zero":
@@ -780,4 +929,6 @@ class RopeAdapter(nn.Module):
         logits = self.backbone.lm_head(model.norm(x[:, -logits_to_keep:]))
         if self.verify and hash_prefix_kv(prefix.prefix_kv) != before:
             raise AssertionError("historical prefix KV mutated")
-        return OnlineOutput(logits, state, pages, tuple(updated))
+        remote_end = max(0, prefix_len - self.local_window)
+        n_remote = (remote_end + self.page_size - 1) // self.page_size
+        return OnlineOutput(logits, state, pages, tuple(updated), n_remote)
