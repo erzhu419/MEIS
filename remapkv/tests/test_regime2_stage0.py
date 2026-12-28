@@ -611,12 +611,35 @@ def test_parameter_and_adapter_flop_parity(model):
                         assert ratio > 1.08
 
 
+def test_block_eight_request_cost_quadruples_only_writer_transitions():
+    config = Qwen2Config(**runner.PRODUCTION_ARCHITECTURE)
+    default, _ = runner._profiles(config)
+    rescue, parity = runner._profiles(config, block_size=8)
+    assert parity and runner._request_parity(rescue)["remapkv_hybrid"]
+    assert not runner._request_parity(dict(rescue, remapkv=default["remapkv"]))["remapkv_hybrid"]
+    assert default["attuner_qlora"] == rescue["attuner_qlora"]
+    for arm, small in rescue.items():
+        base = default[arm]
+        assert base == adapter_resource_profile(config, arm, block_size=32)
+        assert small["trainable_params"] == base["trainable_params"]
+        assert small["online_adapter_flops_per_token"] == base["online_adapter_flops_per_token"]
+        online = 32 * base["online_adapter_flops_per_token"]
+        pool = base["pool_score_flops_per_token"]
+        assert small["pool_score_flops_per_token"] == pool
+        assert small["prefix_write_flops_per_token"] - pool == 4 * (base["prefix_write_flops_per_token"] - pool)
+        for s in ("4096", "16384"):
+            transitions = base["recurrent_request_adapter_flops"][s] - online
+            assert small["recurrent_request_adapter_flops"][s] == 4 * transitions + online
+            assert small["total_request_adapter_flops"][s] == 4 * transitions + int(s) * pool + online
+
+
+@pytest.mark.parametrize("block_size", [BLOCK, 8])
 @pytest.mark.parametrize("arm", TRAINABLE_ARMS)
 @torch.no_grad()
-def test_profile_counts_actual_linear_uses_and_state_operations(model, arm, monkeypatch):
-    reader = adapter(model, arm)
+def test_profile_counts_actual_linear_uses_and_state_operations(model, arm, block_size, monkeypatch):
+    reader = adapter(model, arm, block_size=block_size)
     profile = reader.adapter_resource_profile(online_tokens=7)
-    prefix = reader.prefill(tokens(32)[:1])
+    prefix = reader.prefill(tokens(block_size)[:1])
     linear_flops = []
 
     # Include the functional admission projection as well as nn.Linear calls.
@@ -638,20 +661,20 @@ def test_profile_counts_actual_linear_uses_and_state_operations(model, arm, monk
         block += 4 * 32**2
         if state.G is not None:
             block += 4 * 32**2 + 32 * 33 * 65 // 6
-    assert profile["prefix_write_flops_per_token"] == block / 32
+    assert profile["prefix_write_flops_per_token"] == block / block_size
     linear_flops.clear()
     reader(prefix, tokens(7)[:1], state=state)
     online = sum(linear_flops) + (2 * 7 * len(LAYERS) * 32**2 if state is not None else 0)
     assert profile["online_adapter_flops_per_token"] * 7 == online
-    assert profile["total_request_adapter_flops"]["4096"] == 128 * block + online
+    assert profile["total_request_adapter_flops"]["4096"] == (4096 // block_size) * block + online
 
 
 @pytest.mark.parametrize("metric", ["trainable_params", "online_adapter_flops_per_token", "4096", "16384"])
 def test_runner_rejects_parity_failure_in_each_budget(model, monkeypatch, metric):
     ref = adapter_resource_profile(model.config, "remapkv", LAYERS)
 
-    def mismatched(config, arm, layers):
-        profile = adapter_resource_profile(config, arm, layers)
+    def mismatched(config, arm, layers, **kwargs):
+        profile = adapter_resource_profile(config, arm, layers, **kwargs)
         if metric.isdigit() and arm == "gdn_residual":
             profile["total_request_adapter_flops"][metric] = .919 * ref["total_request_adapter_flops"][metric]
         elif not metric.isdigit() and arm == "attuner_qlora":
@@ -739,11 +762,12 @@ def test_block_writer_against_sequential_equations(model, arm, device, monkeypat
                                torch.autograd.grad(expected, inputs, grad), atol=1e-5, rtol=0)
 
 
+@pytest.mark.parametrize("block_size", [BLOCK, 8, 10])
 @pytest.mark.parametrize("length", [7, 64, 71])
-def test_step_zero_block_attention_matches_mean_pooling_and_trains(length):
+def test_step_zero_block_attention_matches_mean_pooling_and_trains(length, block_size):
     hidden = torch.randn(2, length, 64)
-    writer = PrefixWriter(64, 18, gdn=False, attn_pool=True)
-    baseline = PrefixWriter(64, 18, gdn=False)
+    writer = PrefixWriter(64, 18, gdn=False, attn_pool=True, block_size=block_size)
+    baseline = PrefixWriter(64, 18, gdn=False, block_size=block_size)
     baseline.load_state_dict(writer.state_dict(), strict=False)
     expected = baseline(hidden)
     pooled = writer(hidden)
@@ -818,12 +842,13 @@ def test_inverse_chunk_reuses_capture_across_weight_replacement(device, gate):
         torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("block_size", [BLOCK, 8])
 @pytest.mark.parametrize("device", DEVICES)
-def test_smooth_inverse_trace_and_gradients_against_cholesky(device, monkeypatch):
-    writer = PrefixWriter(64, 18, gdn=False, writer_gate="smooth").to(device)
+def test_smooth_inverse_trace_and_gradients_against_cholesky(device, block_size, monkeypatch):
+    writer = PrefixWriter(64, 18, gdn=False, writer_gate="smooth", block_size=block_size).to(device)
     # Exercise one complete CUDA Graph chunk and a partial last block.
-    x = torch.randn(2, 16 * BLOCK + 7, 64, device=device)
-    x[1, BLOCK:2*BLOCK] = 0
+    x = torch.randn(2, 16 * block_size + 7, 64, device=device)
+    x[1, block_size:2 * block_size] = 0
     x.requires_grad_()
     cached = None
     if x.is_cuda and hasattr(torch.cuda, "_compile_kernel"):
@@ -836,12 +861,13 @@ def test_smooth_inverse_trace_and_gradients_against_cholesky(device, monkeypatch
         assert writer._graphs
         if cached is not None:
             torch.testing.assert_close(cached, actual, atol=1e-6, rtol=0)
+            torch.testing.assert_close(cached_trace.M_after_directive, trace.M_after_directive, atol=1e-6, rtol=0)
             torch.testing.assert_close(cached_trace.alpha, trace.alpha, atol=1e-6, rtol=0)
             torch.testing.assert_close(cached_trace.pre_gate_logits, trace.pre_gate_logits, atol=1e-6, rtol=0)
 
     M = x.new_zeros(2, 32, 32)
     G = torch.zeros_like(M)
-    pooled = torch.stack([block.mean(1) for block in x.split(BLOCK, dim=1)], dim=1)
+    pooled = torch.stack([block.mean(1) for block in x.split(block_size, dim=1)], dim=1)
     rows = writer.project(F.silu(writer.features(pooled)))
     keys, good_k = core.signed_norm(rows[..., :32])
     values, good_v = core.signed_norm(rows[..., 32:64])
@@ -2083,6 +2109,71 @@ def test_writer_region_admission_uses_every_overlapping_block():
     assert admissions["filler"] == scores[:, [4, 5, 9, 12, 13]].mean()
 
 
+def test_block_eight_page_and_clause_boundaries():
+    world = SimpleNamespace(archive_record_pages=(1, 3), initial_span=(259, 276), directive_page=5,
+                            directive_start=330, directive_end=374,
+                            confirmed_span=(330, 352), rejected_span=(355, 374))
+    regions = runner._block_regions(world, 64, 56, block_size=8)
+    assert regions["sink"] == set(range(8))
+    assert regions["archive"] == set(range(8, 16)) | set(range(24, 32))
+    assert regions["init_binding"] == {32, 33, 34}
+    assert regions["directive"] == set(range(40, 48))
+    assert regions["filler"] == set(range(16, 24)) | set(range(35, 40)) | set(range(48, 56))
+    scores = torch.arange(56.).view(1, -1)
+    admissions = runner._writer_admissions(world, 64, scores, block_size=8)
+    assert admissions["directive"] == 43.5
+    assert admissions["confirmed"] == 42  # [330, 352) ends exactly before block 44.
+    assert admissions["rejected"] == 45
+
+
+@pytest.mark.parametrize("size", [0, -1, 8.5, True, "8"])
+def test_writer_block_size_requires_positive_integer(model, size):
+    with pytest.raises(ValueError, match="block_size"):
+        PrefixWriter(64, 18, gdn=False, block_size=size)
+    with pytest.raises(ValueError, match="block_size"):
+        adapter(model, block_size=size)
+    with pytest.raises(ValueError, match="block_size"):
+        adapter_resource_profile(model.config, "attuner_qlora", block_size=size)
+    if size != "8":
+        with pytest.raises(SystemExit):
+            runner._arguments(["--smoke", "--writer-block-size", str(size)])
+
+
+def test_block_eight_evicted_smoke_alignment_and_verification(monkeypatch):
+    args = runner._arguments([
+        "--smoke", "--device", "cpu", "--model-path", "tiny", "--seed", "79", "--steps", "1",
+        "--arm", "remapkv_hybrid", "--directive-kv", "evicted", "--writer-gate", "smooth",
+        "--writer-block-size", "8",
+    ])
+    pair = bench.make_pair(bench.TinyTokenizer(), 256, "dev", 79)
+    first = pair.control_doc.directive_page * 4  # Four 8-token blocks per tiny page.
+    seen = []
+    build = RopeAdapter.build_state_with_diagnostics
+
+    def observe(reader, host, directive_block=None, **kwargs):
+        assert reader.block_size == reader.adapters.writer.block_size == 8
+        seen.append(directive_block)
+        return build(reader, host, directive_block, **kwargs)
+
+    monkeypatch.setattr(RopeAdapter, "build_state_with_diagnostics", observe)
+    result = runner._run(args)
+    row, = result["reports"]
+    check, = result["verification"]
+    assert seen == [first + 3] * 6  # Both worlds at steps 0 and 1, then final evaluation.
+    assert check["writer_block_size"] == row["writer_block_size"] == 8
+    assert row["reader_settings"] == result["settings"]
+    assert row["adapter_resources"] == check["resource_profiles"][row["arm"]]
+    assert check["request_parity_by_arm"][row["arm"]] is True
+    for path in check["zero_adapter_max_abs_diff"].values():
+        assert set(path.values()) == {0.}
+    for entry in row["telemetry_trajectory"]:
+        alpha = torch.tensor(entry["blocks"]["alpha"])
+        assert alpha.shape == (2, 32)
+        directive = alpha[:, first:first + 4].mean().item()
+        assert entry["regions"]["directive"]["mean_alpha"] == pytest.approx(directive)
+    assert row["writer_admission_mean_directive"] == pytest.approx(directive)
+
+
 @pytest.mark.parametrize("kl_args", [[], ["--lambda-kl", ".25"]])
 @pytest.mark.parametrize("arm", STATEFUL_QUERY_ARMS)
 def test_two_step_smoke_cli(tmp_path, kl_args, arm):
@@ -2094,6 +2185,7 @@ def test_two_step_smoke_cli(tmp_path, kl_args, arm):
     json.dumps(run, allow_nan=False)
     report, = run["reports"]
     assert report["arm"] == arm and report["steps"] == 2
+    assert report["writer_block_size"] == run["verification"][0]["writer_block_size"] == BLOCK == 32
     assert report["lambda_kl"] == (.25 if kl_args else 0.) and report["lambda_route"] == .5
     assert report["preserve_weight"] == report["route_margin"] == .25
     assert math.isfinite(report["last_train_loss"])
@@ -3038,6 +3130,35 @@ def test_evicted_feasibility_gate_fails_closed(cell, change, decision):
 def _screen_shards(rows, records):
     return [dict(settings=runner.PRODUCTION_SETTINGS, reports=[row], verified=True, verification=[record])
             for row, record in zip(rows, records, strict=True)]
+
+
+def test_locked_pilot_and_merge_distinguish_rescue_block_size(tmp_path):
+    shards = pilot_shards()
+    rows = [s["reports"][0] for s in shards]
+    records = [s["verification"][0] for s in shards]
+    # An explicit default remains compatible with reports from before the flag.
+    rows[0]["writer_block_size"] = BLOCK
+    assert runner._merge_reports(write_shards(tmp_path, shards))["gate"]["decision"] == "GO"
+    records[0]["writer_block_size"] = 8
+    assert runner.evaluate_stage0a_gate(rows, verification=records)["decision"] == "INVALID"
+    rows[0]["writer_block_size"] = 8
+    mixed = runner._merge_reports(write_shards(tmp_path, shards))
+    assert not mixed["verified"] and mixed["gate"]["decision"] == "INVALID"
+    for record in rows + records:
+        record["writer_block_size"] = 8
+    assert runner.evaluate_stage0a_gate(rows, verification=records)["decision"] == "INVALID"
+
+
+def test_factorial_cannot_substitute_a_block_eight_rescue(tmp_path):
+    rows = _screen_rows()
+    records = _screen_verification(rows)
+    rows[3]["writer_block_size"] = 8
+    assert runner._screen_request_error(rows, records)
+    records[3]["writer_block_size"] = 8
+    assert runner._screen_request_error(rows, records) is None
+    assert runner.evaluate_evicted_feasibility_gate(rows, verification=records)["decision"] == "INVALID"
+    result = runner._merge_reports(write_shards(tmp_path, _screen_shards(rows, records)))
+    assert not result["verified"] and result["screen_gate"]["decision"] == "INVALID"
 
 
 def test_merge_five_factorial_cells_applies_independent_screen_gate(tmp_path):

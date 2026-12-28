@@ -380,11 +380,19 @@ class _PoolScore(nn.Linear):
         nn.init.zeros_(self.weight)
 
 
+def _validate_block_size(block_size: int) -> int:
+    if type(block_size) is not int or block_size < 1:
+        raise ValueError("block_size must be a positive integer")
+    return block_size
+
+
 class PrefixWriter(nn.Module):
     """One learned candidate per completed block, including the partial tail."""
 
-    def __init__(self, hidden, bottleneck, gdn, attn_pool=False, writer_gate: str = "hard"):
+    def __init__(self, hidden, bottleneck, gdn, attn_pool=False, writer_gate: str = "hard",
+                 block_size: int = BLOCK):
         super().__init__()
+        self.block_size = _validate_block_size(block_size)
         if writer_gate not in ("hard", "smooth"):
             raise ValueError("writer_gate must be hard or smooth")
         self.writer_gate = writer_gate
@@ -410,9 +418,9 @@ class PrefixWriter(nn.Module):
         h = blocks.float()
         normed = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + 1e-6)
         weights = self.pool_score(normed).squeeze(-1).softmax(-1)
-        if h.size(-2) != BLOCK:
-            # On a short tail, 1/n need not be exactly representable. Center
-            # the weighted sum so zero logits reproduce the FP32 mean exactly.
+        if h.size(-2) != self.block_size or self.block_size & (self.block_size - 1):
+            # On a tail or a non-power-of-two block, 1/n need not be exactly
+            # representable. Center the sum to recover the FP32 mean at zero.
             deviation = weights - 1 / h.size(-2)
             return blocks.mean(-2, dtype=torch.float32) + (deviation.unsqueeze(-1) * h).sum(-2)
         return (weights.unsqueeze(-1) * h).sum(-2)
@@ -538,7 +546,7 @@ class PrefixWriter(nn.Module):
         capture = G.is_cuda and keys.size(1) >= chunk and (not grad or weight.requires_grad)
         with torch.cuda.device(G.device) if capture else nullcontext():
             if capture and not torch.cuda.is_current_stream_capturing():
-                key = (torch.cuda.current_stream(), G.size(0), grad, trace, self.writer_gate,
+                key = (torch.cuda.current_stream(), G.size(0), grad, trace, self.writer_gate, self.block_size,
                        weight.shape, weight.dtype)
                 if key not in self._graphs:
                     sample = (*state, *(x[:, :chunk] for x in data))
@@ -572,8 +580,8 @@ class PrefixWriter(nn.Module):
         """Optionally report gates and post-write M at a zero-based block (default last)."""
         with torch.autocast(device_type=hidden.device.type, enabled=False):
             # Avoid padding the final partial candidate into a smaller magnitude.
-            full, tail = divmod(hidden.size(1), BLOCK)
-            pooled = self._pool(hidden[:, :full * BLOCK].unflatten(1, (full, BLOCK)))
+            full, tail = divmod(hidden.size(1), self.block_size)
+            pooled = self._pool(hidden[:, :full * self.block_size].unflatten(1, (full, self.block_size)))
             if tail:
                 last = self._pool(hidden[:, None, -tail:])
                 pooled = torch.cat((pooled, last), dim=1)
@@ -702,8 +710,9 @@ def _backbone_flops(config, seq_len, online_tokens):
 
 
 class _Adapters(nn.Module):
-    def __init__(self, config, arm, layers, writer_gate: str = "hard"):
+    def __init__(self, config, arm, layers, writer_gate: str = "hard", block_size: int = BLOCK):
         super().__init__()
+        self.block_size = _validate_block_size(block_size)
         self.reads = nn.ModuleDict()
         self.writer = None
         if arm not in ARM_NAMES:
@@ -715,7 +724,8 @@ class _Adapters(nn.Module):
             output = hidden
         if arm != "attuner_qlora":
             self.writer = PrefixWriter(hidden, bottleneck, arm == "gdn_residual",
-                                       attn_pool=arm == "remapkv_hybrid_attn", writer_gate=writer_gate)
+                                       attn_pool=arm == "remapkv_hybrid_attn", writer_gate=writer_gate,
+                                       block_size=self.block_size)
             rank = READ_RANK
         hybrid = arm in ("remapkv_hybrid", "remapkv_hybrid_attn")
         for i in layers:
@@ -727,7 +737,7 @@ class _Adapters(nn.Module):
         Count two FLOPs per MAC, including each use of a shared projection.
         Include the learned pooling projection once per real prefix token.
         Exclude elementwise work, reductions, mask construction and page ranking.
-        Both workloads contain whole writer blocks. No prefix LM head is run.
+        A partial tail costs one transition. No prefix LM head is run.
         """
         n = sum(p.numel() for p in self.parameters() if p.requires_grad)
         online = 2 * sum(p.numel() for p in self.reads.parameters() if p.ndim == 2)
@@ -737,7 +747,7 @@ class _Adapters(nn.Module):
             block = 2 * sum(p.numel() for p in self.writer.parameters())
             if self.writer.pool_score is not None:
                 pool = 2 * self.writer.pool_score.weight.numel()
-                block += (BLOCK - 1) * pool  # one application already counted
+                block -= pool  # charge this projection per token, not per transition
             block += 4 * WIDTH**2  # prediction and rank-one state update
             if self.writer.gdn:
                 shared = sum(p.numel() for p in self.writer.kv_mix.parameters())
@@ -746,12 +756,17 @@ class _Adapters(nn.Module):
                 # Charge a Gram update, two triangular solves and Cholesky per
                 # block independent of factor reuse or Sherman-Morrison updates.
                 block += 4 * WIDTH**2 + sum((WIDTH - j) * (2 * j + 1) for j in range(WIDTH))
-        totals = {str(s): (s // BLOCK) * block + online_tokens * online for s in LENGTHS}
+        recurrent = {
+            str(s): ((s + self.block_size - 1) // self.block_size) * block + online_tokens * online
+            for s in LENGTHS
+        }
+        totals = {str(s): recurrent[str(s)] + s * pool for s in LENGTHS}
         return dict(
             trainable_params=n, online_adapter_flops_per_token=online,
-            prefix_write_flops_per_token=block / BLOCK, prefix_flops_per_block=block,
+            prefix_write_flops_per_token=block / self.block_size + pool,
+            prefix_flops_per_block=block + self.block_size * pool,
             pool_score_flops_per_token=pool,
-            recurrent_request_adapter_flops={str(s): totals[str(s)] - s * pool for s in LENGTHS},
+            recurrent_request_adapter_flops=recurrent,
             static_zero_prefix_write_flops=self.writer is None and bool(self.reads),
             online_tokens=online_tokens, total_request_adapter_flops=totals,
             total_request_flops_with_backbone={
@@ -760,10 +775,12 @@ class _Adapters(nn.Module):
         )
 
 
-def adapter_resource_profile(config, arm, adapted_layers=DEFAULT_LAYERS, *, online_tokens=32):
+def adapter_resource_profile(config, arm, adapted_layers=DEFAULT_LAYERS, block_size: int = BLOCK, *,
+                             online_tokens=32):
     """Count the actual modules without allocating backbone weights or consuming RNG."""
     with torch.device("meta"):
-        return _Adapters(config, arm, _resolve_layers(config, adapted_layers)).profile(config, online_tokens)
+        adapters = _Adapters(config, arm, _resolve_layers(config, adapted_layers), block_size=block_size)
+        return adapters.profile(config, online_tokens)
 
 
 class _SuffixBias(CausalBias):
@@ -789,8 +806,9 @@ class RopeAdapter(nn.Module):
 
     def __init__(self, backbone, arm, *, writer_layer=None, adapted_layers=DEFAULT_LAYERS,
                  page_size=64, top_k=4, local_window=512, verify=False, gradient_checkpointing=False,
-                 dense_reference=False, writer_gate: str = "hard"):
+                 dense_reference=False, writer_gate: str = "hard", block_size: int = BLOCK):
         super().__init__()
+        self.block_size = _validate_block_size(block_size)
         depth = len(backbone.model.layers)
         if writer_layer is None:
             writer_layer = min(12, depth // 2)
@@ -809,7 +827,7 @@ class RopeAdapter(nn.Module):
         self.sparse = arm != "dense_frozen" and not dense_reference
         if arm == "oracle_evidence" and not self.sparse:
             raise ValueError("oracle pages require the sparse reader")
-        self.adapters = _Adapters(backbone.config, arm, self.adapted_layers, writer_gate).to(
+        self.adapters = _Adapters(backbone.config, arm, self.adapted_layers, writer_gate, self.block_size).to(
             device=backbone.model.embed_tokens.weight.device, dtype=torch.float32,
         )
 

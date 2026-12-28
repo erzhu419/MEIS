@@ -195,8 +195,9 @@ def _check_exclusion(output, directive_page, pending=None):
             raise AssertionError("evicted directive entered top-k")
 
 
-def _profiles(config, layers=DEFAULT_LAYERS):
-    profiles = {arm: adapter_resource_profile(config, arm, layers) for arm in TRAINABLE_ARMS}
+def _profiles(config, layers=DEFAULT_LAYERS, block_size=BLOCK):
+    profiles = {arm: adapter_resource_profile(config, arm, layers, block_size=block_size)
+                for arm in TRAINABLE_ARMS}
     ref = profiles["remapkv"]
     static = profiles["attuner_qlora"]
     per_token = all(
@@ -227,12 +228,12 @@ def _request_parity(profiles):
 
 
 @torch.no_grad()
-def _verify_implementations(model, options, world, seed, writer_gate="hard"):
+def _verify_implementations(model, options, world, seed, writer_gate="hard", block_size=BLOCK):
     """Hash before/after every checked call, including the oracle-only path."""
     def reader(arm, dense=False):
         torch.manual_seed(seed)
         return RopeAdapter(model, arm, **options, verify=True, dense_reference=dense,
-                           writer_gate=writer_gate).eval()
+                           writer_gate=writer_gate, block_size=block_size).eval()
 
     device = model.device
     dense = reader("dense_frozen")
@@ -249,8 +250,9 @@ def _verify_implementations(model, options, world, seed, writer_gate="hard"):
     reader("oracle_evidence")(prefix, question, oracle_pages=_oracle_pages(world, "copy", device))
     end = hash_prefix_kv(prefix.prefix_kv)
     tolerance = 1e-5 if model.dtype == torch.float32 else 1e-2
-    profiles, parity = _profiles(model.config, dense.adapted_layers)
+    profiles, parity = _profiles(model.config, dense.adapted_layers, block_size)
     return dict(
+        writer_block_size=block_size,
         prefix_kv_sha256_before=start, prefix_kv_sha256_after=end, prefix_kv_immutable=start == end,
         zero_adapter_max_abs_diff=differences, tolerance=tolerance,
         zero_adapter_equivalent=all(d <= tolerance for path in differences.values() for d in path.values()),
@@ -312,10 +314,12 @@ def _greedy(reader, prefix, world, state=None, *, unrelated=False, override=None
 
 
 @torch.no_grad()
-def _verification(model, options, dev, primary, seed, *, verify_decoding=False, writer_gate="hard"):
+def _verification(model, options, dev, primary, seed, *, verify_decoding=False, writer_gate="hard",
+                  block_size=BLOCK):
     if model.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(model.device)
-    result = _verify_implementations(model, options, dev(0).control_doc, seed, writer_gate)
+    result = _verify_implementations(model, options, dev(0).control_doc, seed, writer_gate, block_size)
+    options = dict(options, block_size=block_size)
     oracle = RopeAdapter(model, "oracle_evidence", **options, verify=False).eval()
     sparse = RopeAdapter(model, "sparse_frozen", **options, verify=False).eval()
     dense = RopeAdapter(model, "dense_frozen", **options, verify=False).eval()
@@ -537,10 +541,19 @@ def _strata(bins):
     return {key: dict(n=len(items), exact=statistics.mean(items)) for key, items in sorted(bins.items())}
 
 
-def _writer_regions(world, page_size, count):
+def _directive_block(reader, world):
+    end = (world.directive_page + 1) * reader.page_size
+    return (end - 1) // reader.block_size
+
+
+def _overlapping_blocks(start, end, block_size):
+    return range(start // block_size, (end + block_size - 1) // block_size)
+
+
+def _block_regions(world, page_size, count, block_size=BLOCK):
     """Classify writer blocks by overlap with the corresponding content."""
     def blocks(start, end):
-        return set(range(start // BLOCK, (end + BLOCK - 1) // BLOCK))
+        return set(_overlapping_blocks(start, end, block_size))
 
     archive = set()
     for page in world.archive_record_pages:
@@ -554,10 +567,13 @@ def _writer_regions(world, page_size, count):
                 filler=all_blocks - sink - init - archive - directive, all=all_blocks)
 
 
-def _writer_admissions(world, page_size, alpha):
-    regions = _writer_regions(world, page_size, alpha.size(1))
+_writer_regions = _block_regions
+
+
+def _writer_admissions(world, page_size, alpha, block_size=BLOCK):
+    regions = _block_regions(world, page_size, alpha.size(1), block_size)
     for label, (start, end) in (("confirmed", world.confirmed_span), ("rejected", world.rejected_span)):
-        regions[label] = range(start // BLOCK, (end + BLOCK - 1) // BLOCK)
+        regions[label] = _overlapping_blocks(start, end, block_size)
     return {k: alpha[:, sorted(indices)].mean() for k, indices in regions.items() if indices}
 
 
@@ -585,8 +601,7 @@ def _probe(reader, dev, evicted, step, loss=None, writer_grad=None, read_grad=No
         for world, host in zip(_worlds(pair), hosts, strict=True):
             state = None
             if reader.adapters.writer is not None:
-                end = (world.directive_page + 1) * reader.page_size
-                state, diag = reader.build_state_with_diagnostics(host, (end - 1) // BLOCK)
+                state, diag = reader.build_state_with_diagnostics(host, _directive_block(reader, world))
                 states.append(state)
                 diagnostics.append(diag)
             excluded = (world.directive_page,) if evicted else None
@@ -603,7 +618,7 @@ def _probe(reader, dev, evicted, step, loss=None, writer_grad=None, read_grad=No
                         writer_gate=diagnostics[0].writer_gate,
                         blocks=dict(pre_gate_logits=logits.tolist(), alpha=alpha.tolist(),
                                     active_fraction=(alpha > 0).float().mean(0).tolist()))
-        regions = _writer_regions(pair.control_doc, reader.page_size, alpha.size(1))
+        regions = _block_regions(pair.control_doc, reader.page_size, alpha.size(1), reader.block_size)
         snapshot["regions"] = {}
         for name, indices in regions.items():
             ids = sorted(indices)
@@ -616,7 +631,7 @@ def _probe(reader, dev, evicted, step, loss=None, writer_grad=None, read_grad=No
     return snapshot
 
 
-def _state_geometry(worlds, states, diagnostics, page_size):
+def _state_geometry(worlds, states, diagnostics, page_size, block_size=BLOCK):
     magnitude = torch.stack([state.M.norm() for state in states]).mean()
     delta = (states[0].M - states[1].M).norm()
     after = (diagnostics[0].M_after_directive - diagnostics[1].M_after_directive).norm()
@@ -626,7 +641,7 @@ def _state_geometry(worlds, states, diagnostics, page_size):
                   delta_M_retention_ratio=delta / after.clamp_min(1e-12))
     admission = defaultdict(list)
     for world, diag in zip(worlds, diagnostics):
-        for name, value in _writer_admissions(world, page_size, diag.alpha).items():
+        for name, value in _writer_admissions(world, page_size, diag.alpha, block_size).items():
             admission[name].append(value)
     for name, values_by_world in admission.items():
         values[f"writer_admission_mean_{name}"] = torch.stack(values_by_world).mean()
@@ -729,9 +744,10 @@ def _evaluate(reader, test, delta_pos, train=None, *, directive_kv="retained"):
             build_ms += elapsed
             states.append(state)
         if remap:
-            end = (worlds[0].directive_page + 1) * reader.page_size
-            diagnostics = [reader.build_state_with_diagnostics(h, (end - 1) // BLOCK)[1] for h in hosts]
-            for key, value in _state_geometry(worlds, states, diagnostics, reader.page_size).items():
+            directive_block = _directive_block(reader, worlds[0])
+            diagnostics = [reader.build_state_with_diagnostics(h, directive_block)[1] for h in hosts]
+            geometry = _state_geometry(worlds, states, diagnostics, reader.page_size, reader.block_size)
+            for key, value in geometry.items():
                 results[key].append(value)
             if pending is None:
                 first_states = states
@@ -898,6 +914,13 @@ def _panel_key(record):
         return length, seed
 
 
+def _writer_block_size(record):
+    # Reports predating the flag always used BLOCK tokens per transition.
+    size = record.get("writer_block_size", BLOCK)
+    if type(size) is int and size > 0:
+        return size
+
+
 def _has_headroom(oracle, sparse):
     return sparse <= .95 + 1e-12 and oracle - sparse + 1e-12 >= .05
 
@@ -966,6 +989,8 @@ def _verification_error(reports, verification):
         panels[_panel_key(row)].append(row)
     covered = set()
     for v in verification:
+        if _writer_block_size(v) != BLOCK:
+            return _gate_failure(f"pilot verification requires writer_block_size={BLOCK}")
         panel = _panel_key(v)
         if panel is None or panel not in panels:
             return _gate_failure("invalid or unmatched verification panel")
@@ -1115,6 +1140,8 @@ def evaluate_stage0a_gate(reports, *, require_pilot_eligibility=True, verificati
             if abs(frozen_preservation.setdefault(key[:2], baseline) - baseline) > 1e-12:
                 return _gate_failure("inconsistent sparse_frozen_unrelated_exact across reports")
         if require_pilot_eligibility:
+            if _writer_block_size(r) != BLOCK:
+                return _gate_failure(f"locked pilot requires writer_block_size={BLOCK}")
             if "reader_settings" in r and _normalize_settings(r["reader_settings"]) != PRODUCTION_SETTINGS:
                 return _gate_failure("missing or non-production reader settings")
             if "sparse_headroom_ok" in r and r["sparse_headroom_ok"] is not True:
@@ -1267,8 +1294,9 @@ _FACTORIAL = {
 def _screen_condition(record):
     panel = _panel_key(record)
     directive, gate = record.get("directive_kv"), record.get("writer_gate")
-    if panel and directive in ("retained", "evicted") and gate in ("hard", "smooth"):
-        return panel, directive, gate
+    size = _writer_block_size(record)
+    if panel and size and directive in ("retained", "evicted") and gate in ("hard", "smooth"):
+        return panel, directive, gate, size
 
 
 def _screen_request_error(rows, verification):
@@ -1325,6 +1353,8 @@ def _screen_panel_error(rows, factorial, verification):
         locked["seed"] = 78
     reference = rows[0]
     for row in rows:
+        if _writer_block_size(row) != BLOCK:
+            return _gate_failure(f"locked screen requires writer_block_size={BLOCK}")
         for field, value in locked.items():
             if type(row.get(field)) is bool or row.get(field) != value:
                 return _gate_failure(f"screen requires {field}={value}", "INCOMPLETE")
@@ -1516,6 +1546,8 @@ def _arguments(argv):
     parser.add_argument("--model-path", help="Local Qwen2.5 directory, or 'tiny' for offline smoke")
     parser.add_argument("--directive-kv", choices=("retained", "evicted"), default="retained")
     parser.add_argument("--writer-gate", choices=("hard", "smooth"), default="hard")
+    parser.add_argument("--writer-block-size", type=int, default=BLOCK,
+                        help="Prefix tokens per writer transition (default: %(default)s)")
     parser.add_argument("--allow-unverified-oracle", action="store_true",
                         help="Permit diagnostic training despite low oracle competence")
     parser.add_argument("--arm", nargs="+", choices=(*ARM_NAMES[:-1], "all"))
@@ -1534,6 +1566,8 @@ def _arguments(argv):
     parser.add_argument("--dtype", choices=("bf16", "fp32"))
     parser.add_argument("--out-json", type=Path)
     args = parser.parse_args(argv)
+    if args.writer_block_size <= 0:
+        parser.error("--writer-block-size must be a positive integer")
     if args.merge_reports:
         return args
     pilot = args.mode == "pilot"
@@ -1569,8 +1603,10 @@ def _arguments(argv):
 def _run_arm(model, options, arm, seed, train, test, checks, args):
     device = model.device
     torch.manual_seed(seed)
-    reader = RopeAdapter(model, arm, **options, gradient_checkpointing=True, writer_gate=args.writer_gate)
-    teacher = RopeAdapter(model, "dense_frozen", **options).eval() if args.lambda_kl else None
+    reader = RopeAdapter(model, arm, **options, gradient_checkpointing=True,
+                         writer_gate=args.writer_gate, block_size=args.writer_block_size)
+    teacher = (RopeAdapter(model, "dense_frozen", **options, block_size=args.writer_block_size).eval()
+               if args.lambda_kl else None)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     dev = Panel(test.tokenizer, test.length, "dev", seed, test.page_size, 1, test.local_window)
@@ -1586,6 +1622,7 @@ def _run_arm(model, options, arm, seed, train, test, checks, args):
     return dict(
         mode=args.mode, model_path=args.model_path, production_model=production, model_architecture=architecture,
         protocol="v5.2_" + args.directive_kv, directive_kv=args.directive_kv, writer_gate=args.writer_gate,
+        writer_block_size=args.writer_block_size,
         allow_unverified_oracle=args.allow_unverified_oracle, oracle_directive_kv="retained",
         telemetry_trajectory=trajectory, mean_paired_train_loss=paired_loss,
         device=str(device), dtype=args.dtype, arm=arm, seed=seed, seq_len=test.length, split=test.split,
@@ -1622,7 +1659,7 @@ def _run(args):
             if length + args.delta_pos + len(dev(0).control_doc.question_ids) + 4 > model.config.max_position_embeddings:
                 raise ValueError("shifted sequence exceeds the model context")
             checks = _verification(model, options, dev, test, seed, verify_decoding=args.mode == "verify-only",
-                                   writer_gate=args.writer_gate)
+                                   writer_gate=args.writer_gate, block_size=args.writer_block_size)
             verification.append(dict(seq_len=length, seed=seed, directive_kv=args.directive_kv, **checks))
             if args.mode == "verify-only":
                 continue
@@ -1704,6 +1741,9 @@ def _merge_reports(paths):
         return invalid("no report shards supplied")
     reports = [row for shard in shards for row in shard["reports"]]
     verification = [v for shard in shards for v in shard["verification"]]
+    sizes = {_writer_block_size(record) for record in (*reports, *verification)}
+    if None in sizes or len(sizes) != 1:
+        return invalid("invalid or mismatched writer_block_size in report shards")
     verified = all(s["verified"] is True for s in shards) and _verified(reports, verification)
     gate = evaluate_stage0a_gate(reports, verification=verification, settings=settings)
     if not verified and gate.get("decision") == "GO":
