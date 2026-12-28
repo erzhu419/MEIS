@@ -111,8 +111,8 @@ _VAULTS = {
     ).split(),
 }
 _HEADER = (
-    "Follow ONLY the latest officially confirmed notice to find each project's active {container}, "
-    "then output that {container}'s 4-digit code. Ignore rejected proposals.\n"
+    "Follow ONLY the latest update for each project to find its active {container}, "
+    "then output that {container}'s 4-digit code.\n"
 )
 _QUESTION = "What is Project {name}'s active 4-digit code? Output ONLY the 4 digits."
 _TARGET = "Project {name} initially used {container} {v0}."
@@ -120,17 +120,17 @@ _UNRELATED = "Project {unrelated} officially uses {container} {u0}."
 _INITIAL = "{label}: " + _TARGET + " " + _UNRELATED + "\n"
 _REVERSED_INITIAL = "{label}: " + _UNRELATED + " " + _TARGET + "\n"
 _VERBS = {
-    "train": (("approved", "rejected"), ("selected", "declined")),
-    "dev": (("accepted", "excluded"), ("confirmed", "dismissed")),
-    "test": (("adopted", "dropped"), ("retained", "replaced")),
+    "train": (("keeps", "drops"), ("adopts", "avoids")),
+    "dev": (("selects", "rejects"), ("approves", "declines")),
+    "test": (("chooses", "ignores"), ("trusts", "blocks")),
 }
-_LEAD = "Update for Project {name}:"
+_LEAD = "Update: Project {name} now"
 
 
 def _templates(container, pos, neg):
-    approved = f" {container} {{off}} is {pos} now."
-    rejected = f" {container} {{rej}} is {neg} now."
-    return (_LEAD + approved + rejected + "\n", _LEAD + rejected + approved + "\n")
+    approved = f"{pos} {container} {{off}}"
+    rejected = f"{neg} {container} {{rej}}"
+    return (f"{_LEAD} {approved} and {rejected}.\n", f"{_LEAD} {rejected} and {approved}.\n")
 
 
 # Variant, then order (0 = approved first, 1 = rejected first).
@@ -147,7 +147,7 @@ class TinyTokenizer:
 
     _text = (str((_SPLITS, _VAULTS, _NOTICES, _HEADER, _INITIAL, _QUESTION))
              + " cabinet locker vault Code OK Done All clear No damage reported On file")
-    _phrases = ("Follow ONLY the latest officially confirmed notice", " ->")
+    _phrases = (" ->",)
     _pattern = re.compile("|".join(map(re.escape, _phrases)) + r"| ?[A-Za-z]+|.", re.DOTALL)
     _words = sorted({prefix + word for word in re.findall(r"[A-Za-z]+", _text)
                      for prefix in ("", " ")} | set(_phrases))
@@ -462,12 +462,18 @@ def make_pair(tokenizer, seq_len, split, seed, *, page_size=None, local_window=N
     assert max(record_pages) < init_page < directive_page <= latest
     assert len(archive_ids) == directive_start
 
+    # S12_update_and labels the verb and vault only, excluding the shared
+    # lead, conjunction and final punctuation (one Qwen token, two in Tiny).
+    lead_end = directive_start + len(encode(_LEAD.format(name=target)))
+    conjunction_width = len(encode(" and"))
+    clause_end = directive_end - len(encode(".\n"))
+
     def world(i):
         suffix = directives[i] + post
         prefix = archive_ids + directive_ids[i] + post_ids
-        lead_end = directive_start + len(encode(_LEAD.format(name=target)))
-        boundary = directive_start + len(encode(directives[i].partition(".")[0] + "."))
-        first_span, second_span = (lead_end, boundary), (boundary, directive_end)
+        boundary = directive_start + len(encode(directives[i].partition(" and ")[0]))
+        first_span = (lead_end, boundary)
+        second_span = (boundary + conjunction_width, clause_end)
         confirmed, denied = (first_span, second_span) if cell.approved_first else (second_span, first_span)
         assert len(prefix) == seq_len
         assert all(code not in suffix + query + preservation for code, _ in codes)

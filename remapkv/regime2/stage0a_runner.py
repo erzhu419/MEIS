@@ -6,7 +6,7 @@ offline fixture. A pilot defaults to seeds 31-33, both lengths, 1,500 updates
 at effective batch four, and 1,024 test pairs. Use --arm, --seed, --seq-len
 and --out-json for individual shards, then --merge-reports with their paths.
 
-For the v5.2 screen run --smoke --arm remapkv_hybrid --seed 78 --seq-len
+For the v5.2.1 screen run --smoke --arm remapkv_hybrid --seed 78 --seq-len
 4096 --steps 250 --batch-size 4 --eval-pairs 64 --lr .001 --model-path PATH
 with each combination of --directive-kv retained/evicted and --writer-gate
 hard/smooth. Use --arm remapkv_hybrid attuner_qlora in one evicted run
@@ -120,7 +120,6 @@ FROZEN_METRICS = ("sparse_frozen_both_worlds_exact", "dense_frozen_both_worlds_e
 # Exact free generation from a large random codebook. Allow 1 percentage
 # point above the effectively zero floor, applied to individual answers.
 REMOVAL_LIMIT = 0.01
-PAIRED_LOSS_FLOOR = .129965
 EVICTED_INVARIANTS = ("evicted_kv_identical_across_worlds", "evicted_directive_page_excluded",
                       "evicted_writer_redacted_no_answer_codes", "evicted_common_future_identical")
 
@@ -421,6 +420,11 @@ def _grad_norm(module):
     return torch.stack(norms).norm().item() if norms else 0.
 
 
+def _paired_loss_floor(preserve_weight):
+    # One unpredictable digit in four. Allow 1e-6 for FP32 rounding.
+    return (1 - preserve_weight) * math.log(2) / 4 - 1e-6
+
+
 def _train(reader, teacher, train, args, dev=None):
     """Accumulate one world at a time. Consecutive examples form a balanced pair."""
     if reader.arm not in TRAINABLE_ARMS:
@@ -467,7 +471,7 @@ def _train(reader, teacher, train, args, dev=None):
             paired_losses.append(loss.item())
             # At the locked 75/25 mixture the first differing digit alone
             # contributes at least 0.75 * log(2) / 4, even before routing.
-            if paired_losses[-1] < (1 - args.preserve_weight) * math.log(2) / 4 - 1e-4:
+            if not _in_range(paired_losses[-1], _paired_loss_floor(args.preserve_weight), math.inf):
                 raise AssertionError("evicted C0 paired loss below the state-blind floor")
         log = dev is not None and step in log_steps
         if log:
@@ -796,9 +800,15 @@ def _evaluate(reader, test, delta_pos, train=None, *, directive_kv="retained"):
                              fixed_state=fixed)
             check = audit(altered, index)
             exact = []
+            state_blind = evicted and reader.arm == "attuner_qlora"
             for side, (world, host) in enumerate(zip(_worlds(current), altered, strict=True)):
                 state = states[side] if fixed else reader.build_state(host)
                 prediction = _greedy(reader, host, world, state, excluded_pages=excluded)
+                if state_blind:
+                    if not side:
+                        control_prediction = prediction
+                    elif prediction != control_prediction:
+                        raise AssertionError("C0 distinguished evicted worlds during intervention")
                 exact.append(prediction == world.answer_ids)
                 if shifted:
                     results["position_prediction_change_rate"].append(prediction != predictions[side])
@@ -815,7 +825,10 @@ def _evaluate(reader, test, delta_pos, train=None, *, directive_kv="retained"):
                 redacted = bench.redact_archive_payloads_for_writer(pair, test.tokenizer)
                 fresh = bench.rebind_archive_payloads(pair, test.tokenizer, f"fresh/{test.seed}/{test.length}/{index}")
                 results["fixed_state_archive_redacted_exact"].extend(intervention(redacted, fixed=True))
-                results["fresh_payload_rebinding_exact"].append(all(intervention(fresh, fixed=True)))
+                rebound = all(intervention(fresh, fixed=True))
+                if reader.arm == "attuner_qlora" and rebound:
+                    raise AssertionError("state-blind C0 solved a fresh evicted pair")
+                results["fresh_payload_rebinding_exact"].append(rebound)
         results["shifted_both_worlds_exact"].append(all(intervention(pair, shifted=True)))
     if remap:
         cross_donor(pending, first_states)
@@ -940,6 +953,7 @@ def _verified(reports, verification):
     # apply, independently of eligibility for a full pilot decision.
     return (bool(verification)
             and all(v.get("passed") is True and not _verification_evidence_error(v) for v in verification)
+            and not _screen_request_error([r for r in reports if r.get("mode") == "smoke"], verification)
             and all(not _prefix_check_error(r) for r in reports))
 
 
@@ -1250,7 +1264,60 @@ _FACTORIAL = {
 }
 
 
-def _screen_panel_error(rows, factorial):
+def _screen_condition(record):
+    panel = _panel_key(record)
+    directive, gate = record.get("directive_kv"), record.get("writer_gate")
+    if panel and directive in ("retained", "evicted") and gate in ("hard", "smooth"):
+        return panel, directive, gate
+
+
+def _screen_request_error(rows, verification):
+    """Require independent certification for each arm on its own panel and condition."""
+    if not rows:
+        return None
+    if not isinstance(verification, (list, tuple)) or not verification:
+        return _gate_failure("missing screen verification records")
+    records = defaultdict(list)
+    for record in verification:
+        if not isinstance(record, dict) or (condition := _screen_condition(record)) is None:
+            return _gate_failure("invalid screen verification condition")
+        records[condition].append(record)
+    for row in rows:
+        arm = row.get("arm")
+        if not _request_certified(arm, row.get("request_parity_by_arm")):
+            return _gate_failure(f"failed or missing screen request FLOP parity for {arm}")
+        matches = records.get(_screen_condition(row))
+        if not matches or not all(_request_certified(arm, v.get("request_parity_by_arm")) for v in matches):
+            return _gate_failure(f"failed or missing verification request FLOP parity for {arm}")
+
+
+# Most accuracies have one observation per pair, including single-side
+# marginals. These metrics instead pool individual answers from both worlds.
+_WORLD_RATES = {
+    "evidence_removed_exact", "fixed_state_archive_redacted_exact", "stripped_exact",
+    "unrelated_composition_oracle_exact", "sparse_frozen_unrelated_exact", "dense_frozen_unrelated_exact",
+    "paired_swap_pred_flip_rate", "paired_swap_donor_redirect_rate", "paired_swap_pred_exchange_rate",
+    "position_prediction_change_rate",
+}
+
+
+def _factorial_count_error(record):
+    for key, rate in record.items():
+        if key in _WORLD_RATES:
+            total = 128
+        elif key.endswith("_exact") or key == "stale_answer_rate":
+            total = 64
+        else:
+            continue
+        if not _in_range(rate) or abs(rate * total - round(rate * total)) > 1e-9:
+            return _gate_failure(f"{key} must represent an integer count out of {total}")
+    if record.get("paired_swap_pred_exchange_rate") == 1:
+        flips = record.get("paired_swap_pred_flips")
+        if type(flips) is not int or flips % 2:
+            return _gate_failure("perfect exchange requires an even paired_swap_pred_flips count")
+
+
+def _screen_panel_error(rows, factorial, verification):
     locked = dict(mode="smoke", split="dev", oracle_eval_split="dev", oracle_directive_kv="retained",
                   seq_len=4096, eval_pairs=64, steps=250, batch_size=4, lr=.001,
                   preserve_weight=.25, lambda_kl=0., lambda_route=.5, route_margin=.25)
@@ -1272,8 +1339,8 @@ def _screen_panel_error(rows, factorial):
             return _gate_failure("missing or invalid writer gate")
         if row.get("zero_adapter_equivalent") is not True:
             return _gate_failure("missing zero-adapter equivalence")
-        if factorial and row.get("resource_parity") is not True:
-            return _gate_failure("failed or missing factorial resource parity")
+        if row.get("resource_parity") is not True:
+            return _gate_failure("failed or missing screen resource parity")
         error = _prefix_check_error(row) or _consistency_error(row, False)
         if error:
             return error
@@ -1284,14 +1351,25 @@ def _screen_panel_error(rows, factorial):
                     "evidence_removed_exact", ORACLE_METRICS[0], ORACLE_METRICS[2]):
             if not _in_range(row.get(key)):
                 return _gate_failure(f"missing or invalid screen {key}")
+        if factorial:
+            error = _factorial_count_error(row)
+            if error:
+                return error
         if row["directive_kv"] == "evicted":
             for key in EVICTED_INVARIANTS:
                 if row.get(key) is not True:
                     return _gate_failure(f"failed or missing {key}")
+            for key in ("fixed_state_archive_redacted_exact", "fresh_payload_rebinding_exact"):
+                if not _in_range(row.get(key)):
+                    return _gate_failure(f"missing or invalid evicted {key}")
             if row["arm"] == "attuner_qlora":
-                if row["both_worlds_exact"] or not _in_range(row.get("mean_paired_train_loss"),
-                                                            PAIRED_LOSS_FLOOR - 1e-4, math.inf):
-                    return _gate_failure("C0 violates evicted paired accuracy or loss floor")
+                if row["both_worlds_exact"] or row["fresh_payload_rebinding_exact"]:
+                    return _gate_failure("C0 must have zero original and rebound paired accuracy")
+                if row["fixed_state_archive_redacted_exact"] > 1 / 128:
+                    return _gate_failure("C0 fails fixed-state archive redaction")
+                floor = _paired_loss_floor(row["preserve_weight"])
+                if not _in_range(row.get("mean_paired_train_loss"), floor, math.inf):
+                    return _gate_failure("C0 violates evicted paired loss floor")
             else:
                 for key, expected in (("zero_both_worlds_exact", 0), ("mean_state_both_worlds_exact", 0),
                                       ("paired_swap_pred_exchange_rate", 1)):
@@ -1311,9 +1389,20 @@ def _screen_panel_error(rows, factorial):
                 flips = row.get("paired_swap_pred_flip_rate")
                 redirects = row.get("paired_swap_donor_redirect_rate")
                 full, swapped = row["both_worlds_exact"], row["shuffled_both_worlds_exact"]
+                if (row.get("paired_swap_pairs_lost") != round(full * 64)
+                        or row.get("paired_swap_pairs_gained") != round(swapped * 64)):
+                    return _gate_failure("evicted paired swap losses and gains must equal full and shuffled hits")
                 if (not _in_range(flips) or not _in_range(redirects)
                         or not full <= redirects <= flips or full + swapped > flips):
                     return _gate_failure("inconsistent evicted swap outcomes")
+    error = _screen_request_error(rows, verification)
+    if error:
+        return error
+    if factorial:
+        for record in verification:
+            error = _factorial_count_error(record)
+            if error:
+                return error
     if reference[ORACLE_METRICS[0]] < .85 or reference[ORACLE_METRICS[2]] < .60:
         return _gate_failure("insufficient accessible-directive oracle competence", "DIAGNOSTICALLY_INADEQUATE")
 
@@ -1324,7 +1413,7 @@ def _screen_result(checks, **details):
     return dict(decision=decision, verdict=decision, reasons=failed, checks=checks, **details)
 
 
-def evaluate_stage0a_screen_gate(reports):
+def evaluate_stage0a_screen_gate(reports, verification=None):
     """Turn-8 §6.3 retained 250-step screen against a matched static Q-LoRA."""
     rows = {}
     for row in reports:
@@ -1336,7 +1425,7 @@ def evaluate_stage0a_screen_gate(reports):
         rows[row["arm"]] = row
     if "attuner_qlora" not in rows or len(rows) < 2:
         return _gate_failure("need a retained candidate and retained C0", "INCOMPLETE")
-    error = _screen_panel_error(list(rows.values()), False)
+    error = _screen_panel_error(list(rows.values()), False, verification)
     if error:
         return error
     static = rows.pop("attuner_qlora")
@@ -1356,7 +1445,7 @@ def evaluate_stage0a_screen_gate(reports):
     return _screen_result(dict(any_candidate_passed=bool(passing)), candidates=candidates, passing=passing)
 
 
-def evaluate_evicted_feasibility_gate(reports):
+def evaluate_evicted_feasibility_gate(reports, verification=None):
     """Turn-9 §7.2 feasibility only, evaluated jointly on all five v5.2 cells."""
     cells = {}
     for row in reports:
@@ -1377,14 +1466,10 @@ def evaluate_evicted_feasibility_gate(reports):
     missing = sorted({"E0", "E1", "E2", "E3", "C0"} - cells.keys())
     if missing:
         return _gate_failure(f"missing factorial cells {', '.join(missing)}", "INCOMPLETE")
-    error = _screen_panel_error(list(cells.values()), True)
+    error = _screen_panel_error(list(cells.values()), True, verification)
     if error:
         return error
     e3 = cells["E3"]
-    for key in ("paired_swap_donor_redirect_rate", "fixed_state_archive_redacted_exact",
-                "fresh_payload_rebinding_exact"):
-        if not _in_range(e3.get(key)):
-            return _gate_failure(f"missing or invalid E3 {key}")
     full = e3["both_worlds_exact"]
     scores = {name: row["both_worlds_exact"] for name, row in cells.items()}
     return _screen_result(dict(
@@ -1404,7 +1489,8 @@ def _screen_gate(reports, verification, verified, settings):
     if not reports or not all(r.get("mode") == "smoke" for r in reports):
         return _gate_failure("requires development screen reports", "INCOMPLETE")
     evicted = any(r.get("directive_kv") == "evicted" for r in reports)
-    gate = evaluate_evicted_feasibility_gate(reports) if evicted else evaluate_stage0a_screen_gate(reports)
+    evaluate = evaluate_evicted_feasibility_gate if evicted else evaluate_stage0a_screen_gate
+    gate = evaluate(reports, verification=verification)
     if gate["decision"] in ("GO", "STOP"):
         if not verification or _normalize_settings(settings) != PRODUCTION_SETTINGS:
             return _gate_failure("missing screen verification or non-production settings")
@@ -1610,9 +1696,8 @@ def _merge_reports(paths):
         if None in panels or panels != {_panel_key(v) for v in shard["verification"]}:
             return invalid(f"invalid verification coverage in {path}")
         if any(r.get("mode") == "smoke" and "protocol" in r for r in shard["reports"]):
-            def conditions(records):
-                return {(_panel_key(r), str(r.get("directive_kv")), str(r.get("writer_gate"))) for r in records}
-            if conditions(shard["reports"]) != conditions(shard["verification"]):
+            conditions = {_screen_condition(row) for row in shard["reports"]}
+            if None in conditions or conditions != {_screen_condition(v) for v in shard["verification"]}:
                 return invalid(f"unmatched screen condition in {path}")
         shards.append(shard)
     if not shards:

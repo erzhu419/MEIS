@@ -1130,11 +1130,12 @@ def test_benchmark_counterfactual_content_and_exact_page_metadata(seq_len):
         assert world.gold_page != world.stale_page
         assert world.directive_start // page_size == (world.directive_end - 1) // page_size == world.directive_page
         notice = tokenizer.decode(world.prefix_ids[world.directive_start:world.directive_end])
-        assert notice == world.suffix.splitlines(keepends=True)[0] and len(notice.split()) == 14
+        assert notice == world.suffix.splitlines(keepends=True)[0] and len(notice.split()) == 11
         first, second = sorted((world.confirmed_span, world.rejected_span))
         lead = tokenizer.decode(world.prefix_ids[world.directive_start:first[0]])
-        assert lead == f"Update for Project {world.entity}:"
-        assert first[1] == second[0] and second[1] == world.directive_end
+        assert lead == f"Update: Project {world.entity} now"
+        assert tokenizer.decode(world.prefix_ids[first[1]:second[0]]) == " and"
+        assert tokenizer.decode(world.prefix_ids[second[1]:world.directive_end]) == ".\n"
         for candidates in (world.candidate_pages, world.unrelated_candidate_pages):
             assert len(set(candidates)) == 3 and candidates == tuple(sorted(candidates))
             assert set(candidates) <= set(world.archive_record_pages)
@@ -1165,8 +1166,8 @@ def test_chatml_generation_prompt_stops_before_payload(advertise_start):
     pair = bench.make_pair(tokenizer, 4096, "test", 17)
     for world in runner._worlds(pair):
         assert world.archive.startswith(
-            "<|im_start|>user\nFollow ONLY the latest officially confirmed notice to find each project's active vault, "
-            "then output that vault's 4-digit code. Ignore rejected proposals.\n"
+            "<|im_start|>user\nFollow ONLY the latest update for each project to find its active vault, "
+            "then output that vault's 4-digit code.\n"
         )
         for name, question, ids in ((world.entity, world.question, world.question_ids),
                                     (world.unrelated_entity, world.unrelated_question, world.unrelated_question_ids)):
@@ -1186,7 +1187,7 @@ def test_filler_bank_is_diverse_and_has_no_record_markers():
     assert short <= lines
     for line, ids in bank:
         assert line.isascii() and line.endswith("\n") and line.count("\n") == 1
-        assert not re.search(r"\d|Project|Code:|Cabinet|Locker|Vault|->|notice", line, flags=re.I)
+        assert not re.search(r"\d|Project|Code:|Cabinet|Locker|Vault|->|Update:", line, flags=re.I)
         assert tokenizer.decode(ids) == line
 
 
@@ -1208,8 +1209,8 @@ def test_every_record_is_wholly_remote_and_sink_is_header_and_filler(split, leng
     assert "Project " not in sink and "->" not in sink
     for world in runner._worlds(pair):
         tail = tokenizer.decode(world.prefix_ids[-window:])
-        assert not re.search(r"notice|official|rejected|Project|->|\d", tail, flags=re.I)
-        assert world.suffix.count("Update for Project ") == 1
+        assert not re.search(r"Update:|official|Project|->|\d", tail, flags=re.I)
+        assert world.suffix.count("Update: Project ") == 1
         assert max(world.archive_record_pages) < world.init_page < world.directive_page < (length - window) // page_size
         assert length - world.directive_end >= (1024 if length >= 4096 else window)
 
@@ -1319,10 +1320,27 @@ def _check_vault_tokens(tokenizer):
                 assert bench._encode(tokenizer, f"{noun} {name}") == (*bench._encode(tokenizer, noun), spaced)
 
 
+# Official Qwen2.5-1.5B-Instruct IDs in directive context (leading space).
+# Keep these available offline since TinyTokenizer assigns IDs alphabetically.
+_QWEN_VERB_IDS = {
+    "keeps": 13598, "drops": 21025, "adopts": 85957, "avoids": 54852,
+    "selects": 49143, "rejects": 59415, "approves": 93830, "declines": 56954,
+    "chooses": 39911, "ignores": 48278, "trusts": 65514, "blocks": 10010,
+}
+
+
 def test_single_token_vaults_and_directive_lengths():
     from pathlib import Path
 
-    tokenizers = [bench.TinyTokenizer()]
+    verbs = [verb for pairs in bench._VERBS.values() for pair in pairs for verb in pair]
+    assert len(verbs) == len(set(verbs)) == 12 and set(verbs) == set(_QWEN_VERB_IDS)
+    tiny = bench.TinyTokenizer()
+    for split, variants in bench._NOTICES.items():
+        header = bench._HEADER.format(container=bench._SPLITS[split][1].lower())
+        for text in (header, *(template for variant in variants for template in variant)):
+            for word in re.findall(r"[A-Za-z]+", text):
+                assert len(tiny.encode(word)) == len(tiny.encode(" " + word)) == 1
+    tokenizers = [tiny]
     if (Path(runner.MODEL_PATH) / "tokenizer.json").is_file():
         tokenizers.append(runner.AutoTokenizer.from_pretrained(runner.MODEL_PATH, local_files_only=True))
     for tokenizer in tokenizers:
@@ -1342,29 +1360,35 @@ def _directive_lengths(tokenizer, split):
     names, container, _ = bench._SPLITS[split]
     vaults = bench._VAULTS[split]
     verbs = {
-        "train": (("approved", "rejected"), ("selected", "declined")),
-        "dev": (("accepted", "excluded"), ("confirmed", "dismissed")),
-        "test": (("adopted", "dropped"), ("retained", "replaced")),
+        "train": (("keeps", "drops"), ("adopts", "avoids")),
+        "dev": (("selects", "rejects"), ("approves", "declines")),
+        "test": (("chooses", "ignores"), ("trusts", "blocks")),
     }
+    assert bench._VERBS[split] == verbs[split]
     for pair in verbs[split]:
-        assert all(len(bench._encode(tokenizer, " " + verb)) == 1 for verb in pair)
+        for verb in pair:
+            token, = bench._encode(tokenizer, " " + verb)
+            if not isinstance(tokenizer, bench.TinyTokenizer):
+                assert token == _QWEN_VERB_IDS[verb]
     widths = set()
     for name, i in product(names.split(), range(len(vaults))):
         off, rej = vaults[i], vaults[i - 1]
         for variant, (pos, neg) in zip(bench._NOTICES[split], verbs[split], strict=True):
-            clauses = (f"{container} {off} is {pos} now.", f"{container} {rej} is {neg} now.")
+            clauses = (f"{pos} {container} {off}", f"{neg} {container} {rej}")
             for order, template in enumerate(variant):
                 text = template.format(name=name, off=off, rej=rej)
-                assert text == f"Update for Project {name}: {clauses[order]} {clauses[1-order]}\n"
-                assert len(text.split()) == 14
+                assert text == f"Update: Project {name} now {clauses[order]} and {clauses[1-order]}.\n"
+                assert len(text.split()) == 11
                 widths.add(len(bench._encode(tokenizer, text)))
-    assert widths == ({18} if isinstance(tokenizer, bench.TinyTokenizer) else {17})
+    assert widths == ({14} if isinstance(tokenizer, bench.TinyTokenizer) else {13})
 
 
 @pytest.mark.parametrize("split", ["train", "dev", "test"])
-def test_equal_verb_lengths_and_shorter_clause_at_chance(split):
-    for pos, neg in bench._VERBS[split]:
-        assert len(pos) == len(neg)
+def test_equal_verb_lengths_and_lexical_order_at_chance(split):
+    verbs = bench._VERBS[split]
+    assert all(len(pos) == len(neg) for pos, neg in verbs)
+    assert sum(pos < neg for pos, neg in verbs) == 1
+    assert sum(_QWEN_VERB_IDS[pos] < _QWEN_VERB_IDS[neg] for pos, neg in verbs) == 1
     tokenizer = bench.TinyTokenizer()
     mention = re.compile(rf"\b{bench._SPLITS[split][1]} [A-Za-z]+\b")
     hits = Counter()
@@ -1375,10 +1399,12 @@ def test_equal_verb_lengths_and_shorter_clause_at_chance(split):
             # Mask vault names only. Count characters with the actual verbs intact.
             anonymous, count = mention.subn("{V}", notice)
             assert count == 2
-            first, second = anonymous.split(": ")[1].removesuffix(".\n").split(". ")
-            pick_first = len(first) <= len(second)
-            hits[index // 32, side] += pick_first == (world.confirmed_span < world.rejected_span)
-    assert hits == {(block, side): 16 for block, side in product(range(2), repeat=2)}
+            first, second = anonymous.split(" now ")[1].removesuffix(".\n").split(" and ")
+            a, b = first.split()[0], second.split()[0]
+            for rule, pick_first in (("shorter", len(first) <= len(second)), ("alphabetical", a < b),
+                                     ("token_id", _QWEN_VERB_IDS[a] < _QWEN_VERB_IDS[b])):
+                hits[index // 32, side, rule] += pick_first == (world.confirmed_span < world.rejected_span)
+    assert len(hits) == 2 * 2 * 3 and set(hits.values()) == {16}
 
 
 @pytest.mark.parametrize("split", ["train", "dev", "test"])
@@ -1438,15 +1464,15 @@ def _shortcut_hits(tokenizer, split, length):
         for side, (world, off, rej) in enumerate(zip((a, b), gold, rejected)):
             assert length - world.directive_end >= 1024
             assert "\n\n" not in world.archive + world.suffix
-            assert not re.search(r"notice|Project|->|\d", tokenizer.decode(world.prefix_ids[-512:]))
+            assert not re.search(r"Update:|Project|->|\d", tokenizer.decode(world.prefix_ids[-512:]))
             notice = tokenizer.decode(world.prefix_ids[world.directive_start:world.directive_end])
             template = bench._NOTICES[split][cell.update_idx][1 - cell.approved_first]
             assert notice == template.format(name=world.entity, off=off, rej=rej)
             confirmed = tokenizer.decode(world.prefix_ids[slice(*world.confirmed_span)])
             denied = tokenizer.decode(world.prefix_ids[slice(*world.rejected_span)])
             pos, neg = bench._VERBS[split][cell.update_idx]
-            assert confirmed.strip() == f"{container} {off} is {pos} now."
-            assert denied.strip() == f"{container} {rej} is {neg} now."
+            assert confirmed == f" {pos} {container} {off}"
+            assert denied == f" {neg} {container} {rej}"
             assert (world.confirmed_span < world.rejected_span) == cell.approved_first
             directive = pointers(world.suffix)
             assert directive == ([off, rej] if cell.approved_first else [rej, off])
@@ -1461,17 +1487,19 @@ def _shortcut_hits(tokenizer, split, length):
             features = ("Update", "for", "Project", "is", "now", "and", "active", "valid",
                         "{V1}", "{V2}", ":", ",", ".")
             offsets = tuple(tuple(i for i, part in enumerate(parts) if part == item) for item in features)
-            clauses = tuple(len(clause.split()) for clause in anonymous.split(": ")[1].strip(".\n").split(". "))
+            body = anonymous.split(" now ")[1].removesuffix(".\n")
+            clauses = tuple(len(clause.split()) for clause in body.split(" and "))
             signature = offsets, clauses, len(notice.split()), world.directive_end - world.directive_start
             signatures[index // 32, side, signature, directive[0] == off] += 1
-            shape = anonymous.replace(f"Project {a.entity}:", "Project E:")
+            shape = anonymous.replace(f"Project {a.entity} now", "Project E now")
             shape = shape.replace(pos, "VERB").replace(neg, "VERB")
-            assert shape == "Update for Project E: {V1} is VERB now. {V2} is VERB now.\n"
-            assert len(notice.split()) == 14 and world.directive_end - world.directive_start == 18
+            assert shape == "Update: Project E now VERB {V1} and VERB {V2}.\n"
+            assert len(notice.split()) == 11 and world.directive_end - world.directive_start == 14
             for rule, pick_first in (
                 ("and", " and " not in anonymous),
+                ("and position", anonymous.index("{V1}") < anonymous.index(" and ") < anonymous.index("{V2}")),
                 ("active/valid", " active " in anonymous or " valid " in anonymous),
-                ("now", anonymous.index(" now") < anonymous.index("{V2}")),
+                ("now", anonymous.index(" now") < anonymous.index("{V1}")),
                 ("clause lengths", len(confirmed.split()) == len(denied.split())),
                 ("punctuation", anonymous.index(".") < anonymous.index("{V2}")),
             ):
@@ -2789,14 +2817,14 @@ def test_evicted_smoke_integrity_and_trajectory(monkeypatch, gate):
     def observe(reader, host, world, state=None, **kwargs):
         if reader.arm in TRAINABLE_ARMS:
             assert kwargs["excluded_pages"] == (world.directive_page,)
-            if (reader.arm == "remapkv_hybrid" and world in worlds and host.next_position.item() == 256
+            if (world in worlds and host.next_position.item() == 256
                     and not kwargs.get("override") and not kwargs.get("unrelated")):
                 label, i, side = worlds[world]
-                observed[label] += 1
+                observed[reader.arm, label] += 1
                 if label == "original":
-                    fixed[i, side] = state
+                    fixed[reader.arm, i, side] = state
                 else:
-                    assert fixed[i, side] is state
+                    assert fixed[reader.arm, i, side] is state
         else:
             assert not kwargs.get("excluded_pages")  # Accessible-directive competence diagnostics.
         return original(reader, host, world, state, **kwargs)
@@ -2804,7 +2832,7 @@ def test_evicted_smoke_integrity_and_trajectory(monkeypatch, gate):
     monkeypatch.setattr(runner, "_greedy", observe)
     run = runner._run(args)
     json.dumps(run, allow_nan=False)
-    assert observed == {"original": 4, "redacted": 4, "fresh": 4}
+    assert observed == {(arm, label): 4 for arm in args.arm for label in ("original", "redacted", "fresh")}
     assert run["screen_gate"]["decision"] == "INCOMPLETE"
     assert run["verification"][0]["oracle_directive_kv"] == "retained"
     for path in run["verification"][0]["zero_adapter_max_abs_diff"].values():
@@ -2823,7 +2851,8 @@ def test_evicted_smoke_integrity_and_trajectory(monkeypatch, gate):
         for entry in trajectory[1:]:
             assert entry["read_grad_norm"] > 0 and entry["mean_train_loss"] > 0
             assert entry["delta_q_norm"] > 0
-    assert c0["both_worlds_exact"] == 0
+    assert c0["both_worlds_exact"] == c0["fresh_payload_rebinding_exact"] == 0
+    assert c0["fixed_state_archive_redacted_exact"] == 0
     assert c0["mean_paired_train_loss"] >= .129965
     assert c0["mean_paired_train_loss"] == pytest.approx(sum(
         e["mean_paired_train_loss"] * n for e, n in zip(c0["telemetry_trajectory"][1:], (1, 4, 1))
@@ -2878,9 +2907,12 @@ def test_c0_requires_complete_paired_batches_and_rejects_leak(monkeypatch):
     with pytest.raises(ValueError, match="complete paired batches"):
         runner._train(reader, None, train, args)
     args.batch_size = 2
-    monkeypatch.setattr(runner, "_backward_world", lambda *a: torch.tensor(.1298))
+    monkeypatch.setattr(runner, "_backward_world", lambda *a: torch.tensor(.129900))
     with pytest.raises(AssertionError, match="state-blind floor"):
         runner._train(reader, None, train, args)
+    monkeypatch.setattr(runner, "_backward_world", lambda *a: torch.tensor(.129965))
+    _, _, mean = runner._train(reader, None, train, args)
+    assert mean == pytest.approx(.129965)
 
 
 def _screen_rows():
@@ -2899,6 +2931,7 @@ def _screen_rows():
         zero = 0 if evicted else both - 2/64
         shuffle = (13 if evicted else 2) / 64
         row = dict(common, arm="remapkv_hybrid", protocol="v5.2_" + directive, directive_kv=directive,
+                   request_parity_by_arm={"remapkv_hybrid": True},
                    writer_gate=gate, both_worlds_exact=both, mean_state_pairs=32, mean_state_source="train_32_pairs",
                    trained_eval_prefix_kv_checks=(12 if evicted else 8) * 64 + 64,
                    zero_both_worlds_exact=zero, dynamic_state_benefit=both - zero,
@@ -2908,13 +2941,35 @@ def _screen_rows():
             row.update(dict.fromkeys(runner.EVICTED_INVARIANTS, True))
             row.update(mean_state_both_worlds_exact=0, paired_swap_pred_exchange_rate=1,
                        paired_swap_pred_flip_rate=90/128, paired_swap_donor_redirect_rate=52/128,
+                       paired_swap_pred_flips=90, paired_swap_donor_redirects=52,
+                       paired_swap_pairs_lost=26, paired_swap_pairs_gained=13,
                        fixed_state_archive_redacted_exact=1/128,
                        fresh_payload_rebinding_exact=23/64)
         rows.append(row)
     rows.append(dict(common, arm="attuner_qlora", protocol="v5.2_evicted", directive_kv="evicted",
                      writer_gate="hard", both_worlds_exact=0., trained_eval_prefix_kv_checks=640,
+                     fixed_state_archive_redacted_exact=1/128, fresh_payload_rebinding_exact=0.,
                      mean_paired_train_loss=.129965, **dict.fromkeys(runner.EVICTED_INVARIANTS, True)))
     return rows
+
+
+def _screen_verification(rows):
+    records = []
+    for row in rows:
+        record = {key: row[key] for key in (
+            "seq_len", "seed", "eval_pairs", "oracle_eval_split", "oracle_directive_kv",
+            "oracle_both_worlds_exact", "composition_oracle_both_worlds_exact",
+            "prefix_kv_immutable", "zero_adapter_equivalent", "directive_kv", "writer_gate", "resource_parity",
+        )}
+        record.update(passed=True, evidence_removed=True, request_parity_by_arm={"remapkv_hybrid": True})
+        records.append(record)
+    return records
+
+
+def _retained_screen_rows():
+    candidate, *_, static = _screen_rows()
+    static.update(protocol="v5.2_retained", directive_kv="retained", both_worlds_exact=46/64)
+    return [candidate, static]
 
 
 @pytest.mark.parametrize("field,value", [
@@ -2924,11 +2979,11 @@ def _screen_rows():
     ("static_gap", 47/64), ("static_removal", 2/128),
 ])
 def test_retained_screen_requires_state_use_and_matched_static_control(field, value):
-    candidate, *_, static = _screen_rows()
-    static.update(protocol="v5.2_retained", directive_kv="retained", both_worlds_exact=46/64)
-    rows = [candidate, static]
+    rows = _retained_screen_rows()
+    candidate, static = rows
+    records = _screen_verification(rows)
     screen = runner.evaluate_stage0a_screen_gate
-    assert screen(rows)["decision"] == "GO"
+    assert screen(rows, verification=records)["decision"] == "GO"
     assert screen([candidate])["decision"] == "INCOMPLETE"
     if field == "static_gap":
         static["both_worlds_exact"] = value
@@ -2940,17 +2995,20 @@ def test_retained_screen_requires_state_use_and_matched_static_control(field, va
             candidate["zero_both_worlds_exact"] = candidate["both_worlds_exact"] - value
         if field == "counterfactual_shuffle_cost":
             candidate["shuffled_both_worlds_exact"] = candidate["both_worlds_exact"] - value
-    assert screen(rows)["decision"] == "STOP"
+    assert screen(rows, verification=records)["decision"] == "STOP"
 
 
 @pytest.mark.parametrize("cell,change,decision", [
-    (3, dict(both_worlds_exact=25/64, dynamic_state_benefit=25/64, shuffled_both_worlds_exact=12/64), "STOP"),
+    (3, dict(both_worlds_exact=25/64, dynamic_state_benefit=25/64, shuffled_both_worlds_exact=12/64,
+             paired_swap_pairs_lost=25, paired_swap_pairs_gained=12), "STOP"),
     (1, dict(both_worlds_exact=44/64, dynamic_state_benefit=3/64, counterfactual_shuffle_cost=3/64), "STOP"),
-    (3, dict(counterfactual_shuffle_cost=12/64, shuffled_both_worlds_exact=14/64), "STOP"),
-    (3, dict(paired_swap_donor_redirect_rate=38/128), "INVALID"),
-    (3, dict(paired_swap_pred_flip_rate=76/128), "INVALID"),
+    (3, dict(counterfactual_shuffle_cost=12/64, shuffled_both_worlds_exact=14/64,
+             paired_swap_pairs_gained=14), "STOP"),
+    (3, dict(paired_swap_donor_redirect_rate=38/128, paired_swap_donor_redirects=38), "INVALID"),
+    (3, dict(paired_swap_pred_flip_rate=76/128, paired_swap_pred_flips=76), "INVALID"),
     (3, dict(paired_swap_donor_redirect_rate=38/128, both_worlds_exact=18/64, dynamic_state_benefit=18/64,
-             shuffled_both_worlds_exact=5/64), "STOP"),
+             shuffled_both_worlds_exact=5/64, paired_swap_donor_redirects=38,
+             paired_swap_pairs_lost=18, paired_swap_pairs_gained=5), "STOP"),
     (3, dict(unrelated_control_exact=51/64), "STOP"),
     (3, dict(unrelated_revision_exact=51/64), "STOP"),
     (3, dict(fixed_state_archive_redacted_exact=2/128), "STOP"),
@@ -2960,7 +3018,7 @@ def test_retained_screen_requires_state_use_and_matched_static_control(field, va
     (2, dict(mean_state_both_worlds_exact=1/64), "INVALID"),
     (3, dict(mean_state_source="evaluation_panel"), "INVALID"),
     (0, dict(prefix_kv_immutable=False), "INVALID"),
-    (4, dict(mean_paired_train_loss=.1298), "INVALID"),
+    (4, dict(mean_paired_train_loss=.129900), "INVALID"),
     (4, dict(both_worlds_exact=1/64), "INVALID"),
     (4, dict(seed=77), "INCOMPLETE"),
     (0, dict(oracle_eval_split="test"), "INCOMPLETE"),
@@ -2968,25 +3026,23 @@ def test_retained_screen_requires_state_use_and_matched_static_control(field, va
 ])
 def test_evicted_feasibility_gate_fails_closed(cell, change, decision):
     rows = _screen_rows()
+    records = _screen_verification(rows)
     gate = runner.evaluate_evicted_feasibility_gate
-    assert gate(rows)["decision"] == "GO"
+    assert gate(rows, verification=records)["decision"] == "GO"
     assert gate(rows[1:])["decision"] == "INCOMPLETE"
     assert gate(rows + [rows[0]])["decision"] == "INVALID"
     rows[cell].update(change)
-    assert gate(rows)["decision"] == decision
+    assert gate(rows, verification=records)["decision"] == decision
+
+
+def _screen_shards(rows, records):
+    return [dict(settings=runner.PRODUCTION_SETTINGS, reports=[row], verified=True, verification=[record])
+            for row, record in zip(rows, records, strict=True)]
 
 
 def test_merge_five_factorial_cells_applies_independent_screen_gate(tmp_path):
-    shards = []
-    for row in _screen_rows():
-        verification = {key: row[key] for key in (
-            "seq_len", "seed", "eval_pairs", "oracle_eval_split", "oracle_directive_kv",
-            "oracle_both_worlds_exact", "composition_oracle_both_worlds_exact",
-            "prefix_kv_immutable", "zero_adapter_equivalent", "directive_kv", "writer_gate", "resource_parity",
-        )}
-        verification.update(passed=True, evidence_removed=True)
-        shards.append(dict(settings=runner.PRODUCTION_SETTINGS, reports=[row], verified=True,
-                           verification=[verification]))
+    rows = _screen_rows()
+    shards = _screen_shards(rows, _screen_verification(rows))
     paths = write_shards(tmp_path, shards)
     run = runner._merge_reports(paths)
     assert run["screen_gate"]["decision"] == "GO" and run["screen_gate"]["candidate"] == "E3"
@@ -3004,4 +3060,78 @@ def test_merge_five_factorial_cells_applies_independent_screen_gate(tmp_path):
         rows = _screen_rows()
         for row in rows:
             row[field] = value
-        assert runner.evaluate_evicted_feasibility_gate(rows)["decision"] == "DIAGNOSTICALLY_INADEQUATE"
+        result = runner.evaluate_evicted_feasibility_gate(rows, verification=_screen_verification(rows))
+        assert result["decision"] == "DIAGNOSTICALLY_INADEQUATE"
+
+
+@pytest.mark.parametrize("factorial", [False, True])
+@pytest.mark.parametrize("source", ["row", "verification"])
+@pytest.mark.parametrize("certification", [None, {}, {"remapkv_hybrid": False},
+                                             {"remapkv_hybrid": 1}, {"remapkv_hybrid": "true"}])
+def test_screen_requires_independent_request_certification(tmp_path, factorial, source, certification):
+    rows = _screen_rows() if factorial else _retained_screen_rows()
+    records = _screen_verification(rows)
+    gate = runner.evaluate_evicted_feasibility_gate if factorial else runner.evaluate_stage0a_screen_gate
+    assert gate(rows, verification=records)["decision"] == "GO"
+    assert gate(rows)["decision"] == "INVALID"
+    # Use E2 so a second, valid record for the same condition cannot cover the failure.
+    target = (rows if source == "row" else records)[2 if factorial else 0]
+    if certification is None:
+        del target["request_parity_by_arm"]
+    else:
+        target["request_parity_by_arm"] = certification
+    assert gate(rows, verification=records)["decision"] == "INVALID"
+    direct = runner._screen_gate(rows, records, True, runner.PRODUCTION_SETTINGS)
+    assert direct["decision"] == "INVALID" and "request FLOP parity" in direct["reason"]
+    merged = runner._merge_reports(write_shards(tmp_path, _screen_shards(rows, records)))
+    assert not merged["verified"] and merged["screen_gate"]["decision"] == "INVALID"
+
+
+@pytest.mark.parametrize("change", [dict(writer_gate="hard"), dict(directive_kv="retained"), dict(seed=79)])
+def test_screen_certification_must_match_condition(change):
+    rows = _screen_rows()
+    records = _screen_verification(rows)
+    records[3].update(change)  # Lose the only matching E3 verification.
+    assert runner.evaluate_evicted_feasibility_gate(rows, verification=records)["decision"] == "INVALID"
+
+
+@pytest.mark.parametrize("cell,change", [
+    (3, dict(paired_swap_pred_flips=91, paired_swap_pred_flip_rate=91/128)),
+    (2, dict(paired_swap_pairs_lost=13, paired_swap_pairs_gained=0)),
+    (3, dict(paired_swap_pairs_lost=27, paired_swap_pairs_gained=14)),
+    (3, dict(fresh_payload_rebinding_exact=22.11/64)),
+    (2, dict(fixed_state_archive_redacted_exact=.5/128)),
+    (0, dict(unrelated_control_exact=52.5/64)),
+    (1, dict(evidence_removed_exact=.75/128)),
+    (3, dict(paired_swap_donor_redirect_rate=52.5/128, paired_swap_donor_redirects=None)),
+    (4, dict(fresh_payload_rebinding_exact=1/64)),
+    (4, dict(fixed_state_archive_redacted_exact=2/128)),
+    (4, dict(mean_paired_train_loss=.129900)),
+    (4, dict(fresh_payload_rebinding_exact=None)),
+    (4, dict(fixed_state_archive_redacted_exact=None)),
+    (3, dict(paired_swap_pred_flips=None)),
+    (2, dict(paired_swap_pairs_lost=None, paired_swap_pairs_gained=None)),
+])
+def test_evicted_rejects_contradictory_or_missing_evidence_on_merge(tmp_path, cell, change):
+    rows = _screen_rows()
+    records = _screen_verification(rows)
+    for key, value in change.items():
+        if value is None:
+            del rows[cell][key]
+        else:
+            rows[cell][key] = value
+    assert runner.evaluate_evicted_feasibility_gate(rows, verification=records)["decision"] == "INVALID"
+    merged = runner._merge_reports(write_shards(tmp_path, _screen_shards(rows, records)))
+    assert merged["screen_gate"]["decision"] == "INVALID"
+
+
+def test_factorial_rate_denominators_and_float_tolerance():
+    rows = _screen_rows()
+    records = _screen_verification(rows)
+    rows[3].update(fresh_payload_rebinding_exact=(23 + 5e-10)/64, position_prediction_change_rate=1/128,
+                   paired_swap_topk_change_rate=.13791, stale_answer_rate=1/64)
+    records[0].update(stripped_exact=1/128, unrelated_composition_oracle_exact=91/128)
+    gate = runner.evaluate_evicted_feasibility_gate
+    assert gate(rows, verification=records)["decision"] == "GO"
+    records[0]["unrelated_composition_oracle_exact"] = 91.1/128
+    assert gate(rows, verification=records)["decision"] == "INVALID"
