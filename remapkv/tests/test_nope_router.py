@@ -47,6 +47,40 @@ def device(request):
 
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize("with_init", [False, True])
+def test_causal_key_latch_forward_and_all_gradients(device, dtype, with_init):
+    # Two full chunks and a tail. The nearly closed row carries state across
+    # both boundaries, and the open row exercises the minimum keep factor.
+    raw = torch.rand(4, 137, 7, device=device, dtype=dtype) - .5
+    lam = .05 + .6 * torch.rand_like(raw[..., 0])
+    lam[0] = 1e-7
+    lam[1] = 1 - 1e-7
+    lam[2, 63:65] = 1e-7
+    lam[2, 127:129] = 1 - 1e-7
+    lam[3] = 1 - 2e-6  # Nearly open, but d(keep)/d(lam) is still -1.
+    args = (raw.requires_grad_(), lam.requires_grad_())
+    if with_init:
+        args += ((torch.rand_like(raw[:, 0]) - .5).requires_grad_(),)
+    actual = nr.causal_key_latch(*args)
+
+    state = args[2].double() if with_init else torch.zeros_like(raw[:, 0], dtype=torch.float64)
+    history = []
+    for token, rate in zip(raw.double().unbind(1), lam.double().unsqueeze(-1).unbind(1), strict=True):
+        state = (1 - rate).clamp_min(1e-6) * state + rate * token
+        history.append(state)
+    expected = torch.stack(history, dim=1).to(dtype), state.to(dtype)
+    cotangent = tuple(torch.rand_like(t) - .5 for t in expected)
+    tol = 1e-12 if dtype == torch.float64 else 1e-5
+    for out, ref in zip(actual, expected, strict=True):
+        assert out.shape == ref.shape and out.dtype == dtype
+        assert (out - ref).abs().max().item() < tol
+    grads = torch.autograd.grad(actual, args, cotangent)
+    ref_grads = torch.autograd.grad(expected, args, cotangent)
+    for grad, ref in zip(grads, ref_grads, strict=True):
+        assert (grad - ref).abs().max().item() < tol
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("length,radius", [(1, None), (17, .35), (64, None)])
 def test_exact_gdn_forward_and_all_gradients(device, dtype, length, radius):
     # Exercise a fully closed row (including its derivative w.r.t. alpha),
@@ -110,21 +144,27 @@ def test_gdn_each_write_decays_only_on_subsequent_tokens(device):
 def test_shared_master_init_and_accounting(device):
     assert nr.ROUTER_ARMS == ARMS
     shared = ("W_ent", "W_addr", "k_res", "v_res", "gate_net", "gate_bias",
-              "q_pool", "q_res", "log_scale", "static_q")
+              "q_pool", "q_res", "log_scale", "static_q", "latch_net", "latch_bias")
     assert nr.SHARED_PREFIXES == shared
     torch.manual_seed(87)
     master = nr.NoPEPageRouter(24, d_state=8).to(device)
     digest = nr.shared_init_sha256(master)
     assert re.fullmatch(r"[0-9a-f]{64}", digest)
     assert master.W_addr is master.W_addr_write
+    assert master.key_latch and master.latch_bias.item() == -2.
+    assert master.gate_bias.item() == -3.
+    assert master.latch_net[0].weight.shape == (32, 24)
+    assert master.latch_net[-1].weight.shape == (1, 32)
     for proj in (master.W_ent, master.W_addr):
         torch.testing.assert_close(proj.weight @ proj.weight.mT, torch.eye(8, device=device))
     for linear in (master.k_res[-1], master.v_res[-1], master.q_res[-1], master.static_q):
         assert not torch.count_nonzero(linear.weight)
     for arm in ARMS:
         torch.manual_seed(87)
-        router = nr.NoPEPageRouter(24, d_state=8, arm=arm).to(device)
+        router = nr.NoPEPageRouter(24, d_state=8, arm=arm, key_latch=True).to(device)
         assert nr.shared_init_sha256(router) == digest
+        if arm == "a2_gdn":
+            assert not torch.equal(router.latch_net[0].weight, router.decay_net[0].weight)
         total = sum(p.numel() for p in router.parameters())
         common = sum(p.numel() for name, p in router.named_parameters() if name.split(".")[0] in shared)
         assert nr.param_count_breakdown(router) == dict(total=total, shared=common, arm_extra=total - common)
@@ -158,15 +198,21 @@ def test_untied_address_changes_writes_only(device):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @torch.no_grad()
 def test_state_cuts_are_causal_and_leave_chunk_schedule_intact(arm, dtype, device):
-    router = nr.NoPEPageRouter(16, d_state=8, chunk_size=8, arm=arm, init_bias=-.5).to(device, dtype).eval()
+    router = nr.NoPEPageRouter(16, d_state=8, chunk_size=16, arm=arm, init_bias=-.5,
+                               key_latch=True).to(device, dtype).eval()
     if arm == "a4_innov":
         # Recomputing pre-chunk statistics at each diagnostic cut would
         # otherwise go undetected with the zero-initialized statistics layer.
         router.stats.weight.fill_(.8)
-    h = torch.randn(2, 23, 16, dtype=dtype, device=device)
-    points = {"M_F": 23, "M_B": 8, "M_I": 3, "M_D": 13, "alias": 13, "early": 4, "start": 0}
-    cuts = router.build_state_with_cuts(h, points)
+    h = torch.randn(2, 93, 16, dtype=dtype, device=device)
+    points = {"M_F": 93, "M_B": 64, "M_I": 51, "M_D": 77, "alias": 77, "early": 4, "start": 0}
+    cuts, lam = router.build_state_with_cuts(h, points, return_latch=True)
     assert set(cuts) == set(points)
+    if arm == "c0_static":
+        assert lam is None and all(not state.count_nonzero() for state in cuts.values())
+    else:
+        expected_rates = (router.latch_net(_rms(h)).squeeze(-1) + router.latch_bias).sigmoid()
+        torch.testing.assert_close(lam, expected_rates)
     tol = 1e-12 if dtype == torch.float64 else 1e-5
     for name, pos in points.items():
         if pos:
@@ -201,6 +247,8 @@ def test_writer_and_read_gradients_across_checkpoint_boundaries(arm, device):
     else:
         assert h.grad[:, :4].abs().sum() > 0
         assert router.gate_bias.grad.abs() > 0
+        assert router.latch_bias.grad.abs() > 0
+        assert all(p.grad.abs().sum() > 0 for p in router.latch_net.parameters())
     if arm == "query_blind":
         assert q.grad is None and router.q_const.grad.abs().sum() > 0
     elif arm != "c0_static":
@@ -273,24 +321,35 @@ def test_residual_projects_after_memory_injection(zero_state, device):
 
 
 @pytest.mark.parametrize("arm", ["a2_gdn", "a4_wy", "a4_innov"])
+@pytest.mark.parametrize("key_latch", [True, False])
 @torch.no_grad()
-def test_router_uses_token_decay_and_prechunk_innovation(arm, device):
+def test_router_uses_token_decay_and_prechunk_innovation(arm, key_latch, device):
     router = nr.NoPEPageRouter(16, d_state=8, arm=arm, chunk_size=5, init_bias=-.4,
-                               gdn_decay_bias=1.2).to(device, torch.float64).eval()
+                               gdn_decay_bias=1.2, key_latch=key_latch).to(device, torch.float64).eval()
+    router.k_res[-1].weight.normal_(std=.1)
     if arm == "a4_innov":
         router.stats.weight.copy_(router.stats.weight.new_tensor([[.3, -.8, 1.3]]))
     raw = torch.randn(2, 14, 16, dtype=torch.float64, device=device)
     raw[:, 7] = 0
     state, gates = router.build_state(raw)
     m, g = torch.zeros_like(state), torch.zeros_like(state)
+    carry = torch.zeros_like(m[:, 0])
     for i in range(0, raw.size(1), 5):
         h = _rms(raw[:, i:i+5])
-        k, v = F.normalize(router.W_ent(h), dim=-1), F.normalize(router.W_addr(h), dim=-1)
+        e = router.W_ent(h) + router.k_res(h)
+        if key_latch:
+            traces = []
+            rates = (router.latch_net(h) + router.latch_bias).sigmoid()
+            for token, rate in zip(e.unbind(1), rates.unbind(1), strict=True):
+                carry = (1 - rate) * carry + rate * token
+                traces.append(carry)
+            e = torch.stack(traces, dim=1)
+        k, v = F.normalize(e, dim=-1), F.normalize(router.W_addr(h), dim=-1)
         logits = router.gate_net(h).squeeze(-1) + router.gate_bias
         if arm == "a4_innov":
             signals = core.admission_signals(m, g, k.mT, v.mT, support="diagonal")
             logits += router.stats(torch.stack(signals, -1)).squeeze(-1)
-        alpha = logits.sigmoid().masked_fill(k.norm(dim=-1) == 0, 0)
+        alpha = logits.sigmoid().masked_fill((k.norm(dim=-1) == 0) | (v.norm(dim=-1) == 0), 0)
         torch.testing.assert_close(gates[:, i:i+5], alpha)
         decay = torch.ones_like(alpha)
         if arm == "a2_gdn":
@@ -302,6 +361,25 @@ def test_router_uses_token_decay_and_prechunk_innovation(arm, device):
 @pytest.fixture(scope="module")
 def tok():
     return runner.TinyTokenizer()
+
+
+@pytest.mark.parametrize("protocol", ["exchangeable", "legacy"])
+def test_latch_metrics_only_label_binding_tokens(tok, protocol):
+    reader = SimpleNamespace(page_size=32, local_window=64)
+    pair = runner._pair(SimpleNamespace(protocol=protocol), reader, tok, 512, "dev", 81, 0)
+    manifest = (runner.build_legacy_manifests(tok) if protocol == "legacy" else runner.build_manifests(tok))["dev"]
+    c = pair.control_doc
+    rates = torch.zeros(2, len(c.prefix_ids))
+    rates[:, :c.initial_span[0]] = .9  # Archive vault mentions must be excluded.
+    roles = {c.entity: .6, c.unrelated_entity: .6, **dict.fromkeys(bench._VAULTS["dev"], .2)}
+    for i in range(c.initial_span[0], c.directive_end):
+        rates[0, i] = roles.get(tok.decode([c.prefix_ids[i]]).strip(), 0.)
+    rates[:, c.directive_end:] = .1
+    metrics = runner._latch_metrics(rates, pair, manifest)
+    assert metrics["latch_project"] == pytest.approx(.3)
+    assert metrics["latch_vault"] == pytest.approx(.1)
+    assert metrics["latch_post_filler"] == pytest.approx(.1)
+    assert metrics["latch_directive"] == pytest.approx(.5 / (c.directive_end - c.directive_start))
 
 
 def test_broad_vocabulary_is_single_token_and_split_disjoint(tok):
@@ -526,8 +604,26 @@ def _training_example():
                             (torch.randn(1, 4, 8), torch.randn(1, 4, 8)), 4, (1, 2), 3)
 
 
+@pytest.mark.parametrize("steps,expected", [(0, [.03] * 4), (3, [.01, .02, .03, .03])])
+def test_sparsity_warmup_per_optimizer_step(monkeypatch, steps, expected):
+    args = runner._arguments(["--out-json", "tiny.json", "--steps", "4", "--batch-size", "2",
+                              "--lambda-sparse", ".03", "--sparse-warmup-steps", str(steps)])
+    weights = []
+    objective = runner._objective
+
+    def capture(*inputs):
+        weights.append(inputs[-1])
+        return objective(*inputs)
+
+    monkeypatch.setattr(runner, "_objective", capture)
+    router = nr.NoPEPageRouter(8, d_state=4, arm="a4_innov")
+    record, _ = runner._train(args, router, [_training_example()], [_training_example()], 2, 81)
+    assert weights == pytest.approx([w for w in expected for _ in range(args.batch_size)])
+    assert [row["lambda_sparse"] for row in record["train"]] == pytest.approx(expected)
+
+
 def test_presentation_order_hash_tracks_actual_draws():
-    args = SimpleNamespace(steps=4, batch_size=2, lr=.001, lambda_sparse=.03)
+    args = SimpleNamespace(steps=4, batch_size=2, lr=.001, lambda_sparse=.03, sparse_warmup_steps=250)
 
     def train(seed):
         draws = []
@@ -571,7 +667,7 @@ def test_validation_ce_and_per_world_preservation(monkeypatch):
 
 def test_validation_schedule_and_moving_ce():
     router = nr.NoPEPageRouter(8, d_state=4, arm="c0_static")
-    args = SimpleNamespace(steps=251, batch_size=1, lr=.001, lambda_sparse=.03)
+    args = SimpleNamespace(steps=251, batch_size=1, lr=.001, lambda_sparse=.03, sparse_warmup_steps=250)
     cache = [_training_example() for _ in range(3)]
     record, best = runner._train(args, router, cache, [_training_example()], 2, 81)
     assert [row["step"] for row in record["validation"]] == [250, 251]
@@ -584,6 +680,19 @@ def test_validation_schedule_and_moving_ce():
     assert record["best_val_joint4"]["sha256"] == runner._weights_sha(router)
     assert record["cache_usage_min"] == 83 and record["cache_usage_max"] == 84
     assert record["ma100_ce"] == pytest.approx(sum(x["ce"] for x in record["train"][-100:]) / 100)
+
+
+@pytest.mark.parametrize("first_joint,expected_step", [(0., 251), (.5, 250)])
+def test_best_val_prefers_joint4_then_lower_ce(monkeypatch, first_joint, expected_step):
+    results = iter([dict(val_joint4=first_joint, val_ce=2.785), dict(val_joint4=0., val_ce=1.646)])
+    monkeypatch.setattr(runner, "_validate", lambda *_: next(results))
+    args = runner._arguments(["--out-json", "tiny.json", "--steps", "251"])
+    router = nr.NoPEPageRouter(8, d_state=4, arm="c0_static")
+    record, best = runner._train(args, router, [_training_example()], [], 2, 81)
+    assert record["best_val_joint4"]["step"] == expected_step
+    assert record["validation"][0]["sha256"] != record["final"]["sha256"]
+    router.load_state_dict(best)
+    assert runner._weights_sha(router) == record["best_val_joint4"]["sha256"]
 
 
 def test_prefix_audit_and_exclusions_fail_closed():
@@ -622,8 +731,13 @@ def test_legacy_prompt_reader_and_controlled_ablations(monkeypatch):
     monkeypatch.setattr(Path, "write_text", lambda self, data, **kw: len(data))
     report = runner.main(["--model-path", "tiny", "--protocol", "legacy", "--reader-mode", "prompt",
                           "--arms", "a4_wy", "--normalize-read", "--no-tie-addr", "--score-mode", "amax",
-                          "--n-cache", "1", "--split", "test", "--out-json", "legacy.json"])
+                          "--n-cache", "1", "--split", "test", "--out-json", "legacy.json",
+                          "--no-key-latch", "--init-bias", "-4.5", "--sparse-warmup-steps", "0"])
     assert report["manifests"] == runner.build_legacy_manifests(bench.TinyTokenizer())
+    assert report["settings"]["key_latch"] is False
+    assert report["settings"]["sparse_warmup_steps"] == 0
+    assert report["settings"]["init_bias"] == -4.5
+    assert not any(k.startswith("latch_") for k in report["arms"]["a4_wy"]["eval"])
     assert not report["copy_reader_losses"]
     assert report["arms"]["a4_wy"]["param_count"]["arm_extra"] == 64 * 64
     assert report["arms"]["a4_wy"]["eval"]["copy_gen_pred_exchange_rate"] == 1
@@ -724,6 +838,9 @@ def test_offline_all_arm_ledger(monkeypatch):
     assert re.fullmatch(r"[0-9a-f]{64}", report["copy_reader_sha256"])
     assert report["cache_sha256"] != report["validation_sha256"]
     assert not report["settings"]["eval_legacy"]
+    assert report["settings"]["key_latch"] is True
+    assert report["settings"]["sparse_warmup_steps"] == 250
+    assert report["settings"]["init_bias"] == -3.
     assert report["crossed_isolation_granularity"] == "page_granular_outside_excluded_directive_pages"
     assert re.fullmatch(r"[0-9a-f]{64}", report["presentation_order_sha256"])
     assert set(report["arms"]) == set(ARMS)
@@ -741,6 +858,8 @@ def test_offline_all_arm_ledger(monkeypatch):
         assert record["cache_usage_max"] == 1 and record["cache_distinct_count"] == 1
         assert record["cache_usage_min"] == 0
         assert record["final"] and record["best_val_joint4"]
+        weight = 0. if arm == "c0_static" else .01 / 250
+        assert record["train"][0]["lambda_sparse"] == pytest.approx(weight)
         metrics = record["eval"]
         assert metrics["prefix_kv_immutable"] is True
         assert set(metrics["cuts"]) == {"M_I", "M_B", "M_D", "M_F"}
@@ -761,6 +880,11 @@ def test_offline_all_arm_ledger(monkeypatch):
         assert {"gold_pages", "p_nat", "p_zero", "p_swap", "p_unrel", "gen_nat", "gen_swap",
                 "gen_fresh_fixed", "gen_fresh_rerouted", "m_U_cuts"} <= examples[0].keys()
         pair = examples[0]
+        for key in ("latch_project", "latch_vault", "latch_init_page", "latch_directive", "latch_post_filler"):
+            if arm == "c0_static":
+                assert key not in metrics
+            else:
+                assert 0 < metrics[key] == pair["metrics"][key] < 1
         assert pair["p_swap"] == pair["p_nat"][::-1]
         assert pair["prefix_sha256"] != pair["fresh_prefix_sha256"]
         assert set(pair["answers"]).isdisjoint(pair["fresh_answers"])

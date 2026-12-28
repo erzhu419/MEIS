@@ -21,7 +21,68 @@ from remapkv import core
 ROUTER_ARMS = ("c0_static", "query_blind", "slot_memory", "a2_gdn", "a4_wy",
                "a4_innov", "a3_residual")
 SHARED_PREFIXES = ("W_ent", "W_addr", "k_res", "v_res", "gate_net", "gate_bias",
-                   "q_pool", "q_res", "log_scale", "static_q")
+                   "q_pool", "q_res", "log_scale", "static_q", "latch_net", "latch_bias")
+_LATCH_CHUNK = 64
+
+
+class _LatchScan(torch.autograd.Function):
+    """FP64 affine scan with a reverse scan for numerically stable gradients."""
+
+    @staticmethod
+    def forward(ctx, writes, keep, initial):
+        width = min(_LATCH_CHUNK, writes.size(1))
+        prefix = keep.unflatten(1, (-1, width)).log().cumsum(-1)
+        # Mask before exp to prevent overflow above the diagonal for open gates.
+        future = torch.ones(width, width, device=writes.device, dtype=torch.bool).triu(1)
+        log_decay = prefix.unsqueeze(-1) - prefix.unsqueeze(-2)
+        decay = log_decay.masked_fill(future, -torch.inf).exp()
+        local = decay @ writes.unflatten(1, (-1, width))
+        carry = prefix.exp().unsqueeze(-1)
+        prev = initial
+        chunks = []
+        for update, factor in zip(local.unbind(1), carry.unbind(1), strict=True):
+            c = torch.addcmul(update, factor, prev.unsqueeze(1))
+            chunks.append(c)
+            prev = c[:, -1]
+        traces = torch.cat(chunks, dim=1)
+        ctx.save_for_backward(keep, traces, initial)
+        return traces
+
+    @staticmethod
+    def backward(ctx, grad):
+        keep, traces, initial = ctx.saved_tensors
+        # Differentiating log differences directly amplifies cancellation by
+        # 1/keep near an open latch. Instead a[t] = grad[t] + keep[t+1] * a[t+1].
+        reverse_keep = F.pad(keep[:, 1:].flip(1), (1, 0), value=1.)
+        adjoint = _LatchScan.apply(grad.flip(1), reverse_keep, torch.zeros_like(initial)).flip(1)
+        previous = torch.cat((initial.unsqueeze(1), traces[:, :-1]), dim=1)
+        return adjoint, (adjoint * previous).sum(-1), adjoint[:, 0] * keep[:, :1]
+
+
+def causal_key_latch(
+    e_raw: Tensor, lam: Tensor, c_init: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return the causal entity traces (B,T,D) and final carry (B,D).
+
+    Compute the independent within-chunk writes together. Only the incoming
+    carry depends on earlier chunks, and stays in FP64 until the scan ends.
+    """
+    batch, length, dim = e_raw.shape
+    prev = e_raw.new_zeros((batch, dim), dtype=torch.float64) if c_init is None else c_init.double()
+    if not length:
+        return e_raw, prev.to(e_raw.dtype)
+
+    width = min(_LATCH_CHUNK, length)
+    pad = -length % width
+    if pad:
+        # Zero-rate padding leaves the last partial chunk's carry unchanged.
+        lam = F.pad(lam, (0, pad))
+        e_raw = F.pad(e_raw, (0, 0, 0, pad))
+    rates = lam.double()
+    writes = rates.unsqueeze(-1) * e_raw.double()
+    traces = _LatchScan.apply(writes, (1 - rates).clamp_min(1e-6), prev)
+    traces = traces[:, :length].to(e_raw.dtype)
+    return traces, traces[:, -1]
 
 
 def exact_gdn_sequential_ref(
@@ -97,8 +158,9 @@ class NoPEPageRouter(nn.Module):
 
     def __init__(
         self, hidden: int, d_state: int = 64, arm: str = "a4_wy", chunk_size: int = 64,
-        init_bias: float = -4.5, gdn_decay_bias: float = 9.5, score_mode: str = "lse",
+        init_bias: float = -3.0, gdn_decay_bias: float = 9.5, score_mode: str = "lse",
         tie_addr: bool = True, normalize_read: bool = False, n_slots: int = 8,
+        key_latch: bool = True,
     ):
         super().__init__()
         if arm not in ROUTER_ARMS:
@@ -110,6 +172,7 @@ class NoPEPageRouter(nn.Module):
         self.arm, self.d_state, self.chunk_size = arm, d_state, chunk_size
         self.score_mode, self.normalize_read = score_mode, normalize_read
         self.tie_addr, self.n_slots = tie_addr, n_slots
+        self.key_latch = key_latch
 
         self.W_ent = nn.Linear(hidden, d_state, bias=False)
         self.W_addr = nn.Linear(hidden, d_state, bias=False)
@@ -126,6 +189,13 @@ class NoPEPageRouter(nn.Module):
         self.log_scale = nn.Parameter(torch.tensor(math.log(16.0)))
         self.static_q = nn.Linear(d_state, d_state, bias=False)
         nn.init.zeros_(self.static_q.weight)
+        # Preserve the old arm-specific draws in both modes. A separate seed
+        # avoids duplicating the identically shaped GDN decay network.
+        with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+            latch_seed = torch.randint(2**63 - 1, ()).item()
+            torch.random.default_generator.manual_seed(latch_seed)
+            self.latch_net = _mlp(hidden, 32, 1).to(self.W_ent.weight.device)
+        self.latch_bias = nn.Parameter(torch.tensor(-2.0))
 
         if arm == "query_blind":
             self.q_const = nn.Parameter(torch.eye(1, d_state).squeeze(0))
@@ -186,10 +256,16 @@ class NoPEPageRouter(nn.Module):
             raise ValueError("cuts must be integer prefix lengths within the writer sequence")
         if self.arm == "c0_static":
             M = self.gate_bias.new_zeros((batch, self.d_state, self.d_state))
-            return M, M.new_zeros((batch, length)), {name: M for name in cut_positions}
+            return M, M.new_zeros((batch, length)), {name: M for name in cut_positions}, None
 
         h = _rmsnorm(writer_hidden.to(self.W_ent.weight.dtype))
-        keys, valid_k = core.signed_norm(self.W_ent(h) + self.k_res(h))
+        e_raw = self.W_ent(h) + self.k_res(h)
+        lam = None
+        if self.key_latch:
+            # One causal trace serves every snapshot, independent of M/G boundaries.
+            lam = (self.latch_net(h).squeeze(-1) + self.latch_bias).sigmoid()
+            e_raw, _ = causal_key_latch(e_raw, lam)
+        keys, valid_k = core.signed_norm(e_raw)
         values, valid_v = core.signed_norm(self.W_addr_write(h) + self.v_res(h))
         valid = valid_k & valid_v
         logits = self.gate_net(h).squeeze(-1) + self.gate_bias
@@ -227,20 +303,21 @@ class NoPEPageRouter(nn.Module):
                 snapshots[end] = self._readable_state(M, G)
         alphas = torch.cat(gates, -1) if gates else logits
         return (self._readable_state(M, G), alphas,
-                {name: snapshots[t] for name, t in cut_positions.items()})
+                {name: snapshots[t] for name, t in cut_positions.items()}, lam)
 
     def build_state(self, writer_hidden: Tensor) -> tuple[Tensor, Tensor]:
         """Return the final exchangeable state and per-token write strengths (B,T)."""
         with torch.autocast(device_type=writer_hidden.device.type, enabled=False):
-            state, alphas, _ = self._scan(writer_hidden, {})
+            state, alphas, _, _ = self._scan(writer_hidden, {})
             return state, alphas
 
     def build_state_with_cuts(
-        self, writer_hidden: Tensor, cut_positions: dict[str, int],
-    ) -> dict[str, Tensor]:
-        """Map each named prefix length t to the state after tokens [0,t)."""
+        self, writer_hidden: Tensor, cut_positions: dict[str, int], *, return_latch: bool = False,
+    ) -> dict[str, Tensor] | tuple[dict[str, Tensor], Tensor | None]:
+        """Return states after [0,t) and optionally the (B,T) rates, or None if inactive."""
         with torch.autocast(device_type=writer_hidden.device.type, enabled=False):
-            return self._scan(writer_hidden, cut_positions)[2]
+            _, _, cuts, lam = self._scan(writer_hidden, cut_positions)
+            return (cuts, lam) if return_latch else cuts
 
     def encode_archive_addresses(self, archive_h12: Tensor) -> Tensor:
         """Unit NoPE token addresses (B,T,D) from the neutral archive."""

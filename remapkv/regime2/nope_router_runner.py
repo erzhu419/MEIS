@@ -643,23 +643,27 @@ def _train(args, router, cache, val, size, seed):
             router.train()
             opt.zero_grad(set_to_none=True)
             step_ce = 0.
+            # Optimizer updates are numbered from 1. Zero warmup gives full weight immediately.
+            sparse_weight = args.lambda_sparse * min(1., step / max(1, args.sparse_warmup_steps))
             for _ in range(args.batch_size):
                 i = next(order)
                 draws.append((step, i))
                 usage[i] += 1
                 item = cache[i]
-                loss, ce = _objective(*_forward(router, item, size), item, router.arm, args.lambda_sparse)
+                loss, ce = _objective(*_forward(router, item, size), item, router.arm, sparse_weight)
                 (loss / args.batch_size).backward()
                 step_ce += ce.item() / args.batch_size
             torch.nn.utils.clip_grad_norm_(router.parameters(), 1., error_if_nonfinite=True)
             opt.step()
             sched.step()
             recent.append(step_ce)
-            history.append(dict(step=step, ce=step_ce, ma100_ce=statistics.fmean(recent)))
+            history.append(dict(step=step, ce=step_ce, ma100_ce=statistics.fmean(recent),
+                                lambda_sparse=0. if router.arm == "c0_static" else sparse_weight))
         if step % 250 == 0 or step == args.steps:
             result = dict(step=step, **_validate(router, val, size), sha256=_weights_sha(router))
             checkpoints.append(result)
-            if best is None or result["val_joint4"] > best["val_joint4"]:
+            if best is None or (result["val_joint4"], -result["val_ce"]) > (
+                    best["val_joint4"], -best["val_ce"]):
                 best = result
                 best_weights = {k: v.detach().cpu().clone() for k, v in router.state_dict().items()}
     distinct = sum(n > 0 for n in usage)
@@ -731,7 +735,28 @@ def _summarize(rows):
                 prefix_kv_immutable=True)
 
 
-def _route_pair(router, item, pair, fresh_host):
+def _latch_metrics(lam, pair, manifest):
+    """Average both worlds' rates. Token roles label only the binding clauses at evaluation."""
+    if lam is None:
+        return {}
+    c = pair.control_doc
+    # Equal-width interventions change vault identities at the same positions.
+    clauses = [*range(*c.initial_span), *range(c.directive_start, c.directive_end)]
+
+    def positions(role):
+        ids = {manifest["token_ids"][name] for name in manifest[role]}
+        return [i for i in clauses if c.prefix_ids[i] in ids]
+
+    start = c.init_page * pair.page_size
+    regions = dict(latch_project=positions("projects"), latch_vault=positions("vaults"),
+                   latch_init_page=slice(start, start + pair.page_size),
+                   latch_directive=slice(c.directive_start, c.directive_end),
+                   latch_post_filler=slice(c.directive_end, None))
+    means = torch.stack([lam[:, region].mean() for region in regions.values()])
+    return dict(zip(regions, means.tolist(), strict=True))
+
+
+def _route_pair(router, item, pair, fresh_host, manifest):
     """Measure cuts against one archive, then reroute with the very same M_F."""
     c = pair.control_doc
     size = pair.page_size
@@ -739,7 +764,7 @@ def _route_pair(router, item, pair, fresh_host):
     q, uq = item.questions
     positions = dict(M_I=c.initial_span[1], M_B=c.directive_start, M_D=c.directive_end,
                      M_F=item.left.size(1))
-    cuts = router.build_state_with_cuts(item.writers(q.device), positions)
+    cuts, lam = router.build_state_with_cuts(item.writers(q.device), positions, return_latch=True)
     addr = router.encode_archive_addresses(item.archive)
     new_addr = router.encode_archive_addresses(fresh_host.writer_hidden[:, :n * size])
     final = cuts["M_F"]
@@ -763,7 +788,7 @@ def _route_pair(router, item, pair, fresh_host):
     return dict(p_nat=nat, p_zero=zero, p_swap=swap, p_unrel=pages["M_F"],
                 p_fresh_rerouted=rerouted, cut_positions=positions, m_U_cuts=margins,
                 p_U_cuts=pages, read_norm=norm.tolist(),
-                metrics=dict(mean_read_norm=norm.mean().item(),
+                metrics=dict(mean_read_norm=norm.mean().item(), **_latch_metrics(lam, pair, manifest),
                              **{"route_" + k: v for k, v in metrics.items()}))
 
 
@@ -795,6 +820,7 @@ def _generate_pair(row, pair, fresh, tok, decode, endpoint, prompt):
 @torch.no_grad()
 def _evaluate(args, reader, copy, tok, routers, seeds, length, count, examples):
     namespace = "eval_16k" if length == 16384 else "eval_4k"
+    manifest = (build_legacy_manifests(tok) if args.protocol == "legacy" else build_manifests(tok))[args.split]
     seed = random.Random(seeds[namespace]).getrandbits(63)
     rebind = random.Random(namespace_seed(seeds["rebind"], length))
     panels = {key: [] for key in routers}
@@ -830,7 +856,7 @@ def _evaluate(args, reader, copy, tok, routers, seeds, length, count, examples):
                            fresh_answers=[w.answer for w in _worlds(fresh)],
                            fresh_answer_ids=[w.answer_ids for w in _worlds(fresh)],
                            prefix_sha256=original_sha, fresh_prefix_sha256=rebound_sha,
-                           **_route_pair(router, item, pair, new_host))
+                           **_route_pair(router, item, pair, new_host, manifest))
                 for endpoint in ("frozen", "copy"):
                     _generate_pair(row, pair, fresh, tok, decode, endpoint,
                                    endpoint == "copy" and args.reader_mode == "prompt")
@@ -1043,6 +1069,8 @@ def _arguments(argv):
     ap.add_argument("--batch-size", type=int, help="pairs per optimizer step")
     ap.add_argument("--lr", type=float, default=.002)
     ap.add_argument("--lambda-sparse", type=float, default=.01)
+    ap.add_argument("--sparse-warmup-steps", type=int, default=250,
+                    help="optimizer steps to reach the full sparsity penalty (0 disables warmup)")
     ap.add_argument("--copy-steps", type=int)
     ap.add_argument("--reader-mode", choices=("copy", "prompt"), default="copy")
     ap.add_argument("--val-pairs", type=int)
@@ -1060,7 +1088,8 @@ def _arguments(argv):
     ap.add_argument("--d-state", type=int, default=64)
     ap.add_argument("--chunk-size", type=int, default=64)
     ap.add_argument("--n-slots", type=int, default=8)
-    ap.add_argument("--init-bias", type=float, default=-4.5)
+    ap.add_argument("--init-bias", type=float, default=-3.0)
+    ap.add_argument("--key-latch", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--gdn-decay-bias", type=float, default=9.5)
     ap.add_argument("--normalize-read", action="store_true")
     ap.add_argument("--tie-addr", action=argparse.BooleanOptionalAction, default=True)
@@ -1080,7 +1109,8 @@ def _arguments(argv):
         args.crossed_16k_pairs = min(args.crossed_pairs, args.eval_16k_pairs)
     elif args.crossed_16k_pairs <= 0:
         ap.error("--crossed-16k-pairs must be positive")
-    if min(args.steps, args.copy_steps, args.eval_16k_pairs, args.lambda_sparse) < 0 or min(
+    if min(args.steps, args.copy_steps, args.eval_16k_pairs, args.lambda_sparse,
+           args.sparse_warmup_steps) < 0 or min(
             args.seq_len, args.n_cache, args.batch_size, args.lr, args.eval_pairs, args.val_pairs,
             args.crossed_pairs, args.oracle_pairs) <= 0:
         ap.error("invalid count, learning rate or sparsity penalty")
@@ -1103,7 +1133,7 @@ def _fit_arms(args, reader, tok, report, seeds):
     size = reader.page_size
     cache, report["cache_sha256"] = _cache(args, reader, tok, "train", seeds["cache"], args.n_cache)
     val, report["validation_sha256"] = _cache(args, reader, tok, "dev", seeds["validation"], args.val_pairs)
-    hp = {k: getattr(args, k) for k in ("d_state", "chunk_size", "n_slots", "init_bias",
+    hp = {k: getattr(args, k) for k in ("d_state", "chunk_size", "n_slots", "init_bias", "key_latch",
                                         "gdn_decay_bias", "normalize_read", "tie_addr", "score_mode")}
     hidden = reader.backbone.config.hidden_size
     torch.manual_seed(seeds["master_init"])
