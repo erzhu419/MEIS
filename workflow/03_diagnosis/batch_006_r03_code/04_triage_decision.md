@@ -1,0 +1,24 @@
+# Neon Triage Decision — Turn-8 Ruling (`07_web_turn8_diagnosis.md`, Path A Option A)
+
+- **Date**: 2026-12-28
+- **Turn-8 Web Ruling**: `workflow/03_diagnosis/batch_006_r03_code/07_web_turn8_diagnosis.md` (`6.3 Astra Pro` max, `452.2s`, `model_downgrade_suspected=false`, canonical tab `meis-v2-review-gpt`).
+- **Verdict**: **CONDITIONAL GO — Select Option A (Revised Remote-Update Stage 0A + Static/Dynamic Hybrid Reader + Learned Block Attention Pooling + Late-Layer Eligible-Remote Margin Route Loss + 75/25 Preservation Mixture + Full State-Dependence Diagnostics). Keep 24-shard pilot, Stage 0B, 3B, and Gate 3 on HOLD until the 4-arm Option A screening canary passes.**
+
+## 1. Local Ledger Verification of Turn-8 Catches
+Neon independently verified every Turn-8 ledger finding directly against local JSONs:
+1. **`M4` Local-Probe Collapse — VERIFIED & CORRECTED**: `M4_c1b_eta0_lr0.15_16384_3seed.json` indeed shows `A4 = 92.725%` (`[93.213, 93.457, 91.504]`), `A3 = 83.219%` (`[84.814, 84.668, 80.176]`), `nuisance_total = 0.1306 / 0.2482`, and **`local_probe_accuracy = 1.497% (A4) / 1.807% (A3)`** (chance!). Corrected immediately in `06_track1_mech_pack_summary.md` and `workflow/ROADMAP.md`; withdrew the claim that `M4` directly predicts pretrained transfer.
+2. **`M1`, `M2`, `M3` Nuances — VERIFIED & CORRECTED**: Added 16K `M1` threshold contrast $T = -9.46\text{ pp } [-27.17, +8.24]$, `M2` `m_other <= 0` paired seed CIs (`-3.457 pp [-4.705, -2.209]` at 16K contention) + withdrawal of `no_corr` base-reader inference (`99.80–99.87%` failure across all arms), `M3` matched-reader 2-seed disclosure (`-22.56 pp`), and exact `core.py` provenance.
+3. **Stage 0A v4.1 Blockers (`P0-A`, `P0-B`, `P0-C`, `§2.1C`, `§3.2`, `§6.2`, `§6.3`) — ALL ACCEPTED**:
+   - **P0-A**: Balanced factorial panel permutation + independent randomized training order (eliminates contiguous-cell bias like cells `224..255` in 32-pair seed-99 canary).
+   - **P0-B**: Randomize all slot roles (initial, revised, third, unrelated), add genuine superseded prior official binding + multi-slot unrelated entity, and match exact word count (`14 words`) across ALL confirmed and rejected directive templates in each split (destroying `abs(words - 13)` and every length/punctuation cue!).
+   - **P0-C**: Late-layer (`last 8 layers`) eligible-remote-only top-$K$ hinge margin `L_route` ($\mu = 0.25$) leaving early layers free to retrieve remote directives, plus answer-only ablation support (`--lambda-route 0.0`).
+   - **§2.1C**: Unified frozen `z = input_layernorm(x)` input across all adapters (residual vs query arms differ strictly in injection site).
+   - **Option A3**: Hybrid static+dynamic readout $\Delta q_\ell = B_\ell[u_\ell + \beta_\ell \sigma(g_\ell^\top z_\ell) F_\ell M \operatorname{norm}(T_\ell u_\ell)]$ + learned intra-block attention pooling (`C3`) alongside pure-state (`C1`) and mean-pooled hybrid (`C2`) vs static Q-LoRA (`C0`).
+   - **Option A4 + §6.2**: 75% revision / 25% unrelated preservation training mixture (same prefilled KV, zero extra prefill cost) + 3-part preservation gate ($\min(A_C, A_R) \ge 0.90$, $|A_C - A_R| \le 0.02$, $A_{\rm frozen} - \min(A_C, A_R) \le 0.02$).
+   - **§3.2 + §6.3**: Full state-dependence instrumentation (`within_pair` vs `cross_history` $\|\Delta M\|_F$, admission by region, retention after directive vs query, $\bar{M}$ mean-state substitution, cross-donor swap, exact greedy prediction flips / gains / losses / donor redirection, `D_dyn` and `D_cf` gates independent of competitor ranking, plus 3-oracle verification: `copy_oracle`, `assisted_oracle`, `composition_oracle` + frozen unrelated baseline).
+
+## 2. Immediate Next Execution Plan
+1. Dispatch **Stage 0A v5 (Option A)** to Codex `gpt-6.3-astra @ ultra` (`workspace-write`, strict 4-file whitelist `remapkv/regime2/{stage0a_benchmark,rope_adapter,stage0a_runner}.py`, `remapkv/tests/test_regime2_stage0.py`).
+2. Pass full CUDA pytest + independent read-only Tier-L Codex audit (`P0 = 0`) + live pretrained `Qwen2.5-1.5B-Instruct` 3-oracle (`copy >= 85%`, `composition >= 60%`) verification on RTX 3080 Ti.
+3. Launch the authorized **4-arm Option A 4K screening canary** (`C0 = attuner_qlora`, `C1 = remapkv` pure-state, `C2 = remapkv_hybrid` mean-pool, `C3 = remapkv_hybrid_attn` learned-pool; `250` steps, `B=4`, `lr=1e-3`, `64` balanced dev pairs, fresh diagnostic seed) across `4× RTX 3080 Ti`, evaluating against Turn-8 §6.3 prospective screening thresholds (`D_dyn >= 3 pp`, `D_cf >= 3 pp`, actual donor flips `>= 10%`, `min(unCtrl, unRev) >= 80%`, gap vs `C0 >= -5 pp`).
+4. If screen passes -> run 2-seed balanced 256-pair 4K/16K follow-up restoring `gdn_residual` and matched `residual_recurrent`. If screen fails after composition oracle passes -> follow Turn-8 §6.4 stop-loss protocol honestly.
