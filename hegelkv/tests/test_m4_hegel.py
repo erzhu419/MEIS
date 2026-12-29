@@ -124,6 +124,57 @@ def test_hyperbolic_score_transport_toll_and_bias():
     torch.testing.assert_close(model.score(q, biased)[0], scores, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("euclidean", [False, True])
+def test_permuted_affine_pullback_and_inverse_in_local_frames(euclidean):
+    cfg = make_tiny_config(state_dim=6, roles=3)
+    model = build(cfg, euclidean_bridge=euclidean)
+    with torch.no_grad():
+        model.U_w.zero_()  # Isolate the invertible affine gauge.
+    slate = make_dummy_slate(cfg, active_rows=6, cand_cap=2)
+    p = slate.edge_params
+    a, b = p["anchor_a"], p["anchor_b"]
+    # A three-cycle distinguishes left multiplication from the inverse or a double pullback.
+    perm = torch.eye(3)[[2, 0, 1]].expand(*slate.ids.shape, 3, 3)
+    order = torch.tensor([4, 5, 0, 1, 2, 3])
+    scale = torch.tensor([0.5, -1.5, 1.0, 2.0, -1.0, 0.75]).expand_as(a)
+    shift = 0.1 * slate.features
+
+    def from_frame(anchor, z):
+        if euclidean:
+            return anchor + z
+        origin = torch.zeros_like(anchor)
+        base = exp_frame(origin, anchor, model.c)
+        return log_frame(origin, exp_frame(base, z, model.c), model.c)
+
+    z = 0.25 * torch.eye(6)
+    q = from_frame(a[:, -1], z)
+    forward = dict(p, perm=perm, scale=scale, shift=shift)
+    moved = model.score(q, replace(slate, edge_params=forward))[1]
+    expected = from_frame(b[:, -1], z[:, order] * scale[:, -1] + shift[:, -1])
+    torch.testing.assert_close(moved[:, -1], expected)
+    torch.testing.assert_close(moved[:, 0], q)
+
+    undo = order.argsort()
+    inverse = dict(p, anchor_a=b, anchor_b=a, perm=perm.mT,
+                   scale=scale.reciprocal()[..., undo], shift=(-shift / scale)[..., undo])
+    recovered = model.score(moved[:, -1], replace(slate, edge_params=inverse))[1]
+    torch.testing.assert_close(recovered[:, -1], q)
+
+
+def test_padded_role_slots_precede_low_rank_transport():
+    cfg = make_tiny_config(state_dim=5, roles=3)
+    model = build(cfg, euclidean_bridge=True)
+    slate = make_dummy_slate(cfg)
+    p = dict(slate.edge_params, perm=torch.eye(3)[[1, 2, 0]].expand(*slate.ids.shape, 3, 3))
+    q = slate.features[:, 0]
+    z = q[:, None] - p["anchor_a"]
+    # [0,1] [2,3] [4,pad] becomes [2,3] [4,pad] [0,1], then crop to five.
+    pulled = torch.cat((z[..., 2:], torch.zeros_like(z[..., :1]), z[..., :1]), -1)
+    expected = p["anchor_b"] + pulled + (pulled @ model.V_w) @ model.U_w.T
+    moved = model.score(q, replace(slate, edge_params=p))[1]
+    torch.testing.assert_close(moved[:, -1], expected[:, -1])
+
+
 def test_euclidean_affine_transport_and_bounded_gain():
     cfg = make_tiny_config(state_dim=3)
     model = build(cfg, euclidean_bridge=True)
@@ -271,6 +322,11 @@ def test_gradients_and_fp32_under_autocast():
     cfg = make_tiny_config()
     model, slate = build(cfg), make_dummy_slate(cfg, dtype=torch.bfloat16)
     slate.resource_cost[:, -1] += 1
+    perm = torch.eye(cfg.roles, dtype=torch.bfloat16).roll(1, 0)
+    perm = perm.expand(*slate.ids.shape, -1, -1).clone().requires_grad_()
+    scale = slate.edge_params["scale"].requires_grad_()
+    shift = slate.edge_params["shift"].requires_grad_()
+    slate = replace(slate, edge_params=dict(slate.edge_params, perm=perm))
     q = slate.features[:, 0].clone().requires_grad_()
     with torch.autocast("cpu", dtype=torch.bfloat16):
         outputs = model.score(q, slate)
@@ -278,6 +334,6 @@ def test_gradients_and_fp32_under_autocast():
     torch.testing.assert_close(outputs, model.score(q, slate), rtol=0, atol=0)
     scores, moved, guard, aux = outputs
     (scores.sum() + moved.square().sum() + guard.sum() + aux).backward()
-    for p in (q, model.raw_c, model.U_w, model.V_w, *model.gate.parameters()):
+    for p in (q, perm, scale, shift, model.raw_c, model.U_w, model.V_w, *model.gate.parameters()):
         assert p.grad is not None and p.grad.isfinite().all()
         assert p.grad.abs().sum() > 0

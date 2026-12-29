@@ -22,6 +22,21 @@ def test_geometry_contract(cfg):
     assert_plugin_contract(build(cfg), "geometry", cfg)
 
 
+def test_vertical_only_slate_without_edge_bank(cfg):
+    tree = build_plugin("m2_vanilla", cfg)
+    pages = torch.randn(1, 8, cfg.state_dim)
+    bank, edges, _ = tree.index(pages, torch.ones(1, 8, dtype=torch.bool))
+    assert edges is None
+    q = pages[:, 0]
+    slate = tree.propose(bank, edges, torch.tensor([[0, 0]]), q)
+    assert slate.valid.any() and not slate.edge_params
+    scores, transformed, guard, aux = build(cfg).score(q, slate)
+    assert scores.shape == guard.shape == slate.valid.shape
+    assert transformed.shape == slate.features.shape
+    assert all(t.isfinite().all() for t in (scores, transformed, guard, aux))
+    assert not guard.any()
+
+
 @pytest.mark.parametrize(
     "q_value, feature_value", [(0.0, 0.0), (0.0, 1e3), (1e3, 0.0), (1e3, -1e3)]
 )
