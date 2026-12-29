@@ -553,8 +553,8 @@ class HegelWormholeTree(nn.Module):
             delta = _push(value - a0, left, right) if self.delta_transport else h10 - b0
             h01, h11 = b0, b0 + delta
             interactions.append(h11 - h10 - h01 + h00)
-            cache[slot] = delta
-            last[slot] = value
+            cache[slot] = delta.to(cache.dtype)
+            last[slot] = value.to(last.dtype)
             revised[slot] = True
             source_slot[slot] = via[b, donor[slot]]
 
@@ -568,8 +568,8 @@ class HegelWormholeTree(nn.Module):
             active[dest] = True
             visited = visited | active
             via[dest] = j[forward]
-            values = torch.zeros_like(values).index_put(dest, h11[forward])
-            prior = torch.zeros_like(prior).index_put(dest, error[forward])
+            values = torch.zeros_like(values).index_put(dest, h11[forward].to(values.dtype))
+            prior = torch.zeros_like(prior).index_put(dest, error[forward].to(prior.dtype))
 
         # Invalidate cached descendants of a withdrawn map. Only the actual
         # parent slot used for their last edit is a dependency. An independent
