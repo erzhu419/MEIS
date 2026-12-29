@@ -128,7 +128,7 @@ class _PairedGate(nn.Module):
         self.raw_temp = nn.Parameter(torch.tensor(0.0))
 
     def forward(
-        self, slate: Slate, edge: Tensor, distance: Tensor, leverage: Tensor
+        self, slate: Slate, edge: Tensor, distance: Tensor, leverage: Tensor, toll: Tensor
     ) -> Tensor:
         params = slate.edge_params
         err = params.get("err")
@@ -141,6 +141,7 @@ class _PairedGate(nn.Module):
         noise = torch.zeros_like(distance) if err is None else err.float()
         if noise.ndim == 3:
             noise = noise.squeeze(-1)
+        noise = noise.masked_fill(~edge, 0)
         w_err, w_dist, w_lev = F.softplus(self.raw_weights.float()).unbind()
         advantage = (
             self.intercept.float() - (w_err + 1e-4) * noise
@@ -163,7 +164,8 @@ class _PairedGate(nn.Module):
         beta = F.softplus(self.raw_beta.float())
         mu = F.softplus(self.raw_mu.float())
         temp = F.softplus(self.raw_temp.float()) + 1e-4
-        logits = (advantage - beta * se - mu * (costs - local_cost)) / temp
+        # Transport incurs the bridge toll even when both routes read the same resources.
+        logits = (advantage - beta * se - mu * (costs - local_cost + toll)) / temp
         return torch.where(edge, logits, 0.0)
 
 
@@ -175,10 +177,12 @@ class PoincareWormholeBridge(nn.Module):
         euclidean_bridge: bool = False,
         scramble_tangent: bool = False,
         fixed_curvature: float | None = None,
+        tau_cal: float = 0.25,
     ) -> None:
         super().__init__()
         self.euclidean_bridge = euclidean_bridge
         self.scramble_tangent = scramble_tangent
+        self.tau_cal = tau_cal
         if fixed_curvature is None:
             self.raw_c = nn.Parameter(torch.tensor(0.0))
             self.fixed_curvature = None
@@ -248,11 +252,18 @@ class PoincareWormholeBridge(nn.Module):
                 distance2 = _distance(point, x, c).square()
                 transformed = _log_frame(q.new_zeros(()), point, c)
 
-            guard = self.gate(slate, edge, z.norm(dim=-1), _ridge_leverage(q, a))
             temp = F.softplus(self.raw_temp.float()) + 1e-4
             toll = params.get("toll", F.softplus(self.raw_toll.float())).float().clamp_min(0)
+            guard = self.gate(slate, edge, z.norm(dim=-1), _ridge_leverage(q, a), toll)
             scores = -distance2 / temp - torch.where(edge, toll, 0.0)
-            return scores, transformed, guard, scores.new_zeros(())
+            # Supervise valid edges before the executor thresholds the guard.
+            aux = scores.new_zeros(())
+            err = params.get("err")
+            if err is not None:
+                target = (err.detach().float().reshape_as(guard) <= self.tau_cal).float()
+                loss = F.binary_cross_entropy_with_logits(guard, target, weight=edge, reduction="sum")
+                aux = 0.01 * loss / edge.sum().clamp_min(1)
+            return scores, transformed, guard, aux
 
 
 def build(cfg: Config, **kwargs) -> nn.Module:

@@ -1,6 +1,8 @@
 """Typed view contracts, joint physical reads and bounded view dependencies."""
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -15,6 +17,13 @@ BASE_EPOCH = _NAMESPACE
 EXCEP_EPOCH = _NAMESPACE + 1
 CONTRACT_EPOCH = 2 * _NAMESPACE
 ALLOC_EPOCH = 3 * _NAMESPACE
+
+
+class _AllocationStats(NamedTuple):
+    physical: Tensor
+    dedup_count: Tensor
+    alloc_cols: int
+    feasible_cols: Tensor
 
 
 class TypedViewContractRouter(nn.Module):
@@ -41,6 +50,8 @@ class TypedViewContractRouter(nn.Module):
         self.invalidation_mode = invalidation_mode
         self.no_typing = no_typing
         self.adapt_cost = 0.1
+        self.last_alloc_cols = self.last_feasible_cols = self.last_shared_dedup_count = 0
+        self.register_buffer("last_unique_phys_cost", torch.empty(0, 0), persistent=False)
 
         n, d = cfg.n_goals, cfg.state_dim
         self.W_cond = nn.ModuleList(nn.Linear(d + 3, d, bias=False) for _ in range(n))
@@ -49,16 +60,15 @@ class TypedViewContractRouter(nn.Module):
         nn.init.normal_(self.benefit_weight, std=0.02 / d**0.5)
 
         # Kind carries the depth decision in V3 (descend, stop or read a leaf).
-        # All views can descend to common evidence or take a fallback.
+        # Every view can traverse lateral edges. G2 has the strongest prior.
         eligible = torch.ones(n, len(Kind), dtype=torch.bool)
         eligible[:, Kind.PAD] = False
         bonus = torch.zeros(n, len(Kind))
         if not no_typing:
-            eligible[0, [Kind.STOP, Kind.EDGE]] = False
+            eligible[0, Kind.STOP] = False
             bonus[0, Kind.LEAF] = 1.0
             bonus[0, Kind.CHILD] = 0.25
             if n > 1:
-                eligible[1, Kind.EDGE] = False
                 bonus[1, Kind.STOP] = 1.0
             if n > 2:
                 eligible[2, Kind.STOP] = False
@@ -128,28 +138,26 @@ class TypedViewContractRouter(nn.Module):
 
     def _greedy(
         self, ids: Tensor, bids: Tensor, valid: Tensor, cost: Tensor, cap: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, Tensor, _AllocationStats]:
         """Run independent equal-size groups in parallel, one purchase per round."""
         batch, rows, capacity = ids.shape
         cols, available = self._union_columns(ids, bids, valid)
         bids = bids.gather(2, cols)
-        # Preserve the precision of the budget when pricing low-precision reads.
-        accounting_dtype = torch.promote_types(cost.dtype, cap.dtype)
-        cost = cost.to(torch.promote_types(accounting_dtype, torch.float32))
         reads = cost.gather(2, cols.unsqueeze(-1).expand(*cols.shape, cost.size(-1)))
         reads = reads.masked_fill(~available.unsqueeze(-1), 0)
         if self.share_reads:
             # A physical ID has one cost. Take the conservative envelope if
             # proposers disagree, excluding absent and inadmissible occurrences.
-            reads = reads.amax(1, keepdim=True).expand_as(reads)
+            shared_cost = reads.amax(1)
+            attachments = ids.new_zeros(batch, cols.size(2))
         physical = torch.zeros_like(cap, dtype=cost.dtype)
+        feasible_cols = ids.new_zeros(())
         count = ids.new_zeros(batch, rows)
         idx = ids.new_zeros(batch, rows, self.cfg.beam)
         aux = bids.new_zeros(())
         group = torch.arange(batch, device=ids.device)
         rank = torch.arange(rows, device=ids.device)
         slot = torch.arange(self.cfg.beam, device=ids.device)
-        items = torch.arange(cols.size(2), device=ids.device)
         adapters = (rank + 1 if self.share_reads else torch.ones_like(rank)).to(cost.dtype)
 
         for _ in range(rows * min(capacity, self.cfg.beam)):
@@ -157,6 +165,10 @@ class TypedViewContractRouter(nn.Module):
             # Diminishing marginal value as this view accumulates support.
             gain = bids / (1 + count.unsqueeze(-1))
             if self.share_reads:
+                # Each union slot is one (group, ID). Later attachments only
+                # pay for adaptation, even when made in a different round.
+                marginal = shared_cost.masked_fill(attachments[..., None] > 0, 0)
+                reads = marginal[:, None].expand_as(reads)
                 # At a fixed adapter count k, the top k active bids maximize
                 # summed benefit. Price every prefix, including partial fits.
                 ordered, order = gain.masked_fill(~active, -1).sort(
@@ -174,6 +186,7 @@ class TypedViewContractRouter(nn.Module):
             charge = reads + (adapters * self.adapt_cost)[None, :, None, None]
             roi = gain / (charge.sum(-1) + 1e-8)
             roi = roi.masked_fill(~feasible, torch.finfo(roi.dtype).min).flatten(1)
+            feasible_cols = torch.maximum(feasible_cols, feasible.flatten(1).sum(1).amax())
             if self.training:
                 # Soft expected residual loss. A finished group contributes
                 # exactly zero, including when every proposal was masked.
@@ -187,9 +200,7 @@ class TypedViewContractRouter(nn.Module):
             if self.share_reads:
                 attach = torch.zeros_like(count, dtype=torch.bool)
                 attach.scatter_(1, order[group, :, item], rank <= k[:, None])
-                # Later attachments to a purchased ID pay only for adaptation.
-                purchased = buy[:, None] & (items == item[:, None])
-                reads = reads.masked_fill(purchased[:, None, :, None], 0)
+                attachments[group, item] += buy * (k + 1)
             else:
                 attach = rank == k[:, None]
             attach &= buy[:, None]
@@ -197,7 +208,12 @@ class TypedViewContractRouter(nn.Module):
             idx = torch.where(write, cols[group, :, item].unsqueeze(-1), idx)
             available[group, :, item] &= ~attach
             count += attach
-        return idx, slot < count.unsqueeze(-1), aux
+        dedup_count = ids.new_zeros(())
+        if self.share_reads:
+            # Zero-cost directory moves never perform a physical read.
+            dedup_count = ((attachments - 1).clamp_min(0) * shared_cost.any(-1)).sum()
+        stats = _AllocationStats(physical.detach(), dedup_count, roi.size(1), feasible_cols)
+        return idx, slot < count.unsqueeze(-1), aux, stats
 
     def allocate(
         self,
@@ -213,19 +229,43 @@ class TypedViewContractRouter(nn.Module):
         mask = torch.zeros_like(idx, dtype=torch.bool)
         # Retain a zero gradient for an empty slate without reducing large bids.
         aux = bids.flatten()[:0].sum()
+        _, owner, sizes = groups.unique(return_inverse=True, return_counts=True)
+        # Preserve the precision of the budget when pricing low-precision reads.
+        dtype = torch.promote_types(slate.resource_cost.dtype, remaining.dtype)
+        cost = slate.resource_cost.to(torch.promote_types(dtype, torch.float32))
+        if cost.size(-1) >= 2:
+            # A scalar directory price can arrive broadcast as [1, 1]. A leaf
+            # always requires a full page of physical tokens.
+            tokens = cost[..., 1]
+            cost = cost.clone()
+            cost[..., 1] = torch.where(slate.kinds == Kind.LEAF, tokens.clamp_min(self.cfg.page), tokens)
+        physical = cost.new_zeros(len(sizes), cost.size(-1))
+        dedup_count = goals.new_zeros(())
+        alloc_cols = 0
+        feasible_cols = goals.new_zeros(())
         if slate.ids.numel():
             # Pack by cardinality to bound union storage by each group's slate.
-            _, owner, sizes = groups.unique(return_inverse=True, return_counts=True)
             packed = owner.argsort(stable=True)
             starts = sizes.cumsum(0) - sizes
             for size in sizes.unique().tolist():
-                offsets = starts[sizes == size, None] + torch.arange(size, device=groups.device)
+                same_size = sizes == size
+                offsets = starts[same_size, None] + torch.arange(size, device=groups.device)
                 rows = packed[offsets]
                 cap = remaining[rows].amin(1)
-                idx[rows], mask[rows], loss = self._greedy(
-                    slate.ids[rows], bids[rows], valid[rows], slate.resource_cost[rows], cap
+                idx[rows], mask[rows], loss, stats = self._greedy(
+                    slate.ids[rows], bids[rows], valid[rows], cost[rows], cap
                 )
                 aux = aux + loss
+                physical[same_size] = stats.physical
+                dedup_count += stats.dedup_count
+                alloc_cols = max(alloc_cols, stats.alloc_cols)
+                feasible_cols = torch.maximum(feasible_cols, stats.feasible_cols)
+        # One physical vector per sorted group ID, excluding adapter charges.
+        # Independent groups run in parallel, so report peak reduction widths.
+        self.last_unique_phys_cost = physical
+        self.last_shared_dedup_count = int(dedup_count)
+        self.last_alloc_cols = alloc_cols
+        self.last_feasible_cols = int(feasible_cols)
         stamps = self._stamps(slate.provenance, idx, mask, goals, groups)
         return idx, mask, stamps, aux / max(1, goals.numel())
 

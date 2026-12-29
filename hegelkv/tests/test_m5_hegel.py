@@ -60,7 +60,7 @@ def test_goal_specific_query_and_decoder_are_isolated():
         assert not torch.equal(before[goals == 2], after[goals == 2])
 
 
-@pytest.mark.parametrize("no_typing, expected", [(False, [2, 0, 1]), (True, [0, 1, 0])])
+@pytest.mark.parametrize("no_typing, expected", [(False, [1, 1, 1]), (True, [0, 1, 0])])
 def test_typed_admission_and_ablation(no_typing, expected):
     cfg = make_tiny_config(beam=1)
     slate = _slate(cfg, [[10, 11, 12]] * 3)
@@ -76,9 +76,62 @@ def test_kind_priorities_with_equal_scores():
     cfg = make_tiny_config(beam=1)
     slate = _slate(cfg, [[1, 2, 3, 4]] * 3)
     slate.kinds[:] = torch.tensor([Kind.CHILD, Kind.LEAF, Kind.STOP, Kind.EDGE])
-    idx, mask, _, _ = _allocate(build(cfg).eval(), slate, groups=[0, 1, 2])
+    router = build(cfg).eval()
+    idx, mask, _, _ = _allocate(router, slate, groups=[0, 1, 2])
     assert mask.all()
     assert idx[:, 0].tolist() == [1, 2, 3]
+    assert router.kind_bonus[2, Kind.EDGE] > router.kind_bonus[:2, Kind.EDGE].max()
+    assert router.kind_bonus[1, Kind.STOP] > router.kind_bonus[[0, 2], Kind.STOP].max()
+
+
+@pytest.mark.parametrize("tokens", [1.0, 16.0])
+def test_three_goals_share_page_9_under_r5_token_ceiling(tokens):
+    cfg = make_tiny_config(beam=1, page=16)
+    router = build(cfg).eval()
+    slate = _slate(cfg, [[9]] * 3, resources=2)
+    slate.kinds.fill_(Kind.LEAF)
+    # Cover both a broadcast directory unit price and an explicit page price.
+    slate.resource_cost[..., 1] = tokens
+    idx, mask, _, _ = _allocate(router, slate, budget=(2.0, 32.0))
+    assert mask.all() and slate.ids.gather(1, idx).flatten().tolist() == [9, 9, 9]
+    assert router.last_shared_dedup_count == 2
+    assert router.last_unique_phys_cost.tolist() == [[1.0, 16.0]]
+    assert router.last_unique_phys_cost[0, 1] <= 32
+
+    _, mask, _, _ = _allocate(router, slate, budget=(2.0, 15.0))
+    assert not mask.any()
+    assert router.last_shared_dedup_count == 0 and not router.last_unique_phys_cost.any()
+
+
+def test_token_budget_limits_distinct_pages_even_with_spare_purchases():
+    cfg = make_tiny_config(beam=3, page=16)
+    router = build(cfg).eval()
+    slate = _slate(cfg, [[9, 10, 11]] * 3, resources=2)
+    slate.kinds.fill_(Kind.LEAF)
+    slate.resource_cost[..., 1] = cfg.page
+    idx, mask, _, _ = _allocate(router, slate, budget=(8.0, 40.0))
+    selected = slate.ids.gather(1, idx)[mask]
+    assert selected.numel() == 6 and selected.unique().numel() == 2
+    assert router.last_shared_dedup_count == 4
+    assert router.last_unique_phys_cost.tolist() == [[2.0, 32.0]]
+
+
+def test_joint_width_includes_padded_union_slots_and_attachment_prefixes():
+    cfg = make_tiny_config(beam=1)
+    router = build(cfg).eval()
+    slate = _slate(cfg, [list(range(20))] * 3)
+    slate.valid[0, :2] = False
+    slate.resource_cost[:, 2:4] = 10.0
+    _allocate(router, slate, budget=8.0)
+    # Three prefix lengths for each of 60 padded union slots. Of 20 IDs,
+    # 16 admit all three prefixes, two admit two, and two exceed the budget.
+    assert type(router.last_alloc_cols) is int and router.last_alloc_cols == 180
+    assert type(router.last_feasible_cols) is int and router.last_feasible_cols == 52
+
+    _allocate(router, slate, groups=[0, 1, 2], budget=8.0)
+    assert router.last_alloc_cols == 20 and router.last_feasible_cols == 18
+    _allocate(router, make_dummy_slate(cfg, active_rows=3, cand_cap=0))
+    assert router.last_alloc_cols == router.last_feasible_cols == 0
 
 
 @pytest.mark.parametrize("sharing, budget, served", [(True, 1.5, 2), (False, 1.5, 1), (True, 1.15, 1)])
@@ -93,6 +146,8 @@ def test_shared_read_charges_each_adapter(sharing, budget, served):
     reads = selected.unique().numel() if sharing else selected.numel()
     assert reads == 1
     assert reads * 1.0 + selected.numel() * 0.1 <= budget
+    assert router.last_shared_dedup_count == served - reads
+    assert router.last_unique_phys_cost.item() == reads
 
 
 @pytest.mark.parametrize("budget, served", [(1.1, [False, True]), (1.2, [True, True])])
@@ -104,6 +159,8 @@ def test_later_attachment_pays_only_its_adapter_at_exact_budget(budget, served):
     router = build(cfg).double().eval()
     _, mask, _, _ = _allocate(router, slate, prefs=(0.01, 0.99, 0.0), budget=budget)
     assert mask[:, 0].tolist() == served
+    assert router.last_unique_phys_cost.item() == 1.0
+    assert router.last_shared_dedup_count == sum(served) - 1
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -168,6 +225,8 @@ def test_interleaved_groups_keep_their_budgets_and_epochs():
     cap = torch.tensor([1.3, 1.15, 1.0, 1.3, 1.15, 1.3])
     _, mask, stamps, _ = router.allocate(slate, slate.score_bias, goals, prefs, groups, cap[:, None])
     assert mask[:, 0].tolist() == [True, True, False, True, False, True]
+    assert router.last_unique_phys_cost.tolist() == [[0.0], [1.0], [1.0]]
+    assert router.last_shared_dedup_count == 2
     changed = torch.tensor([ALLOC_EPOCH + 4])
     assert torch.equal(router.compute_invalidated_mask(stamps, changed), groups == 4)
     router.bump_alloc_epoch()
