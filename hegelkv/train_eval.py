@@ -42,6 +42,10 @@ if TYPE_CHECKING:
 
 REGIMES = ("r1", "r2", "r3", "r4", "r5")
 ARMS = ("b0_flat", "b1_symtree", *SLUGS, "m6_unified")
+_R5_EVAL_PREFERENCES = (
+    (1., 0., 0.), (0., 1., 0.), (0., 0., 1.),
+    (.5, .5, 0.), (.5, 0., .5), (0., .5, .5), (1 / 3, 1 / 3, 1 / 3),
+)
 
 
 def _candidate_spans(trace: Trace, cfg: Config, public: PublicBatch, topology: str) -> Tensor:
@@ -220,7 +224,8 @@ def compute_total_loss(
 
 
 def build_arm(
-    arm: str, cfg: Config, ablation_flags: dict | None = None, *, use_reopen: bool = False
+    arm: str, cfg: Config, ablation_flags: dict | None = None, *, use_reopen: bool = False,
+    use_address_sketch: bool = False,
 ) -> nn.Module:
     """Import just the requested arm's dependencies, including on partial checkouts."""
     if arm not in ARMS:
@@ -234,6 +239,8 @@ def build_arm(
         model = build(cfg)
         if use_reopen:
             model.use_reopen = True
+        if use_address_sketch:
+            model.use_address_sketch = True
         return model
 
     from .executor import HegelKVExecutor
@@ -259,6 +266,8 @@ def build_arm(
         hooks["enable_lateral_scaffold"] = "m4_hegel" in components
     if use_reopen:
         hooks["use_reopen"] = True
+    if use_address_sketch:
+        hooks["use_address_sketch"] = True
     return HegelKVExecutor(cfg, **hooks)
 
 
@@ -361,6 +370,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--lambda-route", type=float, default=1.0)
     parser.add_argument("--lambda-event", type=float, default=0.2)
     parser.add_argument("--r5-goal-loss", action="store_true")
+    parser.add_argument("--r5-eval-all-prefs", action="store_true",
+                        help="evaluate each held-out R5 scene at all seven simplex preferences")
     parser.add_argument("--eval-pairs", type=int, default=256)
     parser.add_argument("--diag-prefix-pairs", type=int, default=64)
     parser.add_argument("--ckpt-dir", type=Path)
@@ -374,6 +385,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--page", type=int, default=16)
     parser.add_argument("--top-pages", type=int, default=1)
     parser.add_argument("--use-reopen", action="store_true")
+    parser.add_argument("--public-address-sketch", action="store_true",
+                        help="boost directory and page matches on public entity/relation headers")
     parser.add_argument("--interchange-pairs", type=int, default=16)
     parser.add_argument("--save-every", type=int, default=100)
     args = parser.parse_args(argv)
@@ -423,9 +436,9 @@ def _commit_sha() -> str | None:
         return subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent,
             stderr=subprocess.DEVNULL, text=True, timeout=5,
-        ).strip()
+        ).strip() or os.getenv("HEGELKV_COMMIT_SHA")
     except (OSError, subprocess.SubprocessError):
-        return None
+        return os.getenv("HEGELKV_COMMIT_SHA")
 
 
 def _train(model, cfg, args, regimes, device, amp) -> tuple[int, float]:
@@ -572,13 +585,19 @@ _SWAPS = ("edge", "state", "kv", "state+kv", "identity", "zero", "sham")
 class _Evaluation:
     """One length/regime cell. Keep small indicators, never logits or traces."""
 
-    def __init__(self, regime: str):
+    def __init__(self, regime: str, *, r5_eval_all_prefs: bool = False):
         self.regime = regime
-        self.pairs = 0
+        self.preferences = _R5_EVAL_PREFERENCES if regime == "r5" and r5_eval_all_prefs else (None,)
+        self.pair_evaluations = 0
         self.telemetry = TelemetryAccumulator()
         self.columns = defaultdict(list)
         self.swap_pairs = 0
         self.unaligned_pairs = 0
+
+    @property
+    def pairs(self) -> int:
+        """Count distinct scenes for sample offsets and diagnostic prefixes."""
+        return self.pair_evaluations // len(self.preferences)
 
     def record(self, **columns: Tensor) -> None:
         for key, values in columns.items():
@@ -596,7 +615,7 @@ class _Evaluation:
         valid = slots.any(-1)
         hit = ((pred == labels) | ~slots).all(-1)
         pairs = len(labels) // 2
-        self.pairs += pairs
+        self.pair_evaluations += pairs
         scene_valid = valid.reshape(pairs, -1).any(-1)
         self.record(
             hit=hit[valid], slot_hit=(pred == labels)[slots],
@@ -625,6 +644,24 @@ class _Evaluation:
     def interchange(self, model, public, pred, labels, pairs, seed=-1, *, cfg=None,
                     targets=None, first_row=0, variant="native", split="test") -> None:
         host = _rows(public, slice(2 * pairs))
+        if self.regime == "r3" and targets is not None and hasattr(model, "compute_physical_edge_drop"):
+            drop = model.compute_physical_edge_drop(host)
+            if drop is not None:
+                # Use the matched read for the baseline, even when the
+                # interchange prefix is smaller than the evaluation batch.
+                truth = labels[:2 * pairs, :, 0]
+                valid = host.valid & truth.ne(-100)
+                branch = targets.slice_id[first_row:first_row + len(host.cut)]
+                self.record(
+                    physical_hop=drop["has_hop"][valid],
+                    physical_paid=drop["paid_changed"][valid],
+                    physical_flip=drop["before"].ne(drop["after"])[valid],
+                    physical_df=((branch == 2) | (branch == 3))[valid],
+                    physical_before=drop["before"].eq(truth)[valid],
+                    physical_after=drop["after"].eq(truth)[valid],
+                    physical_off=drop["all_off"].eq(truth)[valid],
+                    physical_off_flip=drop["before"].ne(drop["all_off"])[valid],
+                )
         # This intervention needs no donor. It remains valid even if an
         # independently sampled archive cannot be aligned to the host.
         if self.regime == "r3" and targets is not None and hasattr(model, "compute_edge_single"):
@@ -719,6 +756,19 @@ class _Evaluation:
             metrics.update(r3_causal_contrast(data["live"], data["copy"], data["joint"]))
             metrics.update(live_count=data["live"].numel(), copy_count=data["copy"].numel())
             metrics["r3_causal_contrast"] = metrics["causal_contrast"]
+            if "physical_hop" in data:
+                hop, flip = data["physical_hop"], data["physical_flip"]
+                before, after = _accuracy(data["physical_before"]), _accuracy(data["physical_after"])
+                metrics["physical_edge_drop"] = {
+                    "queries_with_hop": hop.sum().item(),
+                    "paid_changed": data["physical_paid"].sum().item(),
+                    "pred_flips": flip.sum().item(),
+                    "no_hop_flips": (flip & ~hop).sum().item(),
+                    "acc_before": before, "acc_after": after, "delta_acc": before - after,
+                    "df_flips": (flip & data["physical_df"]).sum().item(),
+                    "all_off_acc": _accuracy(data["physical_off"]),
+                    "all_off_flips": data["physical_off_flip"].sum().item(),
+                }
             metrics["ic_edge_single"] = None
             if "single_ab" in data:
                 values = [data["single_" + key] for key in ("base", "pred", "host", "expected", "branch")]
@@ -728,9 +778,12 @@ class _Evaluation:
                 metrics["ic_edge_single"] = single
         if self.regime == "r5":
             metrics.update(_r5_metrics(hit, data["goal"], data["preference"]))
+            if len(self.preferences) > 1:
+                metrics["pair_evaluations"] = self.pair_evaluations
         if self.swap_pairs or self.unaligned_pairs:
-            metrics["interchange_pairs"] = self.swap_pairs
-            metrics["unaligned_pairs"] = self.unaligned_pairs
+            # Donor scenes and alignment are fixed across a preference sweep.
+            metrics["interchange_pairs"] = self.swap_pairs // len(self.preferences)
+            metrics["unaligned_pairs"] = self.unaligned_pairs // len(self.preferences)
         if self.swap_pairs:
             # Use the same donor-redirection opportunities for every control.
             metrics["interchange"] = {
@@ -749,7 +802,8 @@ def _write_json(path: Path, report: dict) -> None:
 def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
     model.eval()
     start = _clock(device)
-    cells = {(length, r): _Evaluation(r) for length in args.eval_lens for r in regimes}
+    cells = {(length, r): _Evaluation(r, r5_eval_all_prefs=args.r5_eval_all_prefs)
+             for length in args.eval_lens for r in regimes}
     pending_swaps = defaultdict(list)
     prefix = min(args.diag_prefix_pairs, args.eval_pairs)
     diagnostic = args.output_json.with_suffix(".diag_64.json")
@@ -770,7 +824,7 @@ def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
         for (length, regime), cell in cells.items():
             while cell.pairs < count:
                 # Keep the held-out sample stream fixed even if the prefix
-                # boundary falls inside a batch. Score each episode once.
+                # boundary falls inside a batch.
                 batch_id, skip = divmod(cell.pairs, args.batch_pairs)
                 size = min(args.batch_pairs - skip, count - cell.pairs)
                 seed = (args.seed << 32) + 1_000_000 + batch_id
@@ -778,15 +832,20 @@ def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
                     regime, batch_pairs=skip + size, seq_len=length, cfg=cfg,
                     seed=seed, split=args.eval_split, variant=args.variant, device=device,
                 )
-                public = _rows(batch.public, slice(2 * skip, None)) if skip else batch.public
-                with _autocast(device, amp):
-                    result = model(public, return_trace=regime != "r3")
+                scene = _rows(batch.public, slice(2 * skip, None)) if skip else batch.public
                 remaining = args.interchange_pairs - cell.pairs
-                pred, labels = cell.update(public, batch.targets, result, 2 * skip)
-                if remaining > 0:
-                    donor_seed = (args.seed << 32) + 2_000_000 + cell.pairs
-                    pending_swaps[cell].append((public, pred, labels, min(size, remaining), donor_seed,
-                                                batch.targets if regime == "r3" else None, 2 * skip))
+                donor_seed = (args.seed << 32) + 2_000_000 + cell.pairs + size
+                for pref in cell.preferences:
+                    public = scene
+                    if pref is not None:
+                        weights = scene.preference.new_tensor(pref).expand_as(scene.preference)
+                        public = replace(scene, preference=weights)
+                    with _autocast(device, amp):
+                        result = model(public, return_trace=regime != "r3")
+                    pred, labels = cell.update(public, batch.targets, result, 2 * skip)
+                    if remaining > 0:
+                        pending_swaps[cell].append((public, pred, labels, min(size, remaining), donor_seed,
+                                                    batch.targets if regime == "r3" else None, 2 * skip))
             if not provisional:
                 with _autocast(device, amp):
                     for *request, targets, first_row in pending_swaps.pop(cell, []):
@@ -812,18 +871,21 @@ def main(argv: list[str] | None = None) -> None:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     cfg = Config(width=args.width, state_dim=args.state_dim, page=args.page, top_pages=args.top_pages)
-    model = build_arm(args.arm, cfg, args.ablation_flags, use_reopen=args.use_reopen).to(device)
+    model = build_arm(args.arm, cfg, args.ablation_flags, use_reopen=args.use_reopen,
+                      use_address_sketch=args.public_address_sketch).to(device)
     regimes = REGIMES if args.regime == "all" else (args.regime,)
     step, train_sec = _train(model, cfg, args, regimes, device, amp)
     params = inspect.signature(sample_batch).parameters
     metadata = {
         "arm": args.arm, "regime": args.regime, "seed": args.seed, "config": asdict(cfg),
         "ablation_flags": args.ablation_flags, "use_reopen": args.use_reopen,
+        "public_address_sketch": args.public_address_sketch,
         "train_len": args.train_len, "steps": step, "batch_pairs": args.batch_pairs, "lr": args.lr,
         "phases": args.phases, "variant": args.variant, "eval_split": args.eval_split,
         "sampler_support": {name: name in params for name in ("variant", "curriculum_phase")},
         "grad_clip": args.grad_clip, "lambda_route": args.lambda_route,
         "lambda_event": args.lambda_event, "r5_goal_loss": args.r5_goal_loss,
+        "r5_eval_all_prefs": args.r5_eval_all_prefs,
         "eval_lens": args.eval_lens, "diag_prefix_pairs": min(args.diag_prefix_pairs, args.eval_pairs),
         "interchange_pairs": min(args.interchange_pairs, args.eval_pairs),
         "train_sec": train_sec, "param_count": sum(p.numel() for p in model.parameters()),
