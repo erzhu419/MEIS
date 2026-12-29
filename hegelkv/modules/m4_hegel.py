@@ -7,6 +7,7 @@ the next hop without applying a second input transformation.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 from torch import Tensor, nn
@@ -72,6 +73,20 @@ def poincare_distance(x: Tensor, y: Tensor, c: Tensor | float) -> Tensor:
 def _distance(x: Tensor, y: Tensor, c: Tensor) -> Tensor:
     s = _sinh_half_distance(x, y, c)
     return (2 / c.sqrt()) * torch.asinh(s.squeeze(-1))
+
+
+def _score_distance2(
+    q: Tensor, point: Tensor, standalone_peer: Tensor | bool, distance2: Callable[[Tensor], Tensor]
+) -> Tensor:
+    # For standalone peers x = b, so measuring from the transported point
+    # cancels the donor. Keep that point for expansion. Non-edges already use q.
+    if not isinstance(standalone_peer, Tensor):
+        return distance2(q if standalone_peer else point)
+    peer = standalone_peer.to(device=q.device, dtype=torch.bool)
+    if peer.ndim == 3:
+        peer = peer.squeeze(-1)
+    # Select distances so affine gradients still accumulate directly at point.
+    return torch.where(peer, distance2(q), distance2(point))
 
 
 def log_frame(a: Tensor, x: Tensor, c: Tensor | float) -> Tensor:
@@ -241,6 +256,7 @@ class PoincareWormholeBridge(nn.Module):
             if "is_edge" in params:
                 edge = edge | params["is_edge"].bool()
             edge = edge & slate.valid
+            standalone_peer = params.get("standalone_peer", False)
             q, x = q.float().unsqueeze(1), slate.features.float()
             a = params.get("anchor_a", self.origin).float()
             b = params.get("anchor_b", x).float()
@@ -252,7 +268,9 @@ class PoincareWormholeBridge(nn.Module):
                 # Leave headroom for squaring and division by the minimum
                 # temperature. Only the metrics need this FP32 overflow guard.
                 limit = q.new_tensor(1e16)
-                distance2 = _cap_norm(transformed - x, limit).square().sum(-1)
+                distance2 = _score_distance2(
+                    q, transformed, standalone_peer, lambda p: _cap_norm(p - x, limit).square().sum(-1)
+                )
                 q, a, z = (_cap_norm(t, limit) for t in (q, a, z))
             else:
                 c = self.c
@@ -260,7 +278,7 @@ class PoincareWormholeBridge(nn.Module):
                 z = _log_frame(a, q, c)
                 moved = _exp_frame(b, self._transport(z, slate), c)
                 point = torch.where(edge.unsqueeze(-1), moved, q)
-                distance2 = _distance(point, x, c).square()
+                distance2 = _score_distance2(q, point, standalone_peer, lambda p: _distance(p, x, c).square())
                 transformed = _log_frame(q.new_zeros(()), point, c)
 
             temp = F.softplus(self.raw_temp.float()) + 1e-4
