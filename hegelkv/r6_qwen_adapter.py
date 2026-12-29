@@ -7,13 +7,14 @@ the initial binding at M_F. Only the evaluator owns the two codebooks.
 
 paired_route_acc requires both final live pages. unrelated_ctrl_acc scores
 each world's final control, and route_exact_acc scores all nine top-1 page
-decisions per world. A stop or fallback misses. Timings cover v3 execution
-on cached features. The end-to-end train/eval totals include extraction.
+decisions per world. A stop or fallback misses. Per-length timings split
+batch construction and frozen extraction, optional frontend projection,
+and warmed executor forwards on cached features (including the trace).
 """
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -21,7 +22,8 @@ import random
 from typing import Sequence
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
+from torch.nn import functional as F
 
 from .bench_suite import Targets
 from .interface import Config, FrozenStreams, Kind, PublicBatch
@@ -33,6 +35,7 @@ from .train_eval import (
 
 R6_CONFIG = Config(page=64, local_window=512, top_pages=1)
 _LIVE, _CONTROL, _COPY = 3, 7, 8
+_SYNTHETIC_DIM = 16
 
 
 @dataclass(frozen=True)
@@ -158,6 +161,10 @@ def _load_qwen(path: Path, device: torch.device):
     return tokenizer, model
 
 
+class _EarlyExit(Exception):
+    """The frozen decoder has produced the last feature R6 needs."""
+
+
 def _encode(context: Tensor, lexical: Tensor, backbone, table: Tensor | None) -> Tensor:
     """Capture zero-based decoder block 12 and the separate lexical embedding."""
     if table is not None:
@@ -172,10 +179,13 @@ def _encode(context: Tensor, lexical: Tensor, backbone, table: Tensor | None) ->
 
         def capture(_layer, _args, output):
             captured.append(output[0] if isinstance(output, tuple) else output)
+            raise _EarlyExit
 
         hook = backbone.layers[12].register_forward_hook(capture)
         try:
             backbone(input_ids=context, use_cache=False, output_hidden_states=False)
+        except _EarlyExit:
+            pass
         finally:
             hook.remove()
         h12, = captured
@@ -231,7 +241,7 @@ def build_r6_public_batch(
     archive = _archive_length(length, cfg, backbone is None)
     table = None
     if backbone is None:
-        table = torch.randn(512, 16, generator=torch.Generator().manual_seed(625)).to(device)
+        table = torch.randn(512, _SYNTHETIC_DIM, generator=torch.Generator().manual_seed(625)).to(device)
 
     def encode(ctx, lex):
         return _encode(ctx.to(device), lex.to(device), backbone, table)
@@ -255,10 +265,7 @@ def build_r6_public_batch(
         torch.cat(writers), torch.cat(neutral), schedule(question), schedule(valid.to(device)),
         torch.stack(excluded).repeat_interleave(2, 0),
     )
-    # M5 charges 0.1 per selected view in both budget dimensions, including
-    # directory moves in the terminal slate. Leave room for a beam of these
-    # charges. The executor independently caps physical reads at top_pages=1.
-    budget = torch.tensor([1., float(cfg.page)], device=device) + 0.1 * cfg.beam
+    budget = torch.tensor([1., float(cfg.page)], device=device)
     public = PublicBatch(
         tokens=None, frozen=streams, cut=cut, valid=torch.ones_like(cut, dtype=torch.bool),
         goal_id=torch.zeros_like(cut), preference=torch.full((n, q, 3), 1/3, device=device),
@@ -304,38 +311,228 @@ def make_synthetic_r6_batch(
     return build_r6_public_batch(pairs, cfg, device=device)
 
 
-def _train(model, batch, args, device, amp):
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+def _rms_norm(x: Tensor) -> Tensor:
+    x = x.float()
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+
+
+class KVBind16Frontend(nn.Module):
+    """Map redacted h12 || h0 to the same width-sized streams for every arm.
+
+    input_dim is the width of one backbone stream. Only the contextual
+    features control attention. Lexical values share fixed projections
+    between writer and questions (entity) or archive (address).
+    """
+
+    def __init__(self, input_dim: int, cfg: Config = R6_CONFIG, seed: int = 1):
+        super().__init__()
+        self.page = cfg.page
+        width = cfg.width
+        # Arm constructors consume different numbers of random draws. Isolate
+        # both the learned initialization and the frozen lexical bases.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(seed)
+            self.register_buffer("entity", nn.init.orthogonal_(torch.empty(width, input_dim)))
+            self.register_buffer("address", nn.init.orthogonal_(torch.empty(width, input_dim)))
+            self.control = nn.Linear(input_dim, width, bias=False)
+            self.binding_qk = nn.Linear(width, 4 * width, bias=False)
+            self.binding_out = nn.Linear(2 * width, width, bias=False)
+            self.address_gate = nn.Linear(input_dim, 1)
+            self.question_gate = nn.Linear(input_dim, 1, bias=False)
+        pos = torch.arange(cfg.page)
+        lag = pos[:, None] - pos[None, :]
+        # A W16 window contains the current token and up to 15 predecessors.
+        self.register_buffer("causal", (lag > 0) & (lag < 16), persistent=False)
+
+    @staticmethod
+    def _split(x):
+        control, identity = x.chunk(2, dim=-1)
+        return _rms_norm(control), _rms_norm(identity)
+
+    def _writer(self, packed):
+        n, length, _ = packed.shape
+        control, identity = self._split(packed)
+        context = self.control(control)
+        width = context.size(-1)
+        # One head binds entities, one binds addresses. Reset at every page
+        # so the notice cannot propagate into the common continuation.
+        values = torch.stack((F.linear(identity, self.entity),
+                              F.linear(identity, self.address)), dim=2)
+        pad = -length % self.page
+        qk = self.binding_qk(context)
+        if pad:
+            values = F.pad(values, (0, 0, 0, 0, 0, pad))
+            qk = F.pad(qk, (0, 0, 0, pad))
+        values = values.reshape(-1, self.page, 2, width).transpose(1, 2)
+        query, key = qk.reshape(-1, self.page, 2, 2, width).unbind(2)
+        # The first token has no predecessors. Skip its all-masked softmax
+        # entirely and retain the current lexical value via the residual.
+        past = F.scaled_dot_product_attention(
+            query.transpose(1, 2)[:, :, 1:], key.transpose(1, 2), values,
+            attn_mask=self.causal[1:],
+        )
+        bound = (values + F.pad(past, (0, 0, 1, 0))).transpose(1, 2)
+        return context + self.binding_out(bound.reshape(n, length + pad, -1)[:, :length])
+
+    def forward(self, streams: FrozenStreams) -> FrozenStreams:
+        writer = self._writer(streams.writer)
+        ctrl, lex = self._split(streams.neutral_address)
+        neutral = self.address_gate(ctrl).sigmoid() * F.linear(lex, self.address)
+        valid = streams.question_valid
+        ctrl, lex = self._split(streams.questions.masked_fill(~valid[..., None], 0))
+        logits = self.question_gate(ctrl).squeeze(-1).float().masked_fill(~valid, -torch.inf)
+        # If a whole prompt is padding, its masked lexical values pool to zero.
+        weights = logits.masked_fill(~valid.any(-1, keepdim=True), 0.).softmax(-1)
+        questions = (weights[..., None] * F.linear(lex, self.entity)).sum(2, keepdim=True)
+        pooled_valid = torch.ones_like(questions[..., 0], dtype=torch.bool)
+        return FrozenStreams(writer, neutral, questions, pooled_valid, streams.excluded)
+
+
+def _live_eligible(public: PublicBatch, page: int) -> Tensor:
+    streams = public.frozen
+    count = streams.neutral_address.size(1) // page
+    end = (torch.arange(count, device=public.cut.device) + 1) * page
+    limit = public.cut[:, _LIVE].minimum(public.archive_end)
+    return (end <= limit[:, None]) & ~streams.excluded[:, :count]
+
+
+def _question_cosine(questions: Tensor, valid: Tensor) -> Tensor:
+    # In legacy mode reproduce the valid-token mean. KVBind has one pooled
+    # token already. Snapshot and live deliberately refer to the same entity.
+    valid = valid[..., None]
+    pooled = questions.float().masked_fill(~valid, 0).sum(2) / valid.sum(2).clamp_min(1)
+    return F.cosine_similarity(pooled[:, _LIVE], pooled[:, _CONTROL], dim=-1)
+
+
+def _live_page_scores(public: PublicBatch, page: int) -> Tensor:
+    """Training only. Score all eligible neutral pages independently of the beam."""
+    streams = public.frozen
+    eligible = _live_eligible(public, page)
+    tokens = streams.neutral_address[:, :eligible.size(1) * page].float()
+    addresses = tokens.unflatten(1, (-1, page)).mean(2)
+    live = streams.questions[:, _LIVE].float()
+    scores = 10. * F.cosine_similarity(live, addresses, dim=-1)
+    return scores.masked_fill(~eligible, -torch.inf)
+
+
+def _other_world(x: Tensor) -> Tensor:
+    return x.view(-1, 2).flip(1).reshape(-1)
+
+
+def _frontend_loss(public: PublicBatch, gold: Tensor, args) -> Tensor:
+    """Supervise only after routing. No label enters the frontend or executor."""
+    loss = public.budget.new_zeros(())
+    if args.lambda_final_ce or args.lambda_pair:
+        scores = _live_page_scores(public, args.page)
+        live = gold[:, _LIVE]
+        if args.lambda_final_ce:
+            loss = loss + args.lambda_final_ce * F.cross_entropy(scores, live)
+        if args.lambda_pair:
+            # Matched questions and neutral pages give both worlds the same
+            # scores. Only the main route loss sees the writer's notice.
+            rows = torch.arange(len(live), device=live.device)
+            margin = scores[rows, live] - scores[rows, _other_world(live)]
+            loss = loss + args.lambda_pair * F.softplus(1. - margin).mean()
+    if args.lambda_qdiv:
+        cosine = _question_cosine(public.frozen.questions, public.frozen.question_valid)
+        loss = loss + args.lambda_qdiv * cosine.relu().square().mean()
+    return loss
+
+
+def _step_lr(step: int, steps: int, warmup: int, lr: float) -> float:
+    """One-based update index. Zero warmup preserves the constant schedule."""
+    if not warmup:
+        return lr
+    if step <= warmup:
+        return lr * step / warmup
+    progress = (step - warmup) / (steps - warmup)
+    return lr * (0.1 + 0.45 * (1. + math.cos(math.pi * progress)))
+
+
+def _train(model, batch, args, device, amp, frontend=None):
+    params = list(model.parameters())
+    if frontend is not None:
+        frontend.train()
+        params.extend(frontend.parameters())
+    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.amp.GradScaler(device.type, enabled=amp == "fp16")
     topology = type(model.topology).__module__.rsplit(".", 1)[-1]
     model.train()
     start = _clock(device)
-    for step in range(args.steps):
-        public, meta = batch("train", args.train_len, step * args.batch_pairs, args.batch_pairs)
+    last_loss = grad_norm = None
+    lengths = (length for count, length in args.curriculum for _ in range(count))
+    for step, length in enumerate(lengths, start=1):
+        public, meta = batch("train", length, (step - 1) * args.batch_pairs, args.batch_pairs)
+        optimizer.param_groups[0]["lr"] = _step_lr(step, args.steps, args.warmup_steps, args.lr)
         optimizer.zero_grad(set_to_none=True)
         with _autocast(device, amp):
+            if frontend is not None:
+                public = replace(public, frozen=frontend(public.frozen))
             result = model(public, return_trace=True)
             spans = _candidate_spans(result.route, model.cfg, public, topology)
             loss = compute_total_loss(result, meta["targets"], model.cfg, lambda_route=1.,
                                       candidate_spans=spans)
+        if frontend is not None:
+            loss = loss + _frontend_loss(public, meta["gold_pages"], args)
         if not torch.isfinite(loss):
-            raise ValueError(f"non-finite R6 loss at step {step + 1}")
+            raise ValueError(f"non-finite R6 loss at step {step}")
         scaler.scale(loss).backward()
+        if args.grad_clip or step == args.steps:
+            scaler.unscale_(optimizer)
+            if args.grad_clip:
+                norm = nn.utils.clip_grad_norm_(params, args.grad_clip)
+            else:
+                norm = torch.stack([p.grad.norm() for p in params if p.grad is not None]).norm()
+            if step == args.steps:
+                last_loss, grad_norm = loss.item(), norm.item()
         scaler.step(optimizer)
         scaler.update()
         del public, result, loss
-    return _clock(device) - start
+    return dict(train_sec=_clock(device) - start, last_loss=last_loss, grad_norm=grad_norm)
+
+
+def _trace_margins(trace, gold: Tensor) -> Tensor:
+    """Compare final live leaves only when both were scored in the same slate."""
+    valid = trace.valid[:, _LIVE] & (trace.kind[:, _LIVE] == Kind.LEAF)
+    ids = trace.ids[:, _LIVE]
+    scores = trace.scores[:, _LIVE].float()
+
+    def leaf_score(page):
+        mask = valid & (ids == page[:, None, None])
+        return scores.masked_fill(~mask, -torch.inf).amax(-1)
+
+    live = gold[:, _LIVE]
+    correct = leaf_score(live)
+    stale = leaf_score(_other_world(live))
+    both = correct.isfinite() & stale.isfinite()
+    return correct[both] - stale[both]
 
 
 @torch.no_grad()
-def _evaluate(model, batch, length, args, device, amp):
+def _evaluate(model, batch, length, args, device, amp, frontend=None):
     model.eval()
+    if frontend is not None:
+        frontend.eval()
     telemetry = TelemetryAccumulator()
     hits, fresh_hits, latencies = [], [], []
+    switches, margins, cosines, baselines = [], [], [], []
+    extract_sec = frontend_sec = 0.
     for offset in range(0, args.eval_pairs, args.batch_pairs):
         size = min(args.batch_pairs, args.eval_pairs - offset)
+        start = _clock(device)
         public, meta = batch("dev", length, offset, size)
+        extract_sec += _clock(device) - start
+        if not offset:
+            # Sample the first batch before either stream is normalized.
+            h12, h0 = public.frozen.writer.chunk(2, -1)
+            h12_rms = h12.float().square().mean().sqrt().item()
+            h0_rms = h0.float().square().mean().sqrt().item()
+            del h12, h0
         with _autocast(device, amp):
+            if frontend is not None:
+                start = _clock(device)
+                public = replace(public, frozen=frontend(public.frozen))
+                frontend_sec += _clock(device) - start
             if not offset:
                 model(public, return_trace=True)  # warm up this length
             start = _clock(device)
@@ -346,26 +543,43 @@ def _evaluate(model, batch, length, args, device, amp):
         leaf = trace.valid & trace.chosen & (trace.kind == Kind.LEAF)
         selected = trace.ids.masked_fill(~leaf, -1).amax((-1, -2))
         hits.append((selected == meta["gold_pages"]).cpu())
+        live = selected[:, _LIVE].cpu().view(size, 2)
+        switches.append((live >= 0).all(1) & (live[:, 0] != live[:, 1]))
+        margins.append(_trace_margins(trace, meta["gold_pages"]).cpu())
+        questions = model._frozen_features(public.frozen.questions)
+        cosines.append(_question_cosine(questions, public.frozen.question_valid).cpu())
         # Redaction makes the public cache identical after a private rebind.
         # Check the routed page against the fresh codebook outside the model.
         pages = meta["payload_positions"] // model.cfg.page
-        routed = selected[:, _LIVE].cpu().view(size, 2, 1) == pages[:, None]
+        eligible = _live_eligible(public, model.cfg.page)[::2].cpu()
+        baselines.append(eligible.gather(1, pages).sum(1).double().reciprocal())
+        routed = live[:, :, None] == pages[:, None]
         matches = (meta["fresh_payloads"][:, None] == meta["fresh_answers"][:, :, None]).all(-1)
         fresh_hits.append((routed & matches).any(-1))
         del public, result
 
     hit = torch.cat(hits)
+    final = hit[:, _LIVE].view(-1, 2)
+    margin = torch.cat(margins)
     summary = compute_summary_metrics(telemetry)
     metrics = {key: summary[key] for key in (
         "joint_route_peak", "joint_remote_peak", "joint_local_peak", "max_width_envelope",
         "hop_rate", "early_stop_rate",
     )}
     metrics.update(
-        paired_route_acc=hit[:, _LIVE].view(-1, 2).all(1).float().mean().item(),
+        h12_rms_pre=h12_rms, h0_rms_pre=h0_rms,
+        live_vs_unrel_q_cos=torch.cat(cosines).mean().item(),
+        paired_route_acc=final.all(1).float().mean().item(),
+        paired_switch_rate=torch.cat(switches).float().mean().item(),
+        reaffirm_final_acc=final[:, 0].float().mean().item(),
+        revise_final_acc=final[:, 1].float().mean().item(),
+        correct_vs_stale_margin=margin.mean().item() if margin.numel() else None,
+        uniform_record_baseline=torch.cat(baselines).mean().item(),
         unrelated_ctrl_acc=hit[:, _CONTROL].float().mean().item(),
         route_exact_acc=hit.float().mean().item(),
         copy_route_acc=hit[:, _COPY].float().mean().item(),
         fresh_page_hit_rate=torch.cat(fresh_hits).float().mean().item(),
+        extract_sec=extract_sec, frontend_sec=frontend_sec, route_sec=sum(latencies) / 1000,
         mean_latency_ms=sum(latencies) / len(latencies),
         p95_latency_ms=sorted(latencies)[math.ceil(.95 * len(latencies)) - 1],
         archive_end=_archive_length(length, model.cfg, args.synthetic),
@@ -389,6 +603,10 @@ def _run(args):
     model = build_arm(args.arm, cfg).to(device)
     if not args.synthetic:
         tokenizer, backbone = _load_qwen(args.model_path, device)
+    frontend = None
+    if args.frozen_frontend == "kvbind16":
+        input_dim = _SYNTHETIC_DIM if args.synthetic else backbone.get_input_embeddings().embedding_dim
+        frontend = KVBind16Frontend(input_dim, cfg, args.seed).to(device)
 
     def batch(split, length, offset, count):
         seed = random.Random(f"v3/r6/{split}/{args.seed}/{length}").getrandbits(63)
@@ -399,20 +617,39 @@ def _run(args):
                  for i in range(offset, offset + count)]
         return build_r6_public_batch(pairs, cfg, device=device, backbone=backbone)
 
-    elapsed = _train(model, batch, args, device, amp)
+    training = _train(model, batch, args, device, amp, frontend)
     start = _clock(device)
-    results = {str(length): _evaluate(model, batch, length, args, device, amp)
+    results = {str(length): _evaluate(model, batch, length, args, device, amp, frontend)
                for length in args.eval_lens}
+    params = sum(p.numel() for p in model.parameters())
+    if frontend is not None:
+        params += sum(p.numel() for p in frontend.parameters())
     return dict(
         arm=args.arm, mode="synthetic" if args.synthetic else "qwen", seed=args.seed,
         steps=args.steps, train_len=args.train_len, eval_lens=args.eval_lens,
-        train_sec=elapsed, eval_sec=_clock(device) - start, eval_results=results,
+        frozen_frontend=args.frozen_frontend, curriculum=args.curriculum,
+        warmup_steps=args.warmup_steps, grad_clip=args.grad_clip, weight_decay=args.weight_decay,
+        lambda_final_ce=args.lambda_final_ce, lambda_pair=args.lambda_pair, lambda_qdiv=args.lambda_qdiv,
+        **training, eval_sec=_clock(device) - start, eval_results=results,
         peak_vram_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
-        param_count=sum(p.numel() for p in model.parameters()), device=str(device), amp=amp,
+        param_count=params, device=str(device), amp=amp,
         width=cfg.width, state_dim=cfg.state_dim, page=cfg.page, local_window=cfg.local_window,
         top_pages=cfg.top_pages, batch_pairs=args.batch_pairs, eval_pairs=args.eval_pairs, lr=args.lr,
         latency_scope="warmed executor forward per batch on cached features, including trace",
     )
+
+
+def _curriculum(value: str) -> list[tuple[int, int]]:
+    try:
+        stages = []
+        for stage in value.split(","):
+            steps, length = map(int, stage.split(":"))
+            if min(steps, length) < 1:
+                raise ValueError
+            stages.append((steps, length))
+        return stages
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected positive steps:seq_len pairs, e.g. 100:2048,300:4096") from error
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -421,9 +658,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model-path", type=Path, help="Local Qwen2.5-1.5B-Instruct directory")
     parser.add_argument("--synthetic", action="store_true", help="Use deterministic mock caches")
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=2)
+    parser.add_argument("--steps", type=int, help="Updates (default 2 or sum of curriculum steps)")
     parser.add_argument("--batch-pairs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--frozen-frontend", choices=("legacy", "kvbind16"), default="legacy")
+    parser.add_argument("--curriculum", type=_curriculum, help="Comma-separated steps:seq_len stages")
+    parser.add_argument("--warmup-steps", type=int, default=0,
+                        help="Linear warmup then cosine decay to 10%% of peak LR (0 disables both)")
+    parser.add_argument("--grad-clip", type=float, default=0., help="Max gradient norm (0 disables)")
+    parser.add_argument("--weight-decay", type=float, default=0.)
+    parser.add_argument("--lambda-final-ce", type=float, default=0.)
+    parser.add_argument("--lambda-pair", type=float, default=0.)
+    parser.add_argument("--lambda-qdiv", type=float, default=0.)
     parser.add_argument("--train-len", type=int, default=4096)
     parser.add_argument("--eval-lens", type=int, nargs="+", default=[4096, 16384])
     parser.add_argument("--eval-pairs", type=int, default=2)
@@ -436,11 +682,23 @@ def main(argv: list[str] | None = None) -> None:
                         nargs="?", const="auto", default="auto")
     parser.add_argument("--output-json", type=Path)
     args = parser.parse_args(argv)
+    if args.steps is None:
+        args.steps = sum(count for count, _ in args.curriculum) if args.curriculum else 2
+    if args.curriculum is None:
+        args.curriculum = [(args.steps, args.train_len)]
+    elif sum(count for count, _ in args.curriculum) != args.steps:
+        parser.error("--curriculum step counts must sum to --steps")
+    weights = (args.lambda_final_ce, args.lambda_pair, args.lambda_qdiv)
+    if args.warmup_steps < 0 or any(not math.isfinite(x) or x < 0
+                                    for x in (args.grad_clip, args.weight_decay, *weights)):
+        parser.error("warmup, clipping, weight decay and loss weights must be finite and nonnegative")
+    if any(weights) and args.frozen_frontend != "kvbind16":
+        parser.error("frontend losses require --frozen-frontend kvbind16")
     if not args.synthetic:
         if args.model_path is None or not args.model_path.is_dir():
             parser.error(f"--model-path must be an existing local Qwen directory (got {args.model_path}). "
                          "Use --synthetic for offline runs.")
-        if args.steps and args.train_len >= 16384:
+        if args.steps and any(length >= 16384 for _, length in args.curriculum):
             parser.error("R6 reserves 16K for evaluation")
     if (args.steps < 0 or min(args.batch_pairs, args.eval_pairs, args.train_len, *args.eval_lens) < 1
             or not math.isfinite(args.lr) or args.lr <= 0):
