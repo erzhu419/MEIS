@@ -1,0 +1,607 @@
+"""Train one MEIS v3 arm and evaluate it on paired, held-out episodes."""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import asdict, fields, replace
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import subprocess
+import tempfile
+import time
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from .interface import Config, ForwardResult, Kind, PublicBatch, ROLES, SLUGS, Trace
+from .metrics import (
+    TelemetryAccumulator,
+    compute_summary_metrics,
+    interchange_summary,
+    pareto_hypervolume_3d,
+    r3_causal_contrast,
+    worst_goal_floor,
+)
+
+if TYPE_CHECKING:
+    from .bench_suite import Targets
+
+
+REGIMES = ("r1", "r2", "r3", "r4", "r5")
+ARMS = ("b0_flat", "b1_symtree", *SLUGS, "m6_unified")
+
+
+def _candidate_spans(trace: Trace, cfg: Config, public: PublicBatch, topology: str) -> Tensor:
+    """Decode the native directories' stable IDs outside the forward pass.
+
+    The executor reports physical page ordinals for leaves. Interior IDs
+    instead describe the entire continuation, which can contain a gold page
+    even when the router never reaches that page.
+    """
+    ids = trace.ids.clamp_min(0)
+    if topology == "m2_vanilla":
+        # Triangular numbering: id = end * (end - 1) // 2 + start.
+        end = ((8 * ids + 1).double().sqrt() + 1).div(2).long()
+        start = ids - end * (end - 1) // 2
+    elif topology == "m2_hegel":
+        # Low 24 bits encode start, next 24 encode length. An edge to a
+        # physical page is normalized by the executor to a bare page ID.
+        mask = (1 << 24) - 1
+        start = ids & mask
+        end = start + ((ids >> 24) & mask).clamp_min(1)
+    else:
+        # Balanced directory, numbered level by level starting at the leaves.
+        pages = max(1, int(public.archive_end.max()) // cfg.page)
+        count, offsets, widths = pages, [0], [1]
+        while count > 1:
+            offsets.append(offsets[-1] + count)
+            widths.append(widths[-1] * cfg.fanout)
+            count = (count + cfg.fanout - 1) // cfg.fanout
+        offsets = ids.new_tensor(offsets)
+        level = torch.bucketize(ids, offsets[1:], right=True)
+        width = ids.new_tensor(widths)[level]
+        start = (ids - offsets[level]) * width
+        end = (start + width).clamp_max(pages)
+    leaf = trace.kind == Kind.LEAF
+    bounds = torch.stack((torch.where(leaf, ids, start), torch.where(leaf, ids + 1, end)), -1)
+    # Native accept_spans mark private evidence. A summary-only stop cannot
+    # supply those bytes, even when its subtree covers their page.
+    reads = leaf | (trace.kind == Kind.CHILD) | (trace.kind == Kind.EDGE)
+    return (bounds * cfg.page).masked_fill(~reads[..., None], -1)
+
+
+def _route_loss(trace: Trace, spans: Tensor, page: int, candidate_spans: Tensor | None) -> Tensor:
+    """Sum supervised decisions along a path, then average across queries."""
+    # The native leaf IDs are zero-based page ordinals. Both extents are
+    # half-open token intervals. Padding (-1, -1) never admits a candidate.
+    if candidate_spans is None:
+        start = trace.ids * page
+        end = start + page
+    else:
+        start, end = candidate_spans.unbind(-1)
+    lo, hi = spans[:, :, None, None].unbind(-1)
+    overlap = (lo >= 0) & (hi > lo) & (start[..., None] < hi) & (end[..., None] > lo)
+    accept = trace.valid & (trace.ids >= 0) & overlap.any(-1)
+    active = accept.any(-1)
+
+    # Drop misses and empty slates *before* logsumexp. A masked -inf minus
+    # -inf would leave NaNs in the backward pass even with a zero loss weight.
+    scores = trace.scores.float()[active]
+    valid_lse = scores.masked_fill(~trace.valid[active], -torch.inf).logsumexp(-1)
+    accept_lse = scores.masked_fill(~accept[active], -torch.inf).logsumexp(-1)
+    return (valid_lse - accept_lse).sum() / active.any(-1).sum().clamp_min(1)
+
+
+def compute_total_loss(
+    result: ForwardResult,
+    targets: Targets,
+    cfg: Config,
+    *,
+    lambda_route: float = 0.3,
+    lambda_event: float = 0.2,
+    lambda_aux: float = 1.0,
+    candidate_spans: Tensor | None = None,
+) -> Tensor:
+    """Compute the supervised scalar without passing targets to the model.
+
+    Page-only traces use physical page IDs. For a tree, candidate_spans
+    supplies half-open token intervals with shape [N, Q, S, C, 2].
+    """
+    answers = targets.answers.masked_fill(~targets.slot_mask, -100)
+    ignored = answers == -100
+    # An ignored slot can have an entirely masked vocabulary.
+    logits = result.logits.float().masked_fill(ignored[..., None], 0.0)
+    task_ce = F.cross_entropy(
+        logits.flatten(0, 2), answers.flatten(), ignore_index=-100, reduction="sum"
+    ) / (~ignored).sum().clamp_min(1)
+
+    route_lse = task_ce.new_zeros(())
+    if result.route is not None and targets.accept_spans is not None:
+        route_lse = _route_loss(result.route, targets.accept_spans, cfg.page, candidate_spans)
+
+    event_bce = task_ce.new_zeros(())
+    if result.event_logits is not None and targets.event_labels is not None:
+        logits = result.event_logits.float()
+        labels = targets.event_labels.float()
+        if result.event_pos is not None:
+            # Compacted rows may have different numbers of events.
+            pos = result.event_pos
+            labels = labels.gather(1, pos.clamp_min(0))
+            logits, labels = logits[pos >= 0], labels[pos >= 0]
+        event_bce = F.binary_cross_entropy_with_logits(
+            logits, labels, reduction="sum"
+        ) / max(1, logits.numel())
+
+    return task_ce + lambda_route * route_lse + lambda_event * event_bce + lambda_aux * result.aux_loss
+
+
+def build_arm(
+    arm: str, cfg: Config, ablation_flags: dict | None = None, *, use_reopen: bool = False
+) -> nn.Module:
+    """Import just the requested arm's dependencies, including on partial checkouts."""
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm {arm!r}")
+    if arm in ("b0_flat", "b1_symtree"):
+        if arm == "b0_flat":
+            from .baselines import build_b0_flat as build
+        else:
+            from .baselines import build_b1_symtree as build
+
+        model = build(cfg)
+        if use_reopen:
+            model.use_reopen = True
+        return model
+
+    from .executor import HegelKVExecutor
+    from .interface import build_plugin
+
+    flags = dict(ablation_flags or {})
+    components = [arm]
+    if arm == "m6_unified":
+        components = flags.pop("components", [slug for slug in SLUGS if slug.endswith("_hegel")])
+        if isinstance(components, str):
+            components = [slug.strip() for slug in components.split(",")]
+
+    hooks = {}
+    for slug in components:
+        if slug not in SLUGS:
+            raise ValueError(f"unknown component {slug!r}")
+        role = ROLES[int(slug[1]) - 1]
+        if role in hooks:
+            raise ValueError(f"multiple components for role {role}")
+        kwargs = flags.get(slug, {}) if arm == "m6_unified" else flags
+        hooks[role] = build_plugin(slug, cfg, **kwargs)
+    if use_reopen:
+        hooks["use_reopen"] = True
+    return HegelKVExecutor(cfg, **hooks)
+
+
+@contextmanager
+def _atomic_output(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def save_checkpoint(
+    path: str | Path, model: nn.Module, optimizer: torch.optim.Optimizer,
+    step: int, elapsed_sec: float, *, scaler: torch.amp.GradScaler | None = None,
+) -> None:
+    """Atomically publish a completed optimizer step, including RNG streams."""
+    # Keep the payload loadable with weights_only=True (no pickled ndarray).
+    algorithm, keys, *rest = np.random.get_state()
+    state = {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "step": step,
+        "elapsed_sec": elapsed_sec,
+        "python_rng": random.getstate(),
+        "numpy_rng": (algorithm, keys.tolist(), *rest),
+        "torch_rng": torch.get_rng_state(),
+        "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else [],
+    }
+    with _atomic_output(Path(path)) as tmp:
+        torch.save(state, tmp)
+
+
+def load_checkpoint(
+    path: str | Path, model: nn.Module, optimizer: torch.optim.Optimizer,
+    *, scaler: torch.amp.GradScaler | None = None,
+) -> tuple[int, float]:
+    """Restore after constructing the model so initialization cannot perturb resume."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    if scaler is not None and state["scaler"]:
+        scaler.load_state_dict(state["scaler"])
+    random.setstate(state["python_rng"])
+    np.random.set_state(state["numpy_rng"])
+    torch.set_rng_state(state["torch_rng"])
+    if state["cuda_rng"] and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda_rng"][:torch.cuda.device_count()])
+    return state["step"], state["elapsed_sec"]
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arm", required=True, choices=ARMS)
+    parser.add_argument("--regime", choices=(*REGIMES, "all"), default="all")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--train-len", type=int, default=4096)
+    parser.add_argument("--eval-lens", type=int, nargs="+", default=[4096, 16384])
+    parser.add_argument("--steps", type=int, default=400)
+    parser.add_argument("--batch-pairs", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--eval-pairs", type=int, default=256)
+    parser.add_argument("--diag-prefix-pairs", type=int, default=64)
+    parser.add_argument("--ckpt-dir", type=Path)
+    parser.add_argument("--resume-from", type=Path)
+    parser.add_argument("--output-json", type=Path)
+    parser.add_argument("--ablation-flags", type=json.loads, default="{}")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--amp", choices=("auto", "none", "bf16", "fp16"), default="auto")
+    parser.add_argument("--width", type=int, default=64)
+    parser.add_argument("--state-dim", type=int, default=32)
+    parser.add_argument("--page", type=int, default=16)
+    parser.add_argument("--use-reopen", action="store_true")
+    parser.add_argument("--interchange-pairs", type=int, default=16)
+    parser.add_argument("--save-every", type=int, default=100)
+    args = parser.parse_args(argv)
+    if not isinstance(args.ablation_flags, dict):
+        parser.error("--ablation-flags must be a JSON object")
+    if min(args.train_len, *args.eval_lens, args.batch_pairs, args.eval_pairs) < 1:
+        parser.error("sequence lengths, batch size and evaluation size must be positive")
+    if min(args.steps, args.diag_prefix_pairs, args.interchange_pairs, args.save_every) < 0:
+        parser.error("step, diagnostic, interchange and save counts must be nonnegative")
+    if args.ckpt_dir is None:
+        args.ckpt_dir = Path("runs") / f"{args.arm}_{args.regime}_seed{args.seed}"
+    if args.output_json is None:
+        args.output_json = args.ckpt_dir / "results.json"
+    return args
+
+
+def _resolve_amp(device: torch.device, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if device.type == "cuda":
+        capability = torch.cuda.get_device_capability(device)
+        if capability[0] >= 8:
+            return "bf16"
+        if capability == (7, 5):
+            return "fp16"
+    return "none"
+
+
+def _autocast(device: torch.device, amp: str):
+    dtype = torch.bfloat16 if amp == "bf16" else torch.float16
+    return torch.autocast(device.type, dtype=dtype, enabled=amp != "none")
+
+
+def _clock(device: torch.device) -> float:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    return time.perf_counter()
+
+
+def _commit_sha() -> str | None:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent,
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _train(model, cfg, args, regimes, device, amp) -> tuple[int, float]:
+    from .bench_suite import sample_batch
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    scaler = torch.amp.GradScaler(device.type, enabled=amp == "fp16")
+    step, elapsed = 0, 0.0
+    if args.resume_from:
+        step, elapsed = load_checkpoint(args.resume_from, model, optimizer, scaler=scaler)
+    topology = type(getattr(model, "topology", None)).__module__.rsplit(".", 1)[-1]
+    model.train()
+    start = _clock(device)
+    # One optimizer and a deterministic round-robin schedule across regimes.
+    # Resume uses the completed step count for both the regime and data seed.
+    while step < args.steps:
+        batch = sample_batch(
+            regimes[step % len(regimes)], batch_pairs=args.batch_pairs, seq_len=args.train_len,
+            cfg=cfg, seed=(args.seed << 32) + step, split="train", device=device,
+        )
+        optimizer.zero_grad(set_to_none=True)
+        with _autocast(device, amp):
+            result = model(batch.public, return_trace=True)
+            spans = None
+            if result.route is not None and args.arm != "b0_flat":
+                spans = _candidate_spans(result.route, cfg, batch.public, topology)
+            loss = compute_total_loss(result, batch.targets, cfg, candidate_spans=spans)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        step += 1
+        if step == 1 or step % 10 == 0 or step == args.steps:
+            print(f"SCHEDULEURM_PROGRESS step={step}/{args.steps} loss={loss.item():.7g}", flush=True)
+        if step == args.steps or (args.save_every and step % args.save_every == 0):
+            save_checkpoint(
+                args.ckpt_dir / "ckpt_latest.pt", model, optimizer, step,
+                elapsed + (_clock(device) - start), scaler=scaler,
+            )
+    return step, elapsed + (_clock(device) - start)
+
+
+def _accuracy(hits: Tensor) -> float:
+    return hits.sum().item() / max(1, hits.numel())
+
+
+def _r3_indicators(pred, labels, hit, branch, crossed, live_path) -> dict[str, Tensor]:
+    """Compare B and E across the source edit, holding the local edit fixed."""
+    source, local = crossed.unbind(-1)
+    # The generator permutes the prompts. Match by branch and edit, not position.
+    probe = (branch == 0) | (branch == 1)
+    valid = probe & (labels != -100).any(-1)
+    match = (
+        (valid & (source == 0))[:, :, None] & (valid & (source == 1))[:, None, :]
+        & (local[:, :, None] == local[:, None, :])
+        & (branch[:, :, None] == branch[:, None, :])
+    )
+    row, before, after = match.nonzero(as_tuple=True)
+    live = live_path[row, after].bool()
+    # R3 has one scalar answer. Count a live change only if both endpoints
+    # are right. D/F controls enter joint correctness, never the copy rate.
+    changed = labels[row, before, 0] != labels[row, after, 0]
+    flipped = pred[row, before, 0] != pred[row, after, 0]
+    return {
+        "live": (hit[row, before] & hit[row, after])[live & changed],
+        "copy": flipped[~live & ~changed],
+    }
+
+
+def _r5_metrics(hit: Tensor, goal: Tensor, preference: Tensor) -> dict:
+    # Aggregate *within* a preference over all scenes before forming triples.
+    # Mixing different preferences could create an unattainable Pareto point.
+    points = []
+    by_preference = []
+    for pref in preference.unique(dim=0):
+        group = (preference == pref).all(-1)
+        samples = [hit[group & (goal == g)] for g in range(3)]
+        if all(sample.numel() for sample in samples):
+            point = tuple(_accuracy(sample) for sample in samples)
+            points.append(point)
+            by_preference.append({"preference": pref.tolist(), "accuracy": point})
+    return {
+        "goal_accuracy": [_accuracy(hit[goal == g]) for g in range(3)],
+        "by_preference": by_preference,
+        "pareto_hypervolume_3d": pareto_hypervolume_3d(points),
+        "worst_goal_floor": worst_goal_floor(points),
+    }
+
+
+def _rows(public: PublicBatch, index: Tensor | slice) -> PublicBatch:
+    """Select whole native episodes, preserving per-query cuts and budgets."""
+    return replace(public, **{
+        field.name: getattr(public, field.name)[index]
+        for field in fields(public) if isinstance(getattr(public, field.name), Tensor)
+    })
+
+
+_SWAPS = ("edge", "state", "kv", "state+kv", "identity", "zero", "sham")
+
+
+class _Evaluation:
+    """One length/regime cell. Keep small indicators, never logits or traces."""
+
+    def __init__(self, regime: str):
+        self.regime = regime
+        self.pairs = 0
+        self.telemetry = TelemetryAccumulator()
+        self.columns = defaultdict(list)
+        self.swap_pairs = 0
+        self.unaligned_pairs = 0
+
+    def record(self, **columns: Tensor) -> None:
+        for key, values in columns.items():
+            self.columns[key].append(values.cpu())
+
+    def update(
+        self, public: PublicBatch, targets: Targets, result: ForwardResult, first_row: int = 0,
+    ) -> tuple[Tensor, Tensor]:
+        self.telemetry.update(result.telemetry)
+        pred = result.logits.argmax(-1)
+        mask = targets.slot_mask[first_row:] & public.valid[..., None]
+        labels = targets.answers[first_row:].masked_fill(~mask, -100)
+        branch = targets.slice_id[first_row:]
+        slots = labels != -100
+        valid = slots.any(-1)
+        hit = ((pred == labels) | ~slots).all(-1)
+        pairs = len(labels) // 2
+        self.pairs += pairs
+        scene_valid = valid.reshape(pairs, -1).any(-1)
+        self.record(
+            hit=hit[valid], slot_hit=(pred == labels)[slots],
+            public=targets.is_public[first_row:][valid], slice_id=branch[valid],
+            joint=hit.reshape(pairs, -1).all(-1)[scene_valid],
+        )
+        if self.regime == "r3":
+            self.record(**_r3_indicators(
+                pred, labels, hit, branch, targets.meta["crossed_sl"][first_row:],
+                targets.meta["live_vs_copy"][first_row:],
+            ))
+        if self.regime == "r5":
+            self.record(goal=public.goal_id[valid], preference=public.preference[valid])
+        return pred, labels
+
+    def interchange(self, model, public, pred, labels, pairs) -> None:
+        # Both directions in a single forward per mode. Do not transplant
+        # across different cutoffs or requests.
+        index = torch.arange(2 * pairs, device=pred.device)
+        partner = index ^ 1
+        aligned = (
+            (public.cut[index] == public.cut[partner])
+            & (public.goal_id[index] == public.goal_id[partner])
+            & (public.valid[index] == public.valid[partner])
+            & (public.preference[index] == public.preference[partner]).all(-1)
+        ).all(-1)
+        index = index[aligned].view(-1, 2).T.flatten()
+        self.unaligned_pairs += pairs - len(index) // 2
+        if not len(index):
+            return
+        host, donor = _rows(public, index), _rows(public, index ^ 1)
+        # A factorial executor returns several conditions in the same call.
+        # Reuse those logits and request only the remaining controls.
+        predictions = {}
+        for mode in _SWAPS:
+            if mode in predictions:
+                continue
+            try:
+                output = model.compute_interchange(host, donor, mode=mode)
+            except ValueError as exc:
+                if "unalignable" not in str(exc):
+                    raise
+                self.unaligned_pairs += len(index) // 2
+                return
+            for key in _SWAPS:
+                if key not in predictions and (key in output or key == mode):
+                    logits = output[key] if key in output else output["logits"]
+                    predictions[key] = logits.argmax(-1).flatten(0, 1)
+        self.swap_pairs += len(index) // 2
+        self.record(
+            original=pred[index].flatten(0, 1), host=labels[index].flatten(0, 1),
+            donor=labels[index ^ 1].flatten(0, 1), **predictions,
+        )
+
+    def summary(self) -> dict:
+        data = {key: torch.cat(values) for key, values in self.columns.items()}
+        hit, public, slices = data["hit"], data["public"], data["slice_id"]
+        tel = self.telemetry
+        metrics = {
+            **compute_summary_metrics(tel),
+            "telemetry": {"totals": tel.totals, "peaks": tel.peaks, "extra": tel.extra},
+            "pairs": self.pairs,
+            "queries": hit.numel(),
+            "accuracy": _accuracy(hit),
+            "slot_accuracy": _accuracy(data["slot_hit"]),
+            "public_accuracy": _accuracy(hit[public]),
+            "private_accuracy": _accuracy(hit[~public]),
+            "slice_accuracy": {str(i): _accuracy(hit[slices == i]) for i in slices.unique().tolist()},
+            "joint_exact_rate": _accuracy(data["joint"]),
+        }
+        if self.regime == "r3":
+            metrics.update(r3_causal_contrast(data["live"], data["copy"], data["joint"]))
+            metrics.update(live_count=data["live"].numel(), copy_count=data["copy"].numel())
+        if self.regime == "r5":
+            metrics.update(_r5_metrics(hit, data["goal"], data["preference"]))
+        if self.swap_pairs or self.unaligned_pairs:
+            metrics["interchange_pairs"] = self.swap_pairs
+            metrics["unaligned_pairs"] = self.unaligned_pairs
+        if self.swap_pairs:
+            # Use the same donor-redirection opportunities for every control.
+            metrics["interchange"] = {
+                mode: interchange_summary(data["original"], data[mode], data["host"], data["donor"])
+                for mode in _SWAPS
+            }
+        return metrics
+
+
+def _write_json(path: Path, report: dict) -> None:
+    with _atomic_output(path) as tmp:
+        tmp.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n")
+
+
+@torch.inference_mode()
+def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
+    from .bench_suite import sample_batch
+
+    model.eval()
+    start = _clock(device)
+    cells = {(length, r): _Evaluation(r) for length in args.eval_lens for r in regimes}
+    pending_swaps = defaultdict(list)
+    prefix = min(args.diag_prefix_pairs, args.eval_pairs)
+    diagnostic = args.output_json.with_suffix(".diag_64.json")
+
+    def publish(path, results, count, provisional):
+        _write_json(path, {
+            **metadata, "eval_results": results, "eval_pairs": count,
+            "provisional": provisional, "eval_sec": _clock(device) - start,
+            "peak_vram_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
+        })
+
+    # Finish the same prefix in every cell before spending time on the tail.
+    # Each partial write is independently readable by the scheduler.
+    for provisional, count in ((True, prefix), (False, args.eval_pairs)):
+        if count == 0:
+            continue
+        results = {}
+        for (length, regime), cell in cells.items():
+            while cell.pairs < count:
+                # Keep the held-out sample stream fixed even if the prefix
+                # boundary falls inside a batch. Score each episode once.
+                batch_id, skip = divmod(cell.pairs, args.batch_pairs)
+                size = min(args.batch_pairs - skip, count - cell.pairs)
+                seed = (args.seed << 32) + 1_000_000 + batch_id
+                batch = sample_batch(
+                    regime, batch_pairs=skip + size, seq_len=length, cfg=cfg,
+                    seed=seed, split="test", device=device,
+                )
+                public = _rows(batch.public, slice(2 * skip, None)) if skip else batch.public
+                with _autocast(device, amp):
+                    result = model(public)
+                remaining = args.interchange_pairs - cell.pairs
+                pred, labels = cell.update(public, batch.targets, result, 2 * skip)
+                if remaining > 0:
+                    pending_swaps[cell].append((public, pred, labels, min(size, remaining)))
+            if not provisional:
+                with _autocast(device, amp):
+                    for request in pending_swaps.pop(cell, []):
+                        cell.interchange(model, *request)
+            results.setdefault(str(length), {})[regime] = cell.summary()
+            if provisional:
+                publish(diagnostic, results, count, True)
+    publish(args.output_json, results, args.eval_pairs, False)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    random.seed(args.seed)
+    np.random.seed(args.seed % 2**32)
+    torch.manual_seed(args.seed)
+    device = torch.device(
+        ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    )
+    amp = _resolve_amp(device, args.amp)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    cfg = Config(width=args.width, state_dim=args.state_dim, page=args.page)
+    model = build_arm(args.arm, cfg, args.ablation_flags, use_reopen=args.use_reopen).to(device)
+    regimes = REGIMES if args.regime == "all" else (args.regime,)
+    step, train_sec = _train(model, cfg, args, regimes, device, amp)
+    metadata = {
+        "arm": args.arm, "regime": args.regime, "seed": args.seed, "config": asdict(cfg),
+        "ablation_flags": args.ablation_flags, "use_reopen": args.use_reopen,
+        "train_len": args.train_len, "steps": step, "batch_pairs": args.batch_pairs, "lr": args.lr,
+        "eval_lens": args.eval_lens, "diag_prefix_pairs": min(args.diag_prefix_pairs, args.eval_pairs),
+        "interchange_pairs": min(args.interchange_pairs, args.eval_pairs),
+        "train_sec": train_sec, "param_count": sum(p.numel() for p in model.parameters()),
+        "device": str(device), "amp": amp, "commit_sha": _commit_sha(),
+        "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.machine(),
+    }
+    _evaluate(model, cfg, args, regimes, device, amp, metadata)
+
+
+if __name__ == "__main__":
+    main()
