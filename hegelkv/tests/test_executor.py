@@ -24,7 +24,7 @@ from hegelkv.interface import (
 )
 from hegelkv.reopen import certify_or_reopen, update_upper_bound
 from hegelkv.testing import make_dummy_public_batch, make_tiny_config
-from hegelkv.train_eval import build_arm
+from hegelkv.train_eval import _candidate_spans, _role_loss, build_arm
 
 
 def _build_reopening(cfg):
@@ -89,7 +89,11 @@ def test_directory_work(build, widths):
     assert peaks["joint_remote"] == cfg.page
 
 
-@pytest.mark.parametrize("build", BUILDERS)
+@pytest.mark.parametrize("build", [
+    *BUILDERS,
+    pytest.param(lambda cfg: build_arm("m2_hegel", cfg), id="m2_hegel"),
+    pytest.param(lambda cfg: build_arm("m4_hegel", cfg), id="m4_hegel"),
+])
 def test_exclusive_cut_inside_page(build):
     torch.manual_seed(21)
     cfg = make_tiny_config()
@@ -111,6 +115,68 @@ def test_exclusive_cut_inside_page(build):
         assert torch.equal(a[before.route.valid[early]], b[after.route.valid[early]]), name
     for name, value in before.state_snapshot.memory.items():
         assert torch.equal(value[early.flatten()], after.state_snapshot.memory[name][early.flatten()])
+
+
+@pytest.mark.parametrize("arm", ["m2_hegel", "m4_hegel"])
+@torch.no_grad()
+def test_lateral_routes_are_invariant_to_private_byte_bijection(arm):
+    torch.manual_seed(201)
+    cfg = Config(width=32, state_dim=16, top_pages=4)
+    # With 32 archive pages the beam cannot cover all eight leaf parents.
+    batch = make_dummy_public_batch(cfg, batch_size=1, seq_len=1024)
+    private = batch.tokens >= 256
+    assert private.any()
+    other = replace(batch, tokens=torch.where(private, 256 + (511 - batch.tokens), batch.tokens))
+    model = build_arm(arm, cfg).eval()
+    before, after = (model(b, return_trace=True, return_snapshot=True) for b in (batch, other))
+    assert (before.route.valid & (before.route.kind == Kind.EDGE)).any()
+    for name in vars(before.route):
+        assert torch.equal(getattr(before.route, name), getattr(after.route, name)), name
+    for name, value in before.state_snapshot.edges.params.items():
+        assert torch.equal(value, after.state_snapshot.edges.params[name]), name
+
+
+@torch.no_grad()
+def test_postings_overflow_is_per_query_and_independent_of_revisions():
+    cfg = make_tiny_config()
+    model = build_arm("m2_hegel", cfg).eval()
+    model.topology.planes.zero_()  # Every complete node posts to the same bucket.
+    batch = make_dummy_public_batch(cfg, batch_size=1, seq_len=256, n_queries=3)
+    batch = replace(batch, cut=torch.tensor([[128, 144, 160]]))
+    batch.tokens[:, 128:] = syntax.PAD
+    before = model._prefill(batch)
+    assert before.telemetry.totals["revision_population"] == 0
+    batch.tokens[:, 128:160] = syntax.BIND_CLOSE
+    after = model._prefill(batch)
+    assert after.telemetry.totals["revision_population"] == 48
+    assert before.telemetry.extra["postings_overflow"] == after.telemetry.extra["postings_overflow"] == 1
+
+
+@pytest.mark.parametrize("arm, flags", [
+    ("m2_hegel", {}), ("m4_hegel", {}), ("m4_hegel", {"euclidean_bridge": True}),
+])
+@torch.no_grad()
+def test_compact_descent_and_trainable_lateral_prior(arm, flags):
+    torch.manual_seed(201)
+    cfg = Config(width=64, state_dim=32, top_pages=4)
+    model = build_arm(arm, cfg, flags).eval()
+    assert model.topology.edge_bias.item() == -0.75
+    batch = sample_batch("r3", variant="compact", curriculum_phase="one_hop",
+                         batch_pairs=4, seq_len=512, cfg=cfg, seed=201 << 32, split="train")
+    out = model(batch.public, return_trace=True)
+    route = out.route
+    meta = batch.targets.meta
+    spans = _candidate_spans(route, cfg, batch.public, arm)
+    loss = _role_loss(route, meta["role_spans"], meta["role_required"], cfg.page, spans)
+    assert 1 < loss < 2.5
+    bought = route.chosen & (route.kind == Kind.LEAF)
+    assert bought.sum() >= 0.95 * batch.public.valid.sum() * cfg.top_pages
+    # Child and peer routes to the same destination cannot consume two slots.
+    ids = route.ids.masked_fill(~route.chosen, -1).sort(-1).values
+    assert not ((ids[..., 1:] >= 0) & (ids[..., 1:] == ids[..., :-1])).any()
+    model.topology.edge_bias.fill_(10)
+    preferred = model(batch.public)
+    assert preferred.telemetry.totals["hops"] > out.telemetry.totals["hops"]
 
 
 def test_frontend_receptive_field_and_isolated_page_pool():

@@ -183,20 +183,24 @@ class PoincareWormholeBridge(nn.Module):
         self.euclidean_bridge = euclidean_bridge
         self.scramble_tangent = scramble_tangent
         self.tau_cal = tau_cal
+        d = cfg.state_dim
         if fixed_curvature is None:
-            self.raw_c = nn.Parameter(torch.tensor(0.0))
+            # Keep sqrt(c) ||q|| near one for layer-normalized queries,
+            # away from the saturated region of the exponential map.
+            self.raw_c = nn.Parameter(torch.tensor(-math.log(d)))
             self.fixed_curvature = None
         else:
             if not math.isfinite(fixed_curvature) or fixed_curvature <= 0:
                 raise ValueError("fixed_curvature must be finite and positive")
             self.register_buffer("fixed_curvature", torch.tensor(float(fixed_curvature)))
 
-        d = cfg.state_dim
         rank = min(4, d)
         self.origin = nn.Parameter(torch.zeros(d))
         self.U_w = nn.Parameter(torch.randn(d, rank) * 0.05)
         self.V_w = nn.Parameter(torch.randn(d, rank) * 0.05)
-        self.raw_temp = nn.Parameter(torch.tensor(0.0))
+        # Near the origin, -||q-x||² contributes 2 q·x. Start that
+        # interaction at the same scale as scaled dot-product attention.
+        self.raw_temp = nn.Parameter(torch.tensor(2 * math.sqrt(d)))
         self.raw_toll = nn.Parameter(torch.tensor(-2.0))
         self.gate = _PairedGate()
 

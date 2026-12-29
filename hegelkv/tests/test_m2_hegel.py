@@ -82,10 +82,11 @@ def test_sparse_index_cpu_and_causal_degree_cap():
     assert (candidates[~bank.postable] == -1).all()
     assert (candidates[1, p - 1] < p - 1).any() and (candidates[1, p - 1] > p - 1).any()
     assert torch.equal(edges.params["postings_overflow"].sum(-1), overflow)
-    assert (overflow[1, bank.postable[1]] == bank.postable[1].sum() - 1 - cfg.edge_proposals).all()
-    key = torch.zeros(n, cfg.state_dim)
-    _, _, diag = model.revise(bank, edges, key, key, key, {})
-    assert diag["postings_overflow"] == overflow.sum() > 0
+    code = model._hash(model._sketch(bank.roles))
+    for row in range(n):
+        sizes = code[row, bank.postable[row]].bincount(minlength=8)
+        assert overflow[row].sum() == (sizes > cfg.edge_proposals + 1).sum()
+    assert overflow[1].sum() == 1
     with _RecordShapes() as record:
         _index(model, pages)
     assert not [s for s in record.shapes if s.count(u) > 1 or s.count(p) > 1]
@@ -128,6 +129,17 @@ def test_two_posting_slots_cover_both_peers_across_scales():
     assert bank.ids.size(1) == 3
     assert set(map(tuple, edges.endpoints[edges.live].tolist())) == set(permutations(range(3), 2))
     assert not edges.params["postings_overflow"].any()
+
+
+def test_close_peer_gets_the_last_slot_before_a_matching_ancestor():
+    cfg = make_tiny_config(degree=1, edge_proposals=2)
+    model = build(cfg)
+    bank, _, _ = _index(model, torch.randn(1, 2, cfg.state_dim))
+    roles = bank.roles.clone()
+    roles[:, 2] = roles[:, 0]  # An exact match would just return to the root.
+    roles[:, 1] = roles[:, 0] + 0.05
+    edges, _, _ = model._edges(replace(bank, roles=roles))
+    assert edges.endpoints[0, 0, 0].tolist() == [1, 0]
 
 
 def test_postings_ignore_future_partial_and_excluded_pages():
@@ -173,11 +185,11 @@ def test_revision_inspects_only_bounded_bucket_entries():
     assert bank.ids.size(1) > 400
     key = pages[:, -1]
     with patch.object(F, "cosine_similarity", wraps=F.cosine_similarity) as cosine:
-        revised, changed, diag = model.revise(bank, edges, key, 2 * key, key, {})
-    # Independently bound comparison work, including the context polarity check.
+        revised, changed, diag = model.revise(bank, edges, key, -2 * key, key, {})
+    # Bound the shortlist, context polarity and incoming map comparisons.
     compared = sum(max(x.numel() for x in call.args[:2]) // cfg.state_dim
                    for call in cosine.call_args_list)
-    assert compared <= n * (cfg.edge_proposals + 1)
+    assert compared <= n * (cfg.edge_proposals + 1 + cfg.degree)
     inspected = diag["inspected_nodes"]
     assert inspected <= n * cfg.edge_proposals * 2
     assert inspected == cfg.edge_proposals + 1  # Full shortlist, singleton, empty.
@@ -364,6 +376,7 @@ def test_invariant_proposals_and_equivariant_slot_maps(exact):
     torch.testing.assert_close(new.params["perm"][live], expected)
     assert (edges.params["scale"].abs() <= 2.5).all()
     assert (edges.params["lip_L"] >= 1).all() and (edges.params["err_eps"] >= 0).all()
+    assert (edges.params["lip_L"] <= 1.25 + 1e-6).all()
 
 
 def test_slate_provenance_and_lipschitz_cutoff():
@@ -442,8 +455,8 @@ def test_gauge_shuffle_preserves_discovery_cost_and_scores(answer_only):
     bank, edges, _ = _index(model, small)
     same, shuffled, _ = _index(control, small)
     key = bank.summary[:, edges.endpoints[0, 0, 0, 0]]
-    edges, _, _ = model.revise(bank, edges, key, 2 * key, key, {})
-    shuffled, _, _ = control.revise(same, shuffled, key, 2 * key, key, {})
+    edges, _, _ = model.revise(bank, edges, key, -2 * key, key, {})
+    shuffled, _, _ = control.revise(same, shuffled, key, -2 * key, key, {})
     assert torch.equal(edges.live, shuffled.live)
     frontier = _frontier(bank)
     q = key.expand(len(frontier), -1)
@@ -500,7 +513,7 @@ def test_gradients_reach_active_gates_and_both_maps():
     loss.backward()
     for param in (x, q, model.role_proj.weight, model.sinkhorn_scorer.weight, model.boundary[0].weight,
                   model.split_weights, model.predictor.weight, model.residual.weight, model.stop_guard.weight,
-                  model.scope_guard.weight, model.input_gauge.weight, model.output_gauge.weight,
+                  model.edge_bias, model.scope_guard.weight, model.input_gauge.weight, model.output_gauge.weight,
                   model.error_head.weight):
         assert param.grad is not None and param.grad.isfinite().all()
         assert param.grad.abs().sum() > 0
@@ -619,8 +632,8 @@ def test_reciprocal_revision_does_not_reenter_edited_source():
     edges.live[0, 0, 0] = True
     key = bank.key[:, 0]
     revised, _, diag = model.revise(bank, edges, key, 2 * key, key, {})
-    assert diag["edges_revoked"] == 1 and diag["edges_revised"] == 2
-    assert revised.params["revoked"][0, 0, 0] and not revised.live[0, 0, 0]
+    assert diag["edges_revoked"] == 0 and diag["edges_revised"] == 2
+    assert revised.live[0, 0, 0] and not revised.params["revoked"][0, 0, 0]
     assert not revised.params["delta_cache"][0, 0, 0].any()
 
 
@@ -726,10 +739,29 @@ def test_polarity_revokes_cached_chain_and_spares_independent_edge():
     assert slate.valid[:, model.cfg.fanout].tolist() == [False, False, True]
 
 
+def test_incoming_map_requires_negative_context_or_opposed_nontrivial_values():
+    model, bank, edges = _chain()
+    a, b = bank.key[:, 0], bank.key[:, 1]
+    for current, value, context, revoke in (
+        (b, b + 0.01 * a, b, False),
+        (b, a - 0.5 * b, b, False),
+        (b, a - b, b, True),
+        (1e-4 * b, -b, b, False),
+        (b, -1e-4 * b, b, False),
+        (b, b, -b, True),
+    ):
+        edges.params["anchor_b"][:, 1, 0] = current
+        updated, _, _ = model.revise(bank, edges, b, value, context, {})
+        assert updated.params["revoked"][0, 1, 0] == revoke
+        assert updated.live[0, 1, 0] != revoke
+
+
 def test_local_override_reopens_incoming_map_and_changes_downstream_source():
     model, bank, edges = _chain()
     a, b = bank.key[:, 0], bank.key[:, 1]
-    revised, _, _ = model.revise(bank, edges, a, 2 * a, a, {})
+    # This update predicts -b at B, so the local override contradicts the
+    # cached value even though it agrees with the original anchor.
+    revised, _, _ = model.revise(bank, edges, a, a - 2 * b, a, {})
     local, changed, diag = model.revise(bank, revised, b, 3 * b, b, {})
     assert diag["edges_revoked"] == 1 and diag["edges_revised"] == 1
     assert (changed >= 0).sum() == 2
