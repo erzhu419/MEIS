@@ -1,9 +1,11 @@
 """Behavioral tests for the adaptive directory and answer-flow ledger."""
 from dataclasses import replace
 from time import perf_counter
+from unittest.mock import patch
 
 import pytest
 import torch
+from torch.nn import functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from hegelkv.interface import Config, Kind, build_plugin
@@ -71,12 +73,44 @@ def test_sparse_index_cpu_and_causal_degree_cap():
     assert (bank.span[b, donor, 1] <= bank.span[b, recipient, 0]).all()
     assert (bank.ids[b, donor] >= 0).all() and (bank.ids[b, recipient] >= 0).all()
     assert torch.unique(torch.stack((b, i, donor), 1), dim=0).size(0) == len(b)
-    candidates = model._candidates(bank, model._sketch(bank.roles))
+    candidates, revision = model._candidates(bank, model._sketch(bank.roles))
+    assert torch.equal(revision, bank.revision_candidates)
+    assert revision.shape == (n, 8, cfg.edge_proposals)
     assert candidates.shape == (n, u, cfg.edge_proposals)
     assert candidates[1, p - 1].tolist() == list(range(p - 2, p - 2 - cfg.edge_proposals, -1))
     with _RecordShapes() as record:
         _index(model, pages)
     assert not [s for s in record.shapes if s.count(u) > 1 or s.count(p) > 1]
+
+
+def test_revision_inspects_only_bounded_bucket_entries():
+    cfg = Config(width=64, state_dim=32)
+    model = build(cfg)
+    n, p = 3, 256
+    # Split by the sign of the first coordinate, isolating the last leaf.
+    with torch.no_grad():
+        model.role_proj.bias.zero_()
+        model.role_proj.weight[:, 0].fill_(1)
+        model.planes.zero_()
+        model.planes[0].fill_(1)
+    pages = torch.zeros(n, p, cfg.state_dim)
+    pages[..., 0] = 1
+    pages[0, -1, 0] = -1
+    complete = torch.arange(p) < torch.tensor([[p], [1], [0]])
+    bank, edges, _ = model.index(pages, complete)
+    assert bank.ids.size(1) > 400
+    key = pages[:, -1]
+    with patch.object(F, "cosine_similarity", wraps=F.cosine_similarity) as cosine:
+        revised, changed, diag = model.revise(bank, edges, key, 2 * key, key, {})
+    # Independently bound comparison work, including the context polarity check.
+    compared = sum(max(x.numel() for x in call.args[:2]) // cfg.state_dim
+                   for call in cosine.call_args_list)
+    assert compared <= n * (cfg.edge_proposals + 1)
+    inspected = diag["inspected_nodes"]
+    assert inspected <= n * cfg.edge_proposals * 2
+    assert inspected == cfg.edge_proposals + 1  # Full shortlist, singleton, empty.
+    assert revised.params["revoked"][0, p - 1].any()
+    assert (changed[1:] == -1).all()
 
 
 def test_asymmetric_cut_preserves_fallback_and_bounds_descendants():
@@ -127,6 +161,27 @@ def test_asymmetric_cut_preserves_fallback_and_bounds_descendants():
     assert (((slate.kinds == Kind.CHILD) & slate.valid)[calm].sum(1) == 2).all()
     other = model.propose(bank, edges, frontier, -q)
     assert not torch.equal(slate.score_bias[calm, -1], other.score_bias[calm, -1])
+
+
+def test_only_terminal_choices_charge_purchases_and_tokens():
+    cfg = make_tiny_config(page=7)
+    model = build(cfg)
+    pages = torch.zeros(2, 8, cfg.state_dim)
+    complete = torch.arange(8) < torch.tensor([[8], [1]])
+    bank, edges, _ = model.index(pages, complete)
+    frontier = _frontier(bank)
+    slate = model.propose(bank, edges, frontier, torch.zeros(len(frontier), cfg.state_dim))
+    leaf = (bank.children[frontier[:, :1], slate.ids.clamp_min(0)] < 0).all(-1)
+    child = slate.valid & (slate.kinds == Kind.CHILD)
+    edge = slate.valid & (slate.kinds == Kind.EDGE)
+    stop = slate.valid & (slate.kinds == Kind.STOP)
+    direct = slate.valid & (slate.kinds == Kind.LEAF)
+    assert direct[-1, 0] and slate.ids[-1, 0] == 0  # Singleton root.
+    assert (child & ~leaf).any() and (child & leaf).any()
+    assert (edge & leaf).any() and (stop & ~leaf).any()
+    assert not slate.resource_cost[(child & ~leaf) | edge].any()
+    purchase = (child & leaf) | stop | direct
+    assert (slate.resource_cost[purchase] == torch.tensor([1.0, float(cfg.page)])).all()
 
 
 def test_prediction_disagreement_can_veto_an_otherwise_calm_merge():
@@ -197,7 +252,8 @@ def test_invariant_proposals_and_equivariant_slot_maps(exact):
     order = torch.rand(bank.roles.shape[:3]).argsort(-1)
     renamed = bank.roles.gather(2, order[..., None].expand_as(bank.roles))
     torch.testing.assert_close(model._sketch(renamed), model._sketch(bank.roles), atol=0, rtol=0)
-    new, _ = model._edges(replace(bank, roles=renamed))
+    new, _, revision = model._edges(replace(bank, roles=renamed))
+    assert torch.equal(revision, bank.revision_candidates)
     assert torch.equal(edges.endpoints, new.endpoints)
     live = edges.live
     torch.testing.assert_close(edges.params["score"][live], new.params["score"][live])
@@ -223,7 +279,8 @@ def test_slate_provenance_and_lipschitz_cutoff():
     row, node = frontier.unbind(1)
     edge = slate.kinds == Kind.EDGE
     assert edge.any() and not slate.valid[edge].any()
-    assert slate.edge_params["lip_truncated"][edge].all()
+    assert (slate.edge_params["err_eps"][edge] > model.err_budget).all()
+    assert torch.equal(slate.edge_params["lip_truncated"], edge)
     assert not slate.provenance.valid[edge].any()
     p = edges.params
     # Raw epsilon fits, but amplification alone makes slot 1 inadmissible.
@@ -234,7 +291,7 @@ def test_slate_provenance_and_lipschitz_cutoff():
     f = cfg.fanout
     assert slate.valid[:, f].any() and not slate.valid[:, f + 1].any()
     assert (slate.edge_params["is_edge"] == edge).all()
-    for name in ("scale", "shift", "perm", "err", "lip_L", "anchor_a", "anchor_b", "delta_shift"):
+    for name in ("scale", "shift", "perm", "err", "err_eps", "lip_L", "anchor_a", "anchor_b", "delta_shift"):
         assert slate.edge_params[name].shape[:2] == slate.ids.shape
     take = slate.valid[:, f]
     dep = slate.provenance
@@ -291,6 +348,7 @@ def test_vertical_only_and_no_stop(no_degree):
     event = torch.randn(2, cfg.state_dim)
     after, changed, diag = model.revise(bank, edges, event, event, event, {})
     assert after is None and (changed == -1).all()
+    assert diag["inspected_nodes"] == 0
     assert all(v == 0 for v in diag.values())
 
 
@@ -351,6 +409,30 @@ def _chain(**kwargs):
     params["lip_L"].fill_(2)
     edges = replace(raw, endpoints=endpoints, live=live, params=params)
     return model, bank, edges
+
+
+def test_propose_composes_path_error_per_frontier_row():
+    model, bank, edges = _chain(err_budget=0.5)
+    frontier = torch.tensor([[0, 2], [0, 1], [0, 4]])
+    q = bank.key[:, 0].expand(len(frontier), -1)
+    first = model.propose(bank, edges, frontier, q)
+    edge = first.kinds == Kind.EDGE
+    assert edge.sum() == 3 and first.valid[edge].all()
+    eps = first.edge_params["err_eps"][edge]
+    lip = first.edge_params["lip_L"][edge]
+    torch.testing.assert_close(eps, torch.full_like(eps, 0.2))
+    torch.testing.assert_close(lip, torch.full_like(lip, 2.0))
+    torch.testing.assert_close(first.edge_params["err"][edge], eps)
+
+    # The second row follows the first edge. The last row lands exactly on budget.
+    prior = eps.new_tensor([0.0, eps[0], 0.15])
+    error = model.compose_hop_error(prior, eps, lip)
+    torch.testing.assert_close(error, eps.new_tensor([0.2, 0.6, 0.5]))
+    torch.testing.assert_close(model.compose_hop_error(prior, eps, lip * 0.25), eps + prior)
+    slate = model.propose(bank, edges, frontier, q, path_err=prior)
+    assert slate.valid[edge].tolist() == [True, False, True]
+    assert torch.equal(slate.edge_params["lip_truncated"], first.valid & ~slate.valid)
+    assert slate.edge_params["lip_truncated"].sum() == 1
 
 
 def test_revision_difference_two_hops_preserves_exceptions_and_is_idempotent():

@@ -7,6 +7,7 @@ Only the executor can read a private payload.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from itertools import permutations
 from typing import Mapping, NamedTuple
 
@@ -24,6 +25,11 @@ _DIRECTORY = 1 << 48
 _NAMESPACE = 1 << 60
 # Keep the derivative at a zero descriptor representable in half precision.
 _NORM_FLOOR = 1e-4
+
+
+@dataclass(frozen=True)
+class _IndexedBank(NodeBank):
+    revision_candidates: Tensor  # [N, 8, K] local node indices for each structural hash
 
 
 class _Level(NamedTuple):
@@ -214,34 +220,53 @@ class HegelWormholeTree(nn.Module):
         # Sorting before reduction also fixes the summation order at hash boundaries.
         return torch.cat((slots.sort(-2).values.mean(-2), pairs), -1)
 
-    def _candidates(self, bank: NodeBank, sketch: Tensor) -> Tensor:
-        """Search sorted posting lists by scale, hash and causal index.
-
-        Probe buckets in Hamming distance order. Prefix counts let us gather
-        just K entries in total, even if all U descriptors hash identically.
-        """
-        n, u = bank.ids.shape
-        k = self.cfg.edge_proposals
-        idx = torch.arange(u, device=bank.ids.device)
+    def _hash(self, sketch: Tensor) -> Tensor:
         bits = (sketch.detach() @ self.planes > 0).long()
-        code = (bits * idx.new_tensor([1, 2, 4])).sum(-1)
+        return (bits * bits.new_tensor([1, 2, 4])).sum(-1)
+
+    def _lookup(
+        self, postings: Tensor, lower: Tensor, upper: Tensor, *, newest_first: bool
+    ) -> Tensor:
+        """Use prefix counts to take K entries total across the eight probe ranges."""
+        u = postings.size(1)
+        stop = torch.searchsorted(postings, upper.flatten(1)).view_as(upper)
+        counts = stop - torch.searchsorted(postings, lower.flatten(1)).view_as(lower)
+        cumulative = counts.cumsum(-1)
+        slot = torch.arange(self.cfg.edge_proposals, device=postings.device)
+        slot = slot.expand(*lower.shape[:-1], -1).contiguous()
+        probe = torch.searchsorted(cumulative, slot, right=True)
+        if newest_first:
+            pos = (stop + cumulative - counts).gather(-1, probe.clamp_max(7)) - 1 - slot
+        else:
+            pos = (stop - cumulative).gather(-1, probe.clamp_max(7)) + slot
+        hits = postings.gather(1, pos.clamp(0, u - 1).flatten(1)).view_as(slot)
+        return (hits % (u + 1)).masked_fill(probe == 8, -1)
+
+    def _candidates(self, bank: NodeBank, sketch: Tensor) -> tuple[Tensor, Tensor]:
+        """Sort by hash, 24-bit span length and local index. Padding sorts last."""
+        n, u = bank.ids.shape
+        idx = torch.arange(u, device=bank.ids.device)
+        code = self._hash(sketch)
+        masks = idx.new_tensor([0, 1, 2, 4, 3, 5, 6, 7])  # increasing Hamming distance
         start, end = bank.span.unbind(-1)
         scale = (end - start) // self.cfg.page
-        bucket = 8 * scale + code
-        posting, node = (bucket * (u + 1) + idx).sort(1)
-        probes = bucket[..., None] ^ idx.new_tensor([0, 1, 2, 4, 3, 5, 6, 7])
-        lower = (probes * (u + 1)).flatten(1)
-        upper = (probes * (u + 1) + idx[:, None]).flatten(1)
-        stop = torch.searchsorted(posting, upper)
-        counts = (stop - torch.searchsorted(posting, lower)).view(n, u, 8)
-        cumulative = counts.cumsum(-1)
-        slot = torch.arange(k, device=idx.device).expand(n, u, k).contiguous()
-        probe = torch.searchsorted(cumulative, slot, right=True)
-        last = stop.view(n, u, 8) + cumulative - counts
-        pos = last.gather(2, probe.clamp_max(7)) - 1 - slot
-        donor = node.gather(1, pos.clamp_min(0).flatten(1)).view(n, u, k)
-        donor_end = end.gather(1, donor.flatten(1)).view_as(donor)
-        return donor.masked_fill((probe == 8) | (donor_end > start[..., None]) | (scale[..., None] == 0), -1)
+        bucket = (code.masked_fill(bank.ids < 0, 8) << 24) + scale
+        postings = (bucket * (u + 1) + idx).sort(1).values
+
+        # Edge donors must precede the recipient at its own scale.
+        probes = code[..., None] ^ masks
+        lower = ((probes << 24) + scale[..., None]) * (u + 1)
+        donor = self._lookup(postings, lower, lower + idx[:, None], newest_first=True)
+        donor_end = end.gather(1, donor.clamp_min(0).flatten(1)).view_as(donor)
+        donor = donor.masked_fill(donor_end > start[..., None], -1)
+
+        # Events have no scale. Cache the first K hits (finer spans first) for
+        # each possible hash, so revision only indexes one bounded list per row.
+        probes = torch.arange(8, device=idx.device)[:, None] ^ masks
+        stride = (1 << 24) * (u + 1)
+        lower = probes.expand(n, -1, -1) * stride
+        revision = self._lookup(postings, lower, lower + stride, newest_first=False)
+        return donor, revision
 
     def _alignment(self, a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
         """Rows are donor roles, columns recipient roles (query pullback)."""
@@ -259,12 +284,12 @@ class HegelWormholeTree(nn.Module):
             perm = (posterior @ assignments).view_as(logits)
         return perm, (perm * logits).sum((-2, -1)) / self.cfg.roles
 
-    def _edges(self, bank: NodeBank) -> tuple[EdgeBank, Tensor]:
+    def _edges(self, bank: NodeBank) -> tuple[EdgeBank, Tensor, Tensor]:
         n, u = bank.ids.shape
         d, degree = self.cfg.state_dim, self.cfg.degree
         rows = torch.arange(n, device=bank.ids.device)[:, None, None]
         sketch = self._sketch(bank.roles)
-        candidates = self._candidates(bank, sketch)
+        candidates, revision = self._candidates(bank, sketch)
         safe = candidates.clamp_min(0)
         distance = (sketch[rows, safe] - sketch[:, :, None]).square().mean(-1)
         # Select on the invariant sketch alone. Even ties between identical
@@ -325,13 +350,14 @@ class HegelWormholeTree(nn.Module):
             delta_cache=torch.zeros_like(a), last_source=a, accum_err=torch.zeros_like(eps),
             revoked=torch.zeros_like(live), source_slot=torch.full_like(donor, -1),
         )
-        return EdgeBank(endpoints, live, live.long(), params), aux
+        return EdgeBank(endpoints, live, live.long(), params), aux, revision
 
     def index(self, redacted_pages: Tensor, complete: Tensor) -> tuple[NodeBank, EdgeBank | None, Tensor]:
         bank, aux = self._tree(redacted_pages, complete)
         if self.edges_off or self.cfg.degree == 0:
             return bank, None, aux
-        edges, fit = self._edges(bank)
+        edges, fit, revision = self._edges(bank)
+        bank = _IndexedBank(**vars(bank), revision_candidates=revision)
         return bank, edges, aux + fit
 
     def _stamps(
@@ -373,7 +399,15 @@ class HegelWormholeTree(nn.Module):
             offset = torch.where(edited[..., None], offset, p["out_bias"][row, node])
         return reference, offset
 
-    def propose(self, bank: NodeBank, edges: EdgeBank | None, frontier: Tensor, q: Tensor) -> Slate:
+    @staticmethod
+    def compose_hop_error(prev_err: Tensor, eps: Tensor, lip_L: Tensor) -> Tensor:
+        return eps + lip_L.clamp_min(1.0) * prev_err
+
+    def propose(
+        self, bank: NodeBank, edges: EdgeBank | None, frontier: Tensor, q: Tensor,
+        *, path_err: Tensor | None = None,
+    ) -> Slate:
+        """Optionally guard each packed path with its incoming error [A]."""
         row, node = frontier.unbind(-1)
         here = bank.ids[row, node]
         active = (here >= 0) & (node >= 0)
@@ -389,6 +423,13 @@ class HegelWormholeTree(nn.Module):
         ids[:, :f] = children
         kinds[:, :f] = torch.where(children >= 0, Kind.CHILD, Kind.PAD)
         valid[:, :f] = active[:, None] & (children >= 0)
+        # The only page of a singleton tree has no parent to offer it for purchase.
+        singleton = active & (node == 0)
+        if bank.ids.size(1) > 1:
+            singleton &= bank.ids[row, 1] < 0
+        ids[:, 0].masked_fill_(singleton, 0)
+        kinds[:, 0].masked_fill_(singleton, Kind.LEAF)
+        valid[:, 0] |= singleton
         params = {}
         edge_id = torch.zeros_like(ids)
         src, mapping, version = (torch.zeros_like(ids) for _ in range(3))
@@ -400,9 +441,13 @@ class HegelWormholeTree(nn.Module):
             donor = edges.endpoints[row, node, :, 0]
             alive = (active[:, None] & edges.live[row, node] & ~p["revoked"][row, node]
                      & (donor >= 0) & (p["guard_logit"][row, node] >= 0))
-            err = p["err_eps"][row, node]
-            lip = p["lip_L"][row, node]
-            bound = torch.maximum(err * lip, p["accum_err"][row, node])
+            eps = p["err_eps"][row, node].clamp_min(0)
+            lip = p["lip_L"][row, node].clamp_min(1)
+            # Retain the local amplification guard and any prior revision bound.
+            bound = torch.maximum(eps * lip, p["accum_err"][row, node])
+            if path_err is not None:
+                path_bound = self.compose_hop_error(path_err.reshape(count, 1), eps, lip)
+                bound = torch.maximum(bound, path_bound)
             truncated = alive & (bound > self.err_budget)
             ids[:, f:end] = donor
             kinds[:, f:end] = torch.where(donor >= 0, Kind.EDGE, Kind.PAD)
@@ -424,7 +469,7 @@ class HegelWormholeTree(nn.Module):
             ):
                 params[name] = p[key][row, node]
             reference, params["out_bias"] = self._return_map(p, row, node)
-            params.update(err=err, lip_L=lip, accum_err=bound, lip_truncated=truncated)
+            params.update(err_eps=eps, lip_L=lip, accum_err=bound, lip_truncated=truncated)
         if stop:
             ids[:, end] = node
             kinds[:, end] = Kind.STOP
@@ -455,16 +500,35 @@ class HegelWormholeTree(nn.Module):
         if not degree:
             payload.update(scale=torch.ones_like(features), shift=torch.zeros_like(features),
                            perm=torch.eye(r, device=q.device, dtype=q.dtype).expand(*ids.shape, r, r),
-                           err=torch.zeros_like(bias), lip_L=torch.ones_like(bias),
+                           err_eps=torch.zeros_like(bias), lip_L=torch.ones_like(bias),
                            accum_err=torch.zeros_like(bias), lip_truncated=torch.zeros_like(valid),
                            anchor_a=torch.zeros_like(features), anchor_b=torch.zeros_like(features),
                            delta_shift=torch.zeros_like(features))
+        payload["err"] = payload["err_eps"]
         payload["is_edge"] = is_edge
         provenance = self._stamps(bank.ids[row[:, None], target], valid, is_edge, edge_id,
                                   src, mapping, version)
-        # One scored candidate, plus one lateral traversal for a wormhole.
-        cost = torch.stack((torch.ones_like(bias), is_edge.to(q.dtype)), -1)
+        # Lateral navigation stays free even when the donor is a leaf.
+        leaf = (bank.children[row[:, None], target] < 0).all(-1)
+        terminal = valid & ((kinds == Kind.LEAF) | (kinds == Kind.STOP) | ((kinds == Kind.CHILD) & leaf))
+        cost = terminal[..., None] * q.new_tensor([1.0, float(self.cfg.page)])
         return Slate(ids, kinds, valid, features, cost, payload, provenance, bias)
+
+    @torch.no_grad()
+    def _revision_source(self, bank: _IndexedBank, event_k: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Compare only actual postings, excluding all padding from the count."""
+        roles = self.role_proj(event_k).unflatten(-1, (self.cfg.roles, self.slot_dim))
+        code = self._hash(self._sketch(roles))
+        candidates = bank.revision_candidates[torch.arange(len(code), device=code.device), code]
+        present = candidates >= 0
+        row, slot = present.nonzero(as_tuple=True)
+        keys = bank.key[row, candidates[row, slot]]
+        similarity = F.cosine_similarity(event_k[row], keys, dim=-1, eps=_NORM_FLOOR)
+        scores = similarity.new_full(candidates.shape, -torch.inf)
+        scores[row, slot] = similarity
+        support, best = scores.max(1)
+        source = candidates.gather(1, best[:, None]).squeeze(1)
+        return source, support, present.sum()
 
     def revise(
         self, bank: NodeBank, edges: EdgeBank | None, event_k: Tensor, event_v: Tensor,
@@ -480,16 +544,23 @@ class HegelWormholeTree(nn.Module):
         n, u = bank.ids.shape
         changed = bank.ids.new_full((n, self.cfg.max_deps), -1)
         zero = event_v.new_zeros(())
-        diag = dict(edges_revised=zero.long(), edges_revoked=zero.long(), lip_truncated=zero.long(),
+        diag = dict(inspected_nodes=zero.long(), lip_truncated=zero.long(),
+                    edges_revised=zero.long(), edges_revoked=zero.long(),
                     delta_transport_norm=zero, crossed_interaction_norm=zero)
         if edges is None or self.edges_off or not self.cfg.max_hops:
             return edges, changed, diag
 
         p = edges.params
         degree = edges.live.size(2)
-        similarity = F.cosine_similarity(event_k[:, None], bank.key, dim=-1, eps=_NORM_FLOOR)
-        support, source = similarity.masked_fill(bank.ids < 0, -torch.inf).max(1)
-        active = (torch.arange(u, device=source.device) == source[:, None]) & (support[:, None] >= 0.5)
+        assert isinstance(bank, _IndexedBank)
+        source, support, inspected = self._revision_source(bank, event_k)
+        diag["inspected_nodes"] = inspected
+        b = (support >= 0.5).nonzero(as_tuple=True)[0]
+        if not b.numel():
+            return edges, changed, diag
+        i = source[b]
+        active = torch.zeros_like(bank.ids, dtype=torch.bool)
+        active[b, i] = True
         negative = F.cosine_similarity(event_ctx, event_k, dim=-1, eps=_NORM_FLOOR) < -0.5
         values = event_v[:, None].expand(-1, u, -1)
         prior = event_v.new_zeros(n, u)
@@ -509,7 +580,6 @@ class HegelWormholeTree(nn.Module):
 
         # A direct override at B breaks the assumption that B's local term
         # stayed fixed. Reopen its incoming maps, but still process B -> E.
-        b, i = active.nonzero(as_tuple=True)
         current = p["anchor_b"][b, i] + cache[b, i]
         conflict = negative[b, None] | (current != event_v[b, None]).any(-1)
         if epoch is not None:
@@ -533,7 +603,7 @@ class HegelWormholeTree(nn.Module):
                 fresh = epoch[b] > p["src_version"][b, i, j]
             revoke[b, i, j] = broken & fresh
             lip, eps = p["lip_L"][b, i, j], p["err_eps"][b, i, j]
-            error = eps + lip * prior[b, a]
+            error = self.compose_hop_error(prior[b, a], eps, lip)
             blocked = torch.maximum(eps * lip, error) > self.err_budget
             usable = fresh & ~broken
             truncated[b, i, j] = usable & blocked
@@ -560,9 +630,8 @@ class HegelWormholeTree(nn.Module):
 
             # Two incoming maps may describe the same changed premise. Carry
             # only the highest ranked answer forward and visit each node once.
-            scores = p["score"].masked_fill(~revised, -torch.inf)
-            best = scores.argmax(2)
-            forward = ~visited[b, i] & (best[b, i] == j)
+            scores = p["score"][b, i].masked_fill(~revised[b, i], -torch.inf)
+            forward = ~visited[b, i] & (scores.argmax(-1) == j)
             dest = b[forward], i[forward]
             active = torch.zeros_like(active)
             active[dest] = True

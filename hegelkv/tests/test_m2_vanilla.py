@@ -129,6 +129,46 @@ def test_bounded_directory_and_scale(p: int, fanout: int) -> None:
         assert ids[ids >= 0].unique().numel() == (ids >= 0).sum()
 
 
+@pytest.mark.parametrize("p", [16, 256])
+def test_stable_child_ids_resolve_to_exact_spans(p: int) -> None:
+    cfg = make_tiny_config()
+    tree = build(cfg)
+    # Dense pages 4–7 split two calm runs. The 14-page prefix reproduces
+    # the R1 sibling collision, while the odd prefix carries a singleton.
+    lengths = torch.tensor([p, p - 1, 14])
+    pages = torch.ones(len(lengths), p, cfg.state_dim)
+    pages[:, 4:8:2] = -1
+    bank, _, _ = tree.index(pages, torch.arange(p) < lengths[:, None])
+    for row, length in enumerate(lengths.tolist()):
+        live = bank.ids[row] >= 0
+        ids = bank.ids[row, live]
+        assert ids.unique().numel() == live.sum()
+        assert bank.span[row, 0].tolist() == [0, length]
+        nodes = live.nonzero().flatten()
+        frontier = torch.stack((torch.full_like(nodes, row), nodes), 1)
+        slate = tree.propose(bank, None, frontier, bank.key[row, nodes])
+        for i, node in enumerate(nodes.tolist()):
+            start, end = bank.span[row, node].tolist()
+            kids = [k for k in bank.children[row, node].tolist() if k >= 0]
+            if not kids:
+                assert end == start + 1
+                continue
+            stable = slate.ids[i, slate.kinds[i] == Kind.CHILD].tolist()
+            assert stable == bank.ids[row, kids].tolist()
+            if length == 14 and (start, end) == (0, 4):
+                assert stable == [1, 8]
+            # The executor gives direct local pointers priority over stable
+            # IDs. A candidate must never alias a different sibling.
+            cursor = start
+            for candidate, child in zip(stable, kids):
+                assert candidate not in kids or candidate == child
+                left, right = bank.span[row, child].tolist()
+                assert candidate == right * (right - 1) // 2 + left
+                assert cursor == left < right
+                cursor = right
+            assert cursor == end
+
+
 @pytest.mark.parametrize("p", [1, 5, 7])
 def test_partial_and_empty_rows_exclude_incomplete_pages(p: int) -> None:
     cfg = make_tiny_config()
@@ -177,6 +217,12 @@ def test_vertical_candidates_stamps_and_no_revision(allow_stop: bool) -> None:
     assert torch.equal(slate.ids[child], bank.ids[row[:, None], children][children >= 0])
     assert torch.equal(stop.sum(1), (child.any(1) & allow_stop).long())
     assert torch.equal(slate.ids[stop], bank.ids[row, node][stop.any(1)])
+    leaf = (bank.children[row[:, None], children] < 0).all(-1) & (children >= 0)
+    assert leaf.any() and ((children >= 0) & ~leaf).any()
+    paid = stop.clone()
+    paid[:, :cfg.fanout] |= leaf
+    assert (slate.resource_cost[~paid] == 0).all()
+    assert (slate.resource_cost[paid] == torch.tensor([1.0, float(cfg.page)])).all()
     dep = slate.provenance
     assert torch.equal(dep.valid.sum(-1), slate.valid.long())
     assert torch.equal(dep.ids[dep.valid], slate.ids[slate.valid])
@@ -187,6 +233,20 @@ def test_vertical_candidates_stamps_and_no_revision(allow_stop: bool) -> None:
     revised, changed, diag = tree.revise(bank, edges, event, event, event, {})
     assert revised is None and diag == {"lateral_edits": 0.0}
     torch.testing.assert_close(changed, torch.full((2, 1), -1, dtype=torch.int64))
+
+
+@pytest.mark.parametrize("ordinal", [0, 3, 5])
+def test_singleton_root_purchases_one_page(ordinal: int) -> None:
+    cfg = make_tiny_config(page=32)
+    tree = build(cfg)
+    pages = torch.ones(1, ordinal + 1, cfg.state_dim)
+    bank, edges, _ = tree.index(pages, torch.arange(ordinal + 1)[None] == ordinal)
+    slate = tree.propose(bank, edges, torch.tensor([[0, 0]]), pages[:, 0])
+    assert bank.span[0, 0].tolist() == [ordinal, ordinal + 1]
+    assert slate.kinds[slate.valid].tolist() == [Kind.LEAF]
+    assert slate.ids[slate.valid].tolist() == [0]
+    assert torch.equal(slate.provenance.ids[slate.provenance.valid], bank.ids[0])
+    assert slate.resource_cost[slate.valid].tolist() == [[1.0, float(cfg.page)]]
 
 
 def test_route_scores_train_both_gates_without_auxiliary_loss() -> None:
