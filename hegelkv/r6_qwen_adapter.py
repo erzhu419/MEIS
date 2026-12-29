@@ -14,6 +14,7 @@ and warmed executor forwards on cached features (including the trace).
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import json
 import math
@@ -404,14 +405,49 @@ def _question_cosine(questions: Tensor, valid: Tensor) -> Tensor:
     return F.cosine_similarity(pooled[:, _LIVE], pooled[:, _CONTROL], dim=-1)
 
 
-def _live_page_scores(public: PublicBatch, page: int) -> Tensor:
-    """Training only. Score all eligible neutral pages independently of the beam."""
-    streams = public.frozen
-    eligible = _live_eligible(public, page)
-    tokens = streams.neutral_address[:, :eligible.size(1) * page].float()
-    addresses = tokens.unflatten(1, (-1, page)).mean(2)
-    live = streams.questions[:, _LIVE].float()
-    scores = 10. * F.cosine_similarity(live, addresses, dim=-1)
+@dataclass
+class _LiveMemory:
+    live_remapped: Tensor | None = None
+    pages: Tensor | None = None
+
+
+@contextmanager
+def _capture_live_memory(model, public: PublicBatch, args):
+    """Keep the training forward's remapped live query and pre-expansion pages."""
+    if not model.training or not (args.lambda_final_ce or args.lambda_pair):
+        yield None
+        return
+
+    captured = _LiveMemory()
+    memory = model.memory
+    remap = memory.remap
+    inherited = "remap" not in vars(memory)
+
+    def capture_remap(*inputs, **kwargs):
+        result = remap(*inputs, **kwargs)
+        # All R6 queries are valid and have distinct groups, so the executor
+        # routes the full [N, Q] schedule in row-major order.
+        captured.live_remapped = result[0].unflatten(0, public.cut.shape)[:, _LIVE]
+        return result
+
+    def capture_pages(_module, _inputs, pages):
+        captured.pages = pages
+
+    hook = model.page_norm.register_forward_hook(capture_pages)
+    try:
+        memory.remap = capture_remap
+        yield captured
+    finally:
+        hook.remove()
+        if inherited:
+            del memory.remap
+        else:
+            memory.remap = remap
+
+
+def _live_page_scores_from_memory(live_remapped: Tensor, pages: Tensor, eligible: Tensor) -> Tensor:
+    """Score all eligible pages independently of the routing beam."""
+    scores = 10.0 * F.cosine_similarity(live_remapped.float()[:, None, :], pages.float(), dim=-1)
     return scores.masked_fill(~eligible, -torch.inf)
 
 
@@ -419,17 +455,18 @@ def _other_world(x: Tensor) -> Tensor:
     return x.view(-1, 2).flip(1).reshape(-1)
 
 
-def _frontend_loss(public: PublicBatch, gold: Tensor, args) -> Tensor:
+def _frontend_loss(public: PublicBatch, gold: Tensor, args, captured: _LiveMemory | None) -> Tensor:
     """Supervise only after routing. No label enters the frontend or executor."""
     loss = public.budget.new_zeros(())
-    if args.lambda_final_ce or args.lambda_pair:
-        scores = _live_page_scores(public, args.page)
+    # Zero archive capacity skips page_norm and has no page supervision.
+    if captured is not None and captured.pages is not None:
+        assert captured.live_remapped is not None
+        eligible = _live_eligible(public, args.page)[:, :captured.pages.size(1)]
+        scores = _live_page_scores_from_memory(captured.live_remapped, captured.pages, eligible)
         live = gold[:, _LIVE]
         if args.lambda_final_ce:
             loss = loss + args.lambda_final_ce * F.cross_entropy(scores, live)
         if args.lambda_pair:
-            # Matched questions and neutral pages give both worlds the same
-            # scores. Only the main route loss sees the writer's notice.
             rows = torch.arange(len(live), device=live.device)
             margin = scores[rows, live] - scores[rows, _other_world(live)]
             loss = loss + args.lambda_pair * F.softplus(1. - margin).mean()
@@ -468,12 +505,13 @@ def _train(model, batch, args, device, amp, frontend=None):
         with _autocast(device, amp):
             if frontend is not None:
                 public = replace(public, frozen=frontend(public.frozen))
-            result = model(public, return_trace=True)
+            with _capture_live_memory(model, public, args) as captured:
+                result = model(public, return_trace=True)
             spans = _candidate_spans(result.route, model.cfg, public, topology)
             loss = compute_total_loss(result, meta["targets"], model.cfg, lambda_route=1.,
                                       candidate_spans=spans)
         if frontend is not None:
-            loss = loss + _frontend_loss(public, meta["gold_pages"], args)
+            loss = loss + _frontend_loss(public, meta["gold_pages"], args, captured)
         if not torch.isfinite(loss):
             raise ValueError(f"non-finite R6 loss at step {step}")
         scaler.scale(loss).backward()
@@ -487,7 +525,7 @@ def _train(model, batch, args, device, amp, frontend=None):
                 last_loss, grad_norm = loss.item(), norm.item()
         scaler.step(optimizer)
         scaler.update()
-        del public, result, loss
+        del public, result, loss, captured
     return dict(train_sec=_clock(device) - start, last_loss=last_loss, grad_norm=grad_norm)
 
 
