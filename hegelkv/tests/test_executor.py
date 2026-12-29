@@ -8,7 +8,11 @@ from torch.nn import functional as F
 
 from hegelkv.baselines import build_b0_flat, build_b1_symtree
 from hegelkv.bench_suite import REINSTATE, sample_batch
-from hegelkv.executor import HegelKVExecutor
+from hegelkv import bench_suite as syntax
+from hegelkv.executor import (
+    HegelKVExecutor, _Directory, _public_observations, circular_add, fit_compact,
+    fit_seven, reverse_bound,
+)
 from hegelkv.interface import (
     REQUIRED_PEAK_KEYS,
     REQUIRED_TOTAL_KEYS,
@@ -170,12 +174,14 @@ def test_r2_reinstatement_restores_only_full_rollback_snapshot():
     batch.cut[:, 0] = (batch.tokens == REINSTATE).long().argmax(1)
 
     def run(full_rollback):
-        torch.manual_seed(14)
+        # A scope switch at the completed cue, with an intervening shared write.
+        torch.manual_seed(4)
         model = build_arm("m1_hegel", cfg, {"full_rollback": full_rollback}).eval()
         with torch.no_grad():
             # Exercise both regime switches and shared writes during churn.
             model.memory.switch_head.bias.zero_()
             model.memory.shared_head.bias.fill_(1)
+            model.mode_gate.bias.fill_(-8)
             return model(batch).logits
 
     scoped, rollback = run(False), run(True)
@@ -197,6 +203,10 @@ def test_r5_dependency_invalidation_reuses_unaffected_views(monkeypatch, seed, e
     for mode, invalidated in expected.items():
         torch.manual_seed(1)
         model = build_arm("m5_hegel", cfg, {"invalidation_mode": mode}).eval()
+        # Observe the updated representation, even when the same DETAIL
+        # tuple happens to be purchased at both cuts.
+        with torch.no_grad():
+            model.mode_gate.bias.fill_(-8)
         check = model.views.compute_invalidated_mask
         masks = []
 
@@ -226,6 +236,8 @@ def test_r5_changed_parent_invalidates_a_cached_leaf_decision(monkeypatch):
     torch.manual_seed(1)
     cfg = Config(width=16, state_dim=8, beam=1)
     model = build_arm("m5_hegel", cfg).eval()
+    with torch.no_grad():
+        model.mode_gate.bias.fill_(-8)
     batch = sample_batch("r5", batch_pairs=1, seq_len=256, cfg=cfg, seed=1).public
     route = model(batch, return_trace=True).route
     # Select a real dependency from the first descent, absent from the final
@@ -234,16 +246,35 @@ def test_r5_changed_parent_invalidates_a_cached_leaf_decision(monkeypatch):
     assert route.kind[0, 2][path].tolist() == [Kind.CHILD, Kind.LEAF]
     parent = route.ids[0, 2][path][0]
     depends = (route.chosen[0, :3, 0] & (route.ids[0, :3, 0] == parent)).any(-1)
-    revise = model.topology.revise
+    revise = model._revise_events
 
     def changed_parent(*args):
         edges, changed, diag = revise(*args)
         changed[3:6, 0] = parent
         return edges, changed, diag
 
-    monkeypatch.setattr(model.topology, "revise", changed_parent)
+    monkeypatch.setattr(model, "_revise_events", changed_parent)
     logits = model(batch).logits[0]
     assert torch.equal((logits[:3] != logits[3:]).any(dim=(-2, -1)), depends)
+
+
+@pytest.mark.parametrize("arm", ["m5_hegel", "m6_unified"])
+@torch.no_grad()
+def test_future_prompt_cannot_change_earlier_multi_view_rounding(arm):
+    torch.manual_seed(3)
+    cfg = Config(width=16, state_dim=8, top_pages=2)
+    model = build_arm(arm, cfg).eval()
+    batch = sample_batch("r5", batch_pairs=1, seq_len=512, cfg=cfg, seed=19).public
+    cut = int(batch.cut.min())
+    future = replace(batch, tokens=batch.tokens.clone())
+    future.tokens[:, cut:] = 130
+    before, after = (model(b, return_trace=True) for b in (batch, future))
+    early = batch.cut == cut
+    assert torch.equal(before.logits[early], after.logits[early])
+    for key in ("record_page", "type_private", "paid_pages"):
+        assert torch.equal(before.telemetry.extra[key][early], after.telemetry.extra[key][early])
+    for trace in (before.route, after.route):
+        assert trace.valid[early].any()
 
 
 def test_native_payload_rebinding_is_private(monkeypatch):
@@ -420,6 +451,12 @@ def test_frozen_streams_and_exclusions():
         excluded=torch.tensor([[True, False], [True, True]]),
     )
     batch = replace(batch, tokens=None, frozen=frozen)
+    original = model._prefill(batch)
+    changed = model._prefill(replace(batch, frozen=replace(frozen, writer=-frozen.writer)))
+    assert not torch.equal(original.query, changed.query)
+    assert torch.equal(original.archive.redacted, changed.archive.redacted)
+    for key in ("key", "summary", "roles", "radius"):
+        assert torch.equal(getattr(original.archive.bank, key), getattr(changed.archive.bank, key))
     out = model(batch, return_trace=True)
     out.check_shapes(batch, cfg)
     assert torch.isfinite(out.logits).all()
@@ -647,6 +684,20 @@ def test_budget_group_is_local_to_row_and_cut():
     assert out.telemetry.totals["token_reads"] == 4 * cfg.page + 6 * cfg.local_window
 
 
+@pytest.mark.parametrize("sharing, purchases", [(True, 1), (False, 2)])
+def test_shared_page_charged_and_fetched_per_attachment_in_noshare(sharing, purchases):
+    cfg = make_tiny_config(top_pages=2)
+    model = build_b0_flat(cfg).eval()
+    model.views.share_reads = sharing
+    batch = make_dummy_public_batch(cfg, 1, 32, 2)
+    batch = replace(batch, budget=torch.tensor([[[2., 32.]]]))
+    out = model(batch, return_trace=True)
+    paid = out.route.chosen & (out.route.kind == Kind.LEAF)
+    assert paid.sum() == 2
+    assert out.route.cost[paid].sum(0).tolist() == [purchases, cfg.page * purchases]
+    assert out.telemetry.totals["token_reads"] == 2 * cfg.local_window + cfg.page * purchases
+
+
 @pytest.mark.parametrize("eps_key", ["err_eps", "err"])
 def test_two_hop_error_composes_before_admission(monkeypatch, eps_key):
     torch.manual_seed(1)
@@ -680,24 +731,25 @@ def test_two_hop_error_composes_before_admission(monkeypatch, eps_key):
 @pytest.mark.parametrize("cols", [0, 180])
 def test_revision_and_allocation_work_are_metered(monkeypatch, cols):
     cfg = make_tiny_config()
-    model = build_b1_symtree(cfg)
-    batch = make_dummy_public_batch(cfg, 1, 128, 1)
-    revise = model.topology.revise
-    allocate = model.views.allocate
+    class InstrumentedDirectory(_Directory):
+        def revise(self, *args):
+            edges, changed, diag = super().revise(*args)
+            return edges, changed, dict(diag, inspected_nodes=torch.tensor(95))
 
-    def inspect(*args):
-        edges, changed, diag = revise(*args)
-        return edges, changed, dict(diag, inspected_nodes=torch.tensor(95))
+    model = HegelKVExecutor(cfg, topology=InstrumentedDirectory(cfg, False, False))
+    batch = make_dummy_public_batch(cfg, 1, 128, 1)
+    batch = replace(batch, cut=torch.tensor([[67]]))
+    batch.tokens[0, 64:67] = torch.tensor([syntax.BIND_OPEN, syntax.ENTITY, syntax.BIND_CLOSE])
+    allocate = model.views.allocate
 
     def joint_plan(*args):
         result = allocate(*args)
         model.views.last_alloc_cols = cols
         return result
 
-    monkeypatch.setattr(model.topology, "revise", inspect)
     monkeypatch.setattr(model.views, "allocate", joint_plan)
     telemetry = model(batch).telemetry
-    assert telemetry.totals["inspected"] == 95
+    assert telemetry.totals["inspected"] == 96  # the event and 95 inspected nodes
     expected_peak = max(min(95, cfg.edge_proposals), cols)
     assert telemetry.peaks["joint_route"] == expected_peak
     assert telemetry.peaks["executed_tile"] >= cols
@@ -816,3 +868,266 @@ def test_edge_only_swap_and_detached_ledger(monkeypatch):
     assert not torch.equal(actual, ref.logits)
     donor_edges.params["delta_shift"].zero_()
     assert expected.state_snapshot.edges.params["delta_shift"].abs().sum() > 0
+
+
+@pytest.mark.parametrize("vocab", [256, 512])
+def test_joint_record_copy_is_redacted_and_differentiable(vocab):
+    torch.manual_seed(3)
+    cfg = make_tiny_config(vocab_size=vocab, n_classes=256, top_pages=3)
+    model = build_b0_flat(cfg)
+    batch = make_dummy_public_batch(cfg, 1, 96, 1)
+    batch = replace(batch, cut=torch.tensor([[96]]))
+    # Each coordinate has a majority, but their joint mode is absent.
+    data = torch.tensor([[0, 63, 64, 255], [0, 2, 1, 255], [3, 63, 1, 255]])
+
+    def encode(values):
+        ids = torch.full_like(batch.tokens, syntax.CALM)
+        for page, offset in enumerate((2, 3, 4)):
+            i = page * cfg.page + offset
+            ids[0, i] = syntax.DETAIL
+            if vocab == 512:
+                ids[0, i+1:i+5] = 256 + values[page]
+            else:
+                ids[0, i+1:i+9:2] = 192 + values[page] // 16
+                ids[0, i+2:i+9:2] = 208 + values[page] % 16
+        return replace(batch, tokens=ids)
+
+    original = encode(data)
+    with torch.no_grad():
+        model.mode_gate.weight.zero_()
+        model.mode_gate.bias.fill_(8)
+    train = model(original)
+    F.cross_entropy(train.logits[0, 0], data[0]).backward()
+    assert model.reader.weight.grad.norm() > 0
+    with torch.no_grad():
+        model.eval()
+        # Equal public scores make independent marginal modes a hybrid.
+        model.slot.zero_()
+        model.slot_bias.weight.zero_()
+        model.public_q.weight.zero_()
+        model.public_q.bias.zero_()
+        host = model(original, return_trace=True)
+        donor = model(encode(255 - data), return_trace=True)
+    winner = host.telemetry.extra["record_page"].item()
+    assert winner >= 0
+    assert torch.equal(host.logits[0, 0].argmax(-1), data[winner])
+    assert torch.equal(donor.logits[0, 0].argmax(-1), 255 - data[winner])
+    assert torch.equal(host.route.scores, donor.route.scores)
+    assert torch.equal(host.route.chosen, donor.route.chosen)
+    assert torch.equal(host.telemetry.extra["record_page"], donor.telemetry.extra["record_page"])
+
+
+def test_reinstate_requires_the_closing_token():
+    cfg = make_tiny_config()
+    model = build_arm("m1_hegel", cfg)
+    batch = make_dummy_public_batch(cfg, 1, 64, 1)
+    batch.tokens.fill_(syntax.CALM)
+    batch.tokens[0, 32:35] = torch.tensor([REINSTATE, syntax.ENTITY, syntax.BIND_CLOSE])
+    h = torch.zeros(1, 64, cfg.width)
+    for cut in (33, 34, 35):
+        _, positions, _, resets = model._event_stream(batch, h, torch.tensor([[cut]]))
+        assert resets == ({2: [0]} if cut == 35 else {})
+        assert positions.tolist() == [[15, 31] + ([34] if cut == 35 else [])]
+
+
+def test_revision_fold_orders_completions_and_preserves_cut_rows():
+    cfg = make_tiny_config()
+
+    class CountingTopology(_Directory):
+        def revise(self, bank, edges, k, v, context, memory):
+            self.events.append(k.detach().clone())
+            return replace(edges, version=edges.version + 1), bank.ids[:, :1], {}
+
+    topology = CountingTopology(cfg, False, False, lateral=True)
+    topology.events = []
+    model = HegelKVExecutor(cfg, topology=topology)
+    batch = make_dummy_public_batch(cfg, 1, 128, 3)
+    batch.tokens.fill_(syntax.CALM)
+    tail = [syntax.LIVE_REF, 49, 48, syntax.COPY_SNAP, 50, 49,
+            syntax.LOCAL, 49, 112, 158, syntax.LOCAL, 49, 112, 159,
+            syntax.REVOKED, 51, syntax.BIND_OPEN, 52, 48, 112, 160, syntax.BIND_CLOSE]
+    batch.tokens[0, 64:86] = torch.tensor(tail)
+    batch = replace(batch, cut=torch.tensor([[86, 70, 85]]))
+    h = model.conv(model._frontend(batch)[0])
+    (keys, _, _), positions, _, _ = model._event_stream(batch, h, batch.cut)
+    out = model._prefill(batch)
+    assert len(topology.events) == 6
+    for event, pos in zip(topology.events, [66, 69, 73, 77, 79, 85]):
+        expected = keys[:, :positions.size(1)][positions == pos].expand(int((batch.cut > pos).sum()), -1)
+        assert torch.equal(event, expected)
+    assert (out.changed_ids >= 0).sum(1).tolist() == [6, 2, 5]
+    assert out.state.edges.version.amax((1, 2)).tolist() == [7, 3, 6]
+
+
+@pytest.mark.parametrize("inner_error,expected", [(.5, [1, 2]), (.8, [1])])
+def test_gateway_purchase_and_reverse_bound(monkeypatch, inner_error, expected):
+    outer = reverse_bound(0., 1., .1, 2.)
+    offset, gain = reverse_bound(*outer, .8, 1.)
+    assert offset == pytest.approx(1.7) and gain == 2.
+    assert .1 + .8 <= 1.5 < offset
+    cfg = Config(width=16, state_dim=8, beam=1, degree=1, top_pages=2)
+    model = HegelKVExecutor(cfg, enable_lateral_scaffold=True, allow_early_stop=False).eval()
+    batch = make_dummy_public_batch(cfg, 1, 128, 1)
+    batch = replace(batch, cut=torch.tensor([[128]]), budget=torch.tensor([[[2., 32.]]]))
+    propose = model.topology.propose
+
+    def gateway(bank, edges, frontier, q):
+        slate = propose(bank, edges, frontier, q)
+        node = frontier[:, 1, None]
+        root = node == 4
+        ids = torch.where(root, 1, 2).expand_as(slate.ids)
+        valid = (node != 2) & (torch.arange(ids.size(1)) == 0)
+        params = {"err_eps": torch.where(root, .1, inner_error).expand_as(ids),
+                  "lip_L": torch.where(root, 2., 1.).expand_as(ids)}
+        return replace(slate, ids=ids, kinds=torch.full_like(ids, Kind.EDGE),
+                       valid=valid, edge_params=params)
+
+    monkeypatch.setattr(model.topology, "propose", gateway)
+    out = model(batch, return_trace=True)
+    leaves = out.route.chosen & (out.route.kind == Kind.LEAF)
+    assert out.route.ids[leaves].tolist() == expected
+    assert out.telemetry.extra["trunc_err"] == out.telemetry.totals["truncations"] == 2 - len(expected)
+    assert out.route.cost[leaves].sum(0).tolist() == [len(expected), 16 * len(expected)]
+
+
+def _compact_chain(cfg):
+    batch = make_dummy_public_batch(cfg, 1, 128, 3)
+    batch.tokens.zero_()
+    a, b, e = 48, 49, 50
+
+    def vec(*v):
+        return [syntax.VALUE + 30 + x for x in v]
+
+    # Both affine maps are identity. B has a unit initial residual.
+    def edge(src, dst, residual):
+        return [syntax.BIND_OPEN, src, dst, *vec(residual, 0, 0, 0),
+                *vec(7, 7, 7, 7), *vec(8, 10, 12, 14), syntax.BIND_CLOSE]
+
+    negative = vec(-7, -7, -7, -7)
+    for page, packet in enumerate((
+        edge(b, e, 0),
+        [syntax.CALIBRATE, a, b, *negative, b, e, *negative, syntax.BIND_CLOSE],
+        [syntax.REC_OPEN, a, *vec(1, 0, 0, 0), syntax.CALIBRATE, *vec(1, 3, 5, 7), syntax.REC_CLOSE],
+        edge(a, b, 1),
+    )):
+        batch.tokens[0, page * 16:page * 16 + len(packet)] = torch.tensor(packet)
+    query = [syntax.QUERY_OPEN, e, syntax.REL, syntax.QUERY_CLOSE]
+    tail = [syntax.LIVE_REF, b, a, syntax.LIVE_REF, e, b, *query,
+            syntax.LOCAL, b, syntax.REL, *vec(-1), *query,
+            syntax.BIND_OPEN, 51, a, syntax.REL, *vec(2), syntax.BIND_CLOSE, *query]
+    batch.tokens[0, 64:64 + len(tail)] = torch.tensor(tail)
+    return replace(batch, cut=torch.tensor([[74, 82, 92]]), goal_id=torch.zeros_like(batch.goal_id))
+
+
+@torch.no_grad()
+def test_paid_compact_chain_witness_cut_and_interventions():
+    torch.manual_seed(7)
+    cfg = Config(width=16, state_dim=8, top_pages=4)
+    batch = _compact_chain(cfg)
+    model = build_arm("m4_hegel", cfg).eval()
+    model.allow_early_stop = False
+    model.public[-1].weight.zero_()
+    model.public[-1].bias.zero_()
+
+    def answers(logits):
+        return (logits[0, :, 0].argmax(-1) - 30).tolist()
+
+    host = model(batch, return_snapshot=True)
+    assert answers(host.logits) == [2, 0, 1]
+    changed = model.compute_edge_single(batch)
+    assert answers(changed["ab"]) == [2, 0, 0]
+    assert answers(changed["be"]) == [2, 2, 2]
+    # Same request and edits, but the donor carries a downstream snapshot.
+    donor = replace(batch, tokens=batch.tokens.clone())
+    donor.tokens[0, 67] = syntax.COPY_SNAP
+    assert torch.equal(model.compute_interchange(batch, donor, mode="edge")["edge"], changed["be"])
+    assert torch.equal(model(donor, state_override=host.state_snapshot).logits, host.logits)
+    donor.tokens[0, 3] += 1  # Donor E residual, retaining host BE permission for KV.
+    crossed = model.compute_interchange(batch, donor, mode="kv")
+    assert answers(crossed["kv"]) == [3, 1, 2]
+    assert answers(crossed["state+kv"]) == [3, 3, 3]
+    bad = replace(batch, tokens=batch.tokens.clone())
+    bad.tokens[0, 16 + 9] += 3  # BE witness contradicts the support.
+    assert not model(bad).logits[:, :, 0].count_nonzero()
+    bad.tokens[0, 16 + 9] = 288  # A private token is never a witness.
+    assert not model(bad).logits[:, :, 0].count_nonzero()
+    future = replace(batch, tokens=batch.tokens.clone())
+    future.tokens[:, 74:] = 130
+    assert torch.equal(model(future).logits[:, 0], host.logits[:, 0])
+    revoked = replace(batch, tokens=batch.tokens.clone())
+    revoked.tokens[0, 82:88] = torch.tensor([syntax.REVOKED, 50, 0, 0, 0, 0])
+    assert not model(revoked).logits[0, 2, 0].count_nonzero()
+    # All four pages are required, independent of how the router ranks them.
+    limited = replace(batch, budget=torch.tensor([[[3., 48.]]]))
+    assert not model(limited).logits[:, :, 0].count_nonzero()
+
+
+def test_seven_pair_support_requires_contiguous_purchases_and_good_witnesses():
+    # The block starts at page offset 15. Six distinct pages are necessary.
+    x = torch.cat((torch.zeros(1, 4), torch.eye(4), torch.ones(2, 4))).long()
+    ids = torch.zeros(96, dtype=torch.long)
+    ids[:7] = torch.tensor([syntax.REC_OPEN, 48, 159, 158, 158, 158, syntax.REC_CLOSE])
+    edge = [syntax.BIND_OPEN, 48, 49, 158, 158, 158, 158]
+    for i, point in enumerate((x + 158).tolist()):
+        edge.extend([*point, syntax.SEP if i < 5 else syntax.CALIBRATE, *point])
+    ids[15:86] = torch.tensor([*edge, syntax.BIND_CLOSE])
+    tail = torch.tensor([[syntax.LIVE_REF, 49, 48, syntax.QUERY_OPEN, 49, syntax.REL, syntax.QUERY_CLOSE]])
+
+    def decode(pages):
+        tokens = ids.view(6, 16)[pages]
+        return _public_observations(tokens[None], torch.tensor([pages]), tail, None, torch.zeros(1), 61)
+
+    pages = [4, 2, 5, 1, 3, 0]
+    assert decode(pages).argmax() == 31
+    assert not decode(pages[1:]).count_nonzero()
+    ids[84] += 1
+    assert not decode(pages).count_nonzero()
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_r5_public_arithmetic_with_quoted_and_operative_updates(packed):
+    k = 2 if packed else 3
+    cfg = Config(width=16, state_dim=8, top_pages=k)
+    model = build_b0_flat(cfg).eval()
+    batch = make_dummy_public_batch(cfg, 1, 128, 5)
+    key = [52, 113]
+    x, y, delta = 48, 20, 5
+    base, other = [syntax.BASE, 128+x], [syntax.SHARED, 128+y]
+    facts = [[*base, *other]] if packed else [base, other]
+    batch.tokens.zero_()
+    for i, fact in enumerate(facts):
+        record = [syntax.REC_OPEN, *key, *fact, syntax.REC_CLOSE]
+        batch.tokens[0, 16*i:16*i+len(record)] = torch.tensor(record)
+    offset = (k-1)*16
+    batch.tokens[0, offset:offset+5] = torch.tensor([syntax.EXCEP_OPEN, *key, 128+delta, syntax.EXCEP_CLOSE])
+    query = [syntax.QUERY_OPEN, *key, syntax.QUERY_CLOSE]
+    delete = [syntax.EXCEP_OPEN, *key, syntax.REVOKED, syntax.EXCEP_CLOSE]
+    tail = [*query, syntax.MOD_B, *delete, *query, syntax.MOD_A, *delete, *query,
+            syntax.MOD_A, syntax.BIND_OPEN, *key, syntax.BASE, 129, syntax.BIND_CLOSE, *query]
+    batch.tokens[0, 64:64+len(tail)] = torch.tensor(tail)
+    batch = replace(batch, cut=torch.tensor([[68, 68, 78, 88, 99]]),
+                    goal_id=torch.tensor([[1, 2, 2, 2, 1]]), archive_end=torch.tensor([k * 16]),
+                    budget=torch.tensor([[[6., 96.]]]))
+    out = model(batch)
+    assert out.logits[0, :, 0].argmax(-1).tolist() == [4, 41, 41, 4, 21]
+    out.logits[:, :, 0].sum().backward()
+    assert model.public[0].weight.grad.norm() > 0
+    assert model.observation_gain.grad > 0
+
+
+def test_observation_fits_and_modular_convolution_are_differentiable():
+    steps = torch.tensor([[1., 3., 5., 7.]])
+    y0 = torch.full((1, 4), 7., requires_grad=True)
+    u, c, _ = fit_compact(steps, y0, y0.detach() + steps)
+    torch.testing.assert_close(u[0], torch.eye(4), atol=1e-4, rtol=0)
+    x = torch.cat((torch.zeros(1, 4), torch.eye(4), torch.ones(2, 4)))[None]
+    y = x.clone().requires_grad_()
+    v, bias, error = fit_seven(x, y, torch.tensor([[True] * 5 + [False] * 2]))
+    assert error < 1e-5
+    px = torch.eye(64)[62].requires_grad_()
+    result = circular_add(px, torch.eye(64)[5])
+    assert result.argmax() == 3
+    (c.sum() + v.sum() + bias.sum() + result[3]).backward()
+    for item in (y0, y, px):
+        assert torch.isfinite(item.grad).all() and item.grad.norm() > 0
+    assert not y.grad[:, 5:].count_nonzero()

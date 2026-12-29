@@ -14,35 +14,43 @@ def _ratio(numerator: float, denominator: float) -> float:
 
 
 class TelemetryAccumulator:
-    """Keep exact integer counters and weight each optional diagnostic by queries."""
+    """Sum counters and weight scalar diagnostics by queries."""
 
     def __init__(self) -> None:
         self.totals = dict.fromkeys(REQUIRED_TOTAL_KEYS, 0)
         self.peaks = dict.fromkeys(REQUIRED_PEAK_KEYS, 0)
         self._extra_sums: dict[str, float] = {}
         self._extra_weights: dict[str, int] = {}
+        self._extra_counts: dict[str, int] = {}
 
     def update(self, telemetry: Telemetry) -> None:
         # Transfer scalar counters together, keeping them in int64 all the way
         # to the host (byte counts in particular can exceed float precision).
         totals, peaks = telemetry.totals, telemetry.peaks
-        counters = torch.stack([*totals.values(), *peaks.values()]).tolist()
+        counts = {k: v for k, v in telemetry.extra.items() if k.startswith("trunc_")}
+        counters = torch.stack([*totals.values(), *peaks.values(), *counts.values()]).tolist()
         batch = dict(zip(totals, counters))
         for key, count in batch.items():
             self.totals[key] = self.totals.get(key, 0) + count
         for key, peak in zip(peaks, counters[len(totals):]):
             self.peaks[key] = max(self.peaks.get(key, 0), peak)
+        for key, count in zip(counts, counters[len(totals) + len(peaks):]):
+            self._extra_counts[key] = self._extra_counts.get(key, 0) + count
 
         weight = batch["queries"]
-        if weight and telemetry.extra:
-            values = torch.stack([v.detach().mean(dtype=torch.float64) for v in telemetry.extra.values()])
-            for key, value in zip(telemetry.extra, values.tolist()):
+        # Per-query read diagnostics are reduced with labels by the evaluator.
+        extras = {k: v for k, v in telemetry.extra.items()
+                  if k not in counts and k not in ("type_private", "record_page", "paid_pages")}
+        if weight and extras:
+            values = torch.stack([v.detach().mean(dtype=torch.float64) for v in extras.values()])
+            for key, value in zip(extras, values.tolist()):
                 self._extra_sums[key] = self._extra_sums.get(key, 0.0) + weight * value
                 self._extra_weights[key] = self._extra_weights.get(key, 0) + weight
 
     @property
     def extra(self) -> dict[str, float]:
-        return {key: total / self._extra_weights[key] for key, total in self._extra_sums.items()}
+        averages = {key: total / self._extra_weights[key] for key, total in self._extra_sums.items()}
+        return {**averages, **self._extra_counts}
 
 
 def compute_summary_metrics(
@@ -119,6 +127,36 @@ def pareto_hypervolume_3d(points: list[tuple[float, float, float]]) -> float:
 def worst_goal_floor(points: list[tuple[float, float, float]]) -> float:
     """Best achievable minimum goal accuracy at a single preference."""
     return float(max((min(point) for point in points), default=0.0))
+
+
+def rand50_reference() -> dict:
+    """Expected cold coverage for a fair coin over {DETAIL,BASE} and {BASE,override}."""
+    endpoints = [(1., 1., 0.), (0., 1., 1.)]
+    mixture = tuple((a + b) / 2 for a, b in zip(*endpoints))
+    return {
+        "rand50_reference": "idealized packed cold coverage",
+        "rand50_pareto_hv": pareto_hypervolume_3d([mixture]),
+        "rand50_worst_floor": worst_goal_floor([mixture]),
+    }
+
+
+def edge_single_summary(host: Tensor, hybrid: Tensor, labels: Tensor, expected: Tensor,
+                        branch: Tensor) -> dict:
+    """Score single-permission interventions on scalar R3 queries."""
+    valid = labels.ne(-100) & expected.ne(-100)
+    changed = valid & labels.ne(expected)
+    eligible = changed & host.eq(labels)
+    controls = valid & ((branch == 2) | (branch == 3))
+    correct = hybrid.eq(expected)
+    flip = host.ne(hybrid)
+    return {
+        "eligible_changed": changed.sum().item(),
+        "host_correct_changed": eligible.sum().item(),
+        "joint_changed_rate": _rate((host.eq(labels) & correct)[changed]),
+        "redirect_rate": _rate(correct[eligible]),
+        "collateral_flip_rate": _rate(flip[valid & ~changed]),
+        "df_collateral_flip_rate": _rate(flip[controls]),
+    }
 
 
 def interchange_summary(

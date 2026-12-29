@@ -8,7 +8,7 @@ from hegelkv import bench_suite
 from hegelkv.executor import _align_interchange
 from hegelkv.interface import Config, Kind, SLUGS
 from hegelkv.testing import make_tiny_config
-from hegelkv.train_eval import build_arm, compute_total_loss
+from hegelkv.train_eval import _Evaluation, build_arm, compute_total_loss
 
 ALL_ARMS: tuple[str, ...] = ("b0_flat", "b1_symtree", *SLUGS, "m6_unified")
 
@@ -92,6 +92,33 @@ def test_cross_scene_interchange_reindexes_adaptive_edges() -> None:
     assert not torch.equal(result["state+kv"], result["state"])
 
 
+@pytest.mark.parametrize("arm", ["m2_hegel", "m4_hegel", "m4_vanilla"])
+@torch.no_grad()
+def test_r3_single_edge_interchange_keeps_historical_donor_metric(arm: str) -> None:
+    torch.manual_seed(7)
+    cfg = Config(width=16, state_dim=8, top_pages=2)
+    host = bench_suite.sample_batch("r3", batch_pairs=1, seq_len=512, cfg=cfg, seed=7, split="test")
+    model = build_arm(arm, cfg).eval()
+    original = host.public.tokens.clone()
+    cell = _Evaluation("r3")
+    pred, labels = cell.update(host.public, host.targets, model(host.public))
+    cell.interchange(model, host.public, pred, labels, 1, seed=19, cfg=cfg, targets=host.targets)
+    metrics = cell.summary()
+    assert torch.equal(host.public.tokens, original)
+    assert "edge" in metrics["interchange"]
+    if arm == "m4_vanilla":
+        assert metrics.get("ic_edge_single") is None
+        return
+    single = metrics["ic_edge_single"]
+    # AB changes four B answers and two E answers. BE changes four or five
+    # E answers, depending on cancellation of the local and source edits.
+    assert single["ab"]["eligible_changed"] == 6
+    assert single["be"]["eligible_changed"] in (4, 5)
+    assert single["eligible_changed"] == 6 + single["be"]["eligible_changed"]
+    for key in ("redirect_rate", "df_collateral_flip_rate"):
+        assert 0 <= single[key] <= 1
+
+
 @pytest.mark.parametrize("arm", ALL_ARMS)
 def test_all_13_arms_forward_backward_and_interchange(arm: str) -> None:
     cfg = make_tiny_config(width=32, state_dim=16, page=16, vocab_size=512, n_slots=4, n_classes=256)
@@ -160,5 +187,6 @@ def test_payload_redaction_parity_leaves_upstream_routing_unchanged(regime: str)
         r2 = model(p2, return_trace=True)
     # Scores inside route trace must be unaffected by private payload byte values!
     if r1.route is not None and r2.route is not None:
-        torch.testing.assert_close(r1.route.scores, r2.route.scores, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(r1.route.scores, r2.route.scores, atol=0, rtol=0)
         assert torch.equal(r1.route.ids, r2.route.ids)
+        assert torch.equal(r1.route.chosen, r2.route.chosen)
