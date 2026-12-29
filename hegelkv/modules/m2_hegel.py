@@ -43,6 +43,7 @@ class _Level(NamedTuple):
     count: Tensor
     key: Tensor
     summary: Tensor
+    route: Tensor  # Unnormalized descriptor, needed only while building the directory.
     radius: Tensor
 
     def take(self, indices: Tensor) -> _Level:
@@ -131,13 +132,14 @@ class HegelWormholeTree(nn.Module):
         groups = (width + f - 1) // f
         pos = torch.arange(groups * f, device=level.index.device)
         items = level.take(pos.clamp_max(width - 1).expand(n, -1))
-        ids, span, count, keys, facts, radii = (x.unflatten(1, (groups, f)) for x in items)
+        ids, span, count, keys, facts, routes, radii = (x.unflatten(1, (groups, f)) for x in items)
         present = (pos.view(groups, f) < width) & (count > 0)
         count = count * present
         size = count.sum(-1)
         weights = (count.to(facts.dtype) / size.clamp_min(1).unsqueeze(-1)).unsqueeze(-1)
         summary = (weights * facts).sum(2)
-        keep = present.sum(-1) >= 2
+        child_count = present.sum(-1)
+        keep = child_count >= 2
         aux = summary.new_zeros(())
         if semantic:
             left, right = facts.unbind(2)
@@ -156,14 +158,19 @@ class HegelWormholeTree(nn.Module):
             aux = (loss * keep).sum() / keep.sum().clamp_min(1)
             keep = keep & (split < 0)
             summary = summary + 0.1 * split.sigmoid()[..., None] * self.residual(diff).tanh()
+            route = summary
+        else:
+            # Each live child contributes once, retaining its descriptor's magnitude.
+            child_weights = present.to(routes.dtype) / child_count.clamp_min(1).unsqueeze(-1)
+            route = (child_weights[..., None] * routes).sum(2)
 
-        key = F.normalize(summary, dim=-1, eps=_NORM_FLOOR)
+        key = F.normalize(route, dim=-1, eps=_NORM_FLOOR)
         distance = torch.stack(((keys - key[:, :, None]).norm(dim=-1),
                                 (facts - summary[:, :, None]).norm(dim=-1)), -1)
         radius = ((radii + distance) * present[..., None]).amax(2)
         extent = torch.stack((span[:, :, 0, 0], (span[..., 1] * present).amax(-1)), -1)
         index = offset + torch.arange(groups, device=ids.device).expand(n, -1)
-        parent = _Level(index, extent, size * keep, key, summary, radius)
+        parent = _Level(index, extent, size * keep, key, summary, route, radius)
         children = ids.masked_fill(~present | ~keep[..., None], -1)
         children = F.pad(children, (0, self.cfg.fanout - f), value=-1)
         return parent, children, keep, aux
@@ -176,7 +183,7 @@ class HegelWormholeTree(nn.Module):
         x = pages.masked_fill(~complete[..., None], 0)
         idx = torch.arange(p, device=x.device).expand(n, -1)
         level = _Level(idx, torch.stack((idx, idx + 1), -1), complete.long(),
-                       F.normalize(x, dim=-1, eps=_NORM_FLOOR), x, x.new_zeros(n, p, 2))
+                       F.normalize(x, dim=-1, eps=_NORM_FLOOR), x, x, x.new_zeros(n, p, 2))
         layers = [level]
         pointers = [idx.new_full((n, p, self.cfg.fanout), -1)]
         fringe = []

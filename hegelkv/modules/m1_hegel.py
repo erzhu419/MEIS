@@ -1,6 +1,7 @@
 """Two-shell memory with a shared slow invariant and versioned scoped deltas."""
 from __future__ import annotations
 
+import os
 from collections import deque
 from threading import local
 from typing import Mapping
@@ -23,8 +24,13 @@ _replays = local()
 
 def _cuda_eval(fn, *args):
     """Replay a pure tensor step under no_grad on the default CUDA stream."""
+    if os.getenv("HEGELKV_DISABLE_CUDA_GRAPHS") == "1" or isinstance(fn, torch.jit.ScriptFunction):
+        return fn(*args)
+
     stream = torch.cuda.current_stream()
-    if stream.cuda_stream or torch.cuda.is_current_stream_capturing():
+    pair = (fn, stream.device)
+    disabled = _replays.__dict__.setdefault("disabled", set())
+    if pair in disabled or stream.cuda_stream or torch.cuda.is_current_stream_capturing():
         return fn(*args)
 
     flat, spec = tree_flatten(args)
@@ -52,13 +58,32 @@ def _cuda_eval(fn, *args):
         side.wait_stream(stream)
         with torch.cuda.stream(side), torch.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
             fn(*fixed)
-            graph = torch.cuda.CUDAGraph()
-            graph.capture_begin(capture_error_mode="thread_local")
+            started = False
+            error = None
             try:
+                graph = torch.cuda.CUDAGraph()
+                graph.capture_begin(capture_error_mode="thread_local")
+                started = True
                 out = fn(*fixed)
+            except BaseException as exc:
+                disabled.add(pair)
+                error = exc
+                # Only retry plain runtime errors during capture. Device errors
+                # and OOMs have their own exception types and must propagate.
+                if not started or type(exc) is not RuntimeError:
+                    raise
             finally:
-                graph.capture_end()
+                if started:
+                    try:
+                        graph.capture_end()
+                    except BaseException as cleanup:
+                        disabled.add(pair)
+                        if error is not None:
+                            raise error from cleanup
+                        raise
         stream.wait_stream(side)
+        if error is not None:
+            return fn(*args)
         outputs, layout = tree_flatten(out)
         cache.append((key, graph, inputs, outputs, layout))
 
