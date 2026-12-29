@@ -1,5 +1,6 @@
 """Behavioral tests for the adaptive directory and answer-flow ledger."""
 from dataclasses import replace
+from itertools import permutations
 from time import perf_counter
 from unittest.mock import patch
 
@@ -55,7 +56,7 @@ def test_sparse_index_cpu_and_causal_degree_cap():
     model = build(cfg)
     n, p = 2, 256
     pages = torch.randn(n, p, cfg.state_dim)
-    pages[1] = 0  # Worst case for hashing, one posting list at each scale.
+    pages[1] = 0  # Worst case for hashing, one posting list across all scales.
     start = perf_counter()
     bank, edges, _ = _index(model, pages)
     elapsed = perf_counter() - start
@@ -69,18 +70,89 @@ def test_sparse_index_cpu_and_causal_degree_cap():
     b, i, j = edges.live.nonzero(as_tuple=True)
     donor, recipient = edges.endpoints[b, i, j].unbind(-1)
     assert torch.equal(i, recipient)
-    assert (donor < recipient).all()
-    assert (bank.span[b, donor, 1] <= bank.span[b, recipient, 0]).all()
+    assert (donor != recipient).all()
+    assert (donor < recipient).any() and (donor > recipient).any()
     assert (bank.ids[b, donor] >= 0).all() and (bank.ids[b, recipient] >= 0).all()
     assert torch.unique(torch.stack((b, i, donor), 1), dim=0).size(0) == len(b)
-    candidates, revision = model._candidates(bank, model._sketch(bank.roles))
+    candidates, revision, overflow = model._candidates(bank, model._sketch(bank.roles))
     assert torch.equal(revision, bank.revision_candidates)
     assert revision.shape == (n, 8, cfg.edge_proposals)
     assert candidates.shape == (n, u, cfg.edge_proposals)
-    assert candidates[1, p - 1].tolist() == list(range(p - 2, p - 2 - cfg.edge_proposals, -1))
+    assert (candidates != torch.arange(u)[:, None]).all()
+    assert (candidates[~bank.postable] == -1).all()
+    assert (candidates[1, p - 1] < p - 1).any() and (candidates[1, p - 1] > p - 1).any()
+    assert torch.equal(edges.params["postings_overflow"].sum(-1), overflow)
+    assert (overflow[1, bank.postable[1]] == bank.postable[1].sum() - 1 - cfg.edge_proposals).all()
+    key = torch.zeros(n, cfg.state_dim)
+    _, _, diag = model.revise(bank, edges, key, key, key, {})
+    assert diag["postings_overflow"] == overflow.sum() > 0
     with _RecordShapes() as record:
         _index(model, pages)
     assert not [s for s in record.shapes if s.count(u) > 1 or s.count(p) > 1]
+
+
+@pytest.mark.parametrize("order", list(permutations("ABE")))
+def test_matching_links_in_every_archive_order(order):
+    cfg = make_tiny_config(degree=2, edge_proposals=4)
+    model = build(cfg)
+    # One crowded bucket. The three related public headers have nearby
+    # signatures, separated in the archive by more than K decoys.
+    with torch.no_grad():
+        model.split_bias.fill_(-2)
+        model.role_proj.weight.zero_()
+        model.role_proj.bias.zero_()
+        model.role_proj.weight[::model.slot_dim, 0] = 1
+        model.role_proj.bias[1::model.slot_dim] = 1
+        model.planes.zero_()  # Collapse all hash bits, including for the decoys.
+    pages = torch.zeros(1, 29, cfg.state_dim)
+    pages[..., 0] = 0.1
+    pos = dict(zip(order, (3, 16, 24)))
+    for i, name in enumerate("ABE"):
+        pages[0, pos[name], 0] = 2 + 0.1 * i
+        pages[0, pos[name], i + 1] = 1
+    with _RecordShapes() as record:
+        bank, edges, _ = _index(model, pages)
+    u = bank.ids.size(1)
+    assert not [s for s in record.shapes if s.count(u) > 1 or s.count(pages.size(1)) > 1]
+    assert bank.ids.unique().numel() == u
+    assert edges.live.sum(-1).max() <= cfg.degree
+    links = set(map(tuple, edges.endpoints[edges.live].tolist()))
+    for a, b in (("A", "B"), ("B", "E")):
+        assert (pos[a], pos[b]) in links and (pos[b], pos[a]) in links
+
+
+def test_two_posting_slots_cover_both_peers_across_scales():
+    cfg = make_tiny_config(degree=2, edge_proposals=2)
+    bank, edges, _ = _index(build(cfg), torch.randn(1, 2, cfg.state_dim))
+    # Two leaves and their parent. Self must never consume a proposal.
+    assert bank.ids.size(1) == 3
+    assert set(map(tuple, edges.endpoints[edges.live].tolist())) == set(permutations(range(3), 2))
+    assert not edges.params["postings_overflow"].any()
+
+
+def test_postings_ignore_future_partial_and_excluded_pages():
+    cfg = make_tiny_config()
+    model = build(cfg)
+    pages = torch.randn(2, 27, cfg.state_dim)
+    cut = torch.tensor([18 * cfg.page + 5, 10 * cfg.page])
+    complete = (torch.arange(pages.size(1)) + 1) * cfg.page <= cut[:, None]
+    complete[:, 6] = False
+    bank, edges, aux = model.index(pages, complete)
+    changed = pages.masked_fill(~complete[..., None], torch.nan)
+    same, replay, replay_aux = model.index(changed, complete)
+    torch.testing.assert_close(aux, replay_aux, rtol=0, atol=0)
+    for field in vars(bank):
+        assert torch.equal(getattr(bank, field), getattr(same, field))
+    assert torch.equal(edges.live, replay.live) and torch.equal(edges.endpoints, replay.endpoints)
+    for name, value in edges.params.items():
+        assert torch.equal(value, replay.params[name])
+    assert edges.live.any()
+    for row in range(len(pages)):
+        hits = bank.revision_candidates[row]
+        for node in torch.cat((hits[hits >= 0], edges.endpoints[row, edges.live[row]].flatten())).unique():
+            lo, hi = bank.span[row, node]
+            assert 0 <= lo < hi <= cut[row]
+            assert complete[row, lo // cfg.page:hi // cfg.page].all()
 
 
 def test_revision_inspects_only_bounded_bucket_entries():
@@ -221,6 +293,32 @@ def test_zero_descriptors_and_holes_in_half_precision():
     assert pages.grad.isfinite().all() and not pages.grad[~mask].any()
 
 
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_postings_and_revised_maps_have_finite_gradients(device, dtype):
+    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA device lacks BF16 support")
+    cfg = make_tiny_config()
+    model = build(cfg, shuffle_gauge=True).to(device=device, dtype=dtype)
+    pages = torch.randn(2, 17, cfg.state_dim, device=device, dtype=dtype, requires_grad=True)
+    mask = torch.arange(17, device=device) < torch.tensor([[14], [0]], device=device)
+    bank, edges, aux = model.index(pages, mask)
+    key = pages[:, 0]
+    revised, _, _ = model.revise(bank, edges, key, 2 * key, key, {})
+    frontier = _frontier(bank)
+    slate = model.propose(bank, revised, frontier, key[frontier[:, 0]])
+    assert slate.edge_params["accum_err"].dtype == torch.float32
+    assert not revised.live[1].any()
+    loss = aux + slate.score_bias.float().square().mean()
+    for name in ("scale", "perm", "shift", "out_bias", "delta_shift"):
+        loss = loss + slate.edge_params[name].float().square().mean()
+    loss.backward()
+    assert torch.isfinite(loss) and pages.grad.isfinite().all() and not pages.grad[~mask].any()
+    for param in model.parameters():
+        if param.grad is not None:
+            assert param.grad.isfinite().all()
+
+
 @pytest.mark.parametrize("p", [0, 1, 2, 13, 65])
 def test_cut_replay_and_empty_rows(p):
     cfg = make_tiny_config()
@@ -308,11 +406,12 @@ def test_slate_provenance_and_lipschitz_cutoff():
     assert short.provenance.overflow[take, f].all()
 
 
-def test_gauge_shuffle_preserves_discovery_cost_and_scores():
+@pytest.mark.parametrize("answer_only", [False, True])
+def test_gauge_shuffle_preserves_discovery_cost_and_scores(answer_only):
     cfg = make_tiny_config()
     pages = torch.randn(2, 19, cfg.state_dim)
     model = build(cfg)
-    control = build(cfg, shuffle_gauge=True)
+    control = build(cfg, shuffle_gauge=not answer_only, shuffle_answer_gauge=answer_only)
     control.load_state_dict(model.state_dict())
     bank, edges, _ = _index(model, pages)
     same, shuffled, _ = _index(control, pages)
@@ -326,12 +425,40 @@ def test_gauge_shuffle_preserves_discovery_cost_and_scores():
         assert torch.equal(getattr(a, name), getattr(b, name))
     for name in ("guard_logit", "err", "lip_L"):
         assert torch.equal(a.edge_params[name], b.edge_params[name])
-    for name in ("perm", "scale", "shift"):
+    query = ("perm", "scale", "shift")
+    for name in (*query, "out_low_rank_u", "out_low_rank_v", "out_bias"):
         for row, live in enumerate(edges.live):
             original = edges.params[name][row, live]
             moved = shuffled.params[name][row, live]
+            if answer_only and name in query:
+                assert torch.equal(original, moved)
+            else:
+                assert not torch.equal(original, moved)
+                assert torch.equal(original.roll(-1, 0), moved)
+
+    # Exercise actual executor inputs after an edit, when delta_shift is
+    # nonzero and incoming links of the edited node have been withdrawn.
+    small = pages[:1, :3]
+    bank, edges, _ = _index(model, small)
+    same, shuffled, _ = _index(control, small)
+    key = bank.summary[:, edges.endpoints[0, 0, 0, 0]]
+    edges, _, _ = model.revise(bank, edges, key, 2 * key, key, {})
+    shuffled, _, _ = control.revise(same, shuffled, key, 2 * key, key, {})
+    assert torch.equal(edges.live, shuffled.live)
+    frontier = _frontier(bank)
+    q = key.expand(len(frontier), -1)
+    a = model.propose(bank, edges, frontier, q)
+    b = control.propose(same, shuffled, frontier, q)
+    edge = a.valid & (a.kinds == Kind.EDGE)
+    assert torch.equal(a.valid, b.valid) and torch.equal(a.features, b.features)
+    assert a.edge_params["delta_shift"][edge].abs().sum() > 0
+    for name in (*query, "out_low_rank_u", "out_low_rank_v", "out_bias", "delta_shift"):
+        original, moved = a.edge_params[name][edge], b.edge_params[name][edge]
+        if answer_only and name in query:
+            assert torch.equal(original, moved)
+        else:
             assert not torch.equal(original, moved)
-            assert torch.equal(original.roll(-1, 0), moved)
+            torch.testing.assert_close(original.roll(-1, 0), moved)
 
 
 @pytest.mark.parametrize("no_degree", [False, True])
@@ -432,7 +559,69 @@ def test_propose_composes_path_error_per_frontier_row():
     slate = model.propose(bank, edges, frontier, q, path_err=prior)
     assert slate.valid[edge].tolist() == [True, False, True]
     assert torch.equal(slate.edge_params["lip_truncated"], first.valid & ~slate.valid)
+    assert torch.equal(slate.edge_params["trunc_path_err"], slate.edge_params["lip_truncated"])
     assert slate.edge_params["lip_truncated"].sum() == 1
+
+
+def test_reverse_lookup_tracks_gain_and_disjoint_rejection_reasons():
+    model, bank, edges = _chain()
+    assert model.err_budget == 1.5 and Config().max_hops == 3
+    p = edges.params
+    # E <- B <- A. The outer map doubles the inner error.
+    p["err_eps"][0, 2, 0], p["lip_L"][0, 2, 0] = 0.1, 2
+    p["err_eps"][0, 1, 0], p["lip_L"][0, 1, 0] = 0.8, 1
+    q, f = bank.key[:, 0], model.cfg.fanout
+    first = model.propose(bank, edges, torch.tensor([[0, 2]]), q,
+                          path_err=q.new_zeros(1), path_gain=q.new_ones(1))
+    assert first.valid[0, f]
+    second = model.propose(bank, edges, torch.tensor([[0, 1]]), q,
+                           path_err=first.edge_params["path_err"][:, f],
+                           path_gain=first.edge_params["path_gain"][:, f])
+    assert second.edge_params["path_err"][0, f].item() == pytest.approx(1.7)
+    assert second.edge_params["trunc_path_err"][0, f] and not second.valid[0, f]
+    assert second.edge_params["path_gain"][0, -1] == 2
+    assert second.edge_params["path_err"][0, -1].item() == pytest.approx(0.1)
+
+    p["err_eps"][0, 2, 0] = 0.8
+    p["accum_err"][0, 1:3, 0] = 2
+    slate = model.propose(bank, edges, torch.tensor([[0, 1], [0, 2]]), q.expand(2, -1))
+    assert slate.edge_params["trunc_local_amp"][:, f].tolist() == [False, True]
+    assert slate.edge_params["trunc_rev_err"][:, f].tolist() == [True, False]
+    assert slate.edge_params["lip_truncated"].sum() == 2
+
+
+def test_malformed_revoked_and_self_links_are_padding_before_scoring():
+    model, bank, edges = _chain()
+    edges.endpoints[0, 1, 0, 0] = 1
+    edges.endpoints[0, 2, 0, 0] = bank.ids.size(1)
+    edges.params["revoked"][0, 4, 0] = True
+    for key in ("score", "shift", "out_low_rank_u"):
+        edges.params[key].fill_(torch.nan)
+    right = edges.params["out_low_rank_v"].requires_grad_()
+    frontier = torch.tensor([[0, 1], [0, 2], [0, 4]])
+    slate = model.propose(bank, edges, frontier, bank.key[0, :3])
+    f = model.cfg.fanout
+    assert (slate.kinds[:, f] == Kind.PAD).all() and (slate.ids[:, f] == -1).all()
+    assert not slate.valid[:, f].any() and not slate.provenance.valid[:, f].any()
+    assert slate.edge_params["raw_offers"].sum() == 3
+    assert slate.edge_params["trunc_cycle"].sum() == 1
+    assert slate.edge_params["trunc_scope"].sum() == 2
+    assert not slate.edge_params["lip_truncated"].any()
+    assert not slate.score_bias[:, f].any() and not slate.features[:, f].any()
+    assert all(t.isfinite().all() for t in slate.edge_params.values())
+    slate.edge_params["out_bias"].sum().backward()
+    assert torch.isfinite(right.grad).all() and not right.grad.any()
+
+
+def test_reciprocal_revision_does_not_reenter_edited_source():
+    model, bank, edges = _chain()
+    edges.endpoints[0, 0, 0] = torch.tensor([1, 0])
+    edges.live[0, 0, 0] = True
+    key = bank.key[:, 0]
+    revised, _, diag = model.revise(bank, edges, key, 2 * key, key, {})
+    assert diag["edges_revoked"] == 1 and diag["edges_revised"] == 2
+    assert revised.params["revoked"][0, 0, 0] and not revised.live[0, 0, 0]
+    assert not revised.params["delta_cache"][0, 0, 0].any()
 
 
 def test_revision_difference_two_hops_preserves_exceptions_and_is_idempotent():
@@ -509,6 +698,7 @@ def test_absolute_control_and_accumulated_error_truncation():
     new, _, diag = model.revise(bank, edges, key, value, key, {})
     # Both local checks cost 0.4. The second return incurs 0.2 + 2 * 0.2.
     assert diag["edges_revised"] == 1 and diag["lip_truncated"] == 1
+    assert diag["trunc_rev_err"] == 1 and diag["trunc_local_amp"] == 0
     assert not new.params["delta_cache"][0, 2].any()
     slate = model.propose(bank, new, torch.tensor([[0, 1], [0, 2]]), key.expand(2, -1))
     f = model.cfg.fanout

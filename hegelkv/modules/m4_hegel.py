@@ -208,6 +208,13 @@ class PoincareWormholeBridge(nn.Module):
 
     def _transport(self, z: Tensor, slate: Slate) -> Tensor:
         params = slate.edge_params
+        perm = params.get("perm")
+        if perm is not None:
+            # Rows are donor slots, columns recipient slots. Change basis once
+            # before both the diagonal and low-rank terms in the donor frame.
+            roles, d = perm.size(-1), z.size(-1)
+            slots = F.pad(z, (0, -d % roles)).unflatten(-1, (roles, -1))
+            z = (perm.float() @ slots).flatten(-2)[..., :d]
         scale = params.get("scale")
         if scale is not None and scale.ndim == 2:
             scale = scale.unsqueeze(-1)
