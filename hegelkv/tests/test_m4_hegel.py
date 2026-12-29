@@ -180,6 +180,28 @@ def test_noisy_edges_strictly_lose_acceptability():
     assert (guards[:, ~edge] == 0).all()
 
 
+def test_calibration_trains_every_gate_parameter_without_routing():
+    cfg = make_tiny_config()
+    model, slate = build(cfg), make_dummy_slate(cfg)
+    # Equal read costs for all candidates. Exercise both sources of edge identity.
+    slate.kinds[0, -1] = Kind.CHILD
+    slate.edge_params["is_edge"][1, -1] = False
+    slate.valid[3, -1] = False
+    slate.edge_params["err"][:, -1] = torch.tensor([0.05, model.tau_cal, 0.8, math.nan])
+    q = slate.features[:, 0]
+    _, _, guard, aux = model.score(q, slate)
+    params = tuple(model.gate.parameters())
+    direction, *aux_grads = torch.autograd.grad(aux, (guard, *params), retain_graph=True)
+    guard_grads = torch.autograd.grad(guard.sum(), params)
+    for grad in (*aux_grads, *guard_grads):
+        assert grad.isfinite().all() and (grad != 0).all()
+
+    assert (direction[:2, -1] < 0).all() and direction[2, -1] > 0
+    assert direction.count_nonzero() == 3
+    slate.valid[:, -1] = False
+    assert model.score(q, slate)[3] == 0
+
+
 def test_ridge_leverage_matches_direct_solve():
     q = torch.tensor([[1.0, -0.25], [0.0, 0.0]])
     a = torch.tensor([[0.5, 0.25], [0.0, 0.0]])
@@ -214,9 +236,10 @@ def test_missing_anchors_and_calibration_support():
     model = build(cfg)
     slate = replace(make_dummy_slate(cfg), edge_params={})
     q = torch.zeros(4, cfg.state_dim)
-    _, moved, gate, _ = model.score(q, slate)
+    _, moved, gate, aux = model.score(q, slate)
     torch.testing.assert_close(moved[:, -1], slate.features[:, -1])
     assert (gate[:, -1] < 0).all()
+    assert aux == 0
     empty = replace(slate, edge_params={"paired_deltas": torch.empty(*slate.ids.shape, 0)})
     torch.testing.assert_close(model.score(q, empty)[2], gate)
     moved[:, -1].sum().backward()
