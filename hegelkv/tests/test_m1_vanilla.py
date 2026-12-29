@@ -87,6 +87,50 @@ def test_signed_delta_write_with_partial_gates() -> None:
         torch.testing.assert_close(diag[f"mean_alpha_{shell}"], torch.tensor(alpha))
 
 
+def test_packed_writes_match_independent_shells_and_gradients() -> None:
+    torch.manual_seed(41)
+    memory = build(make_tiny_config(state_dim=8))
+    state = memory.init_state(3, torch.device("cpu"), torch.float32)
+    for matrix in state.values():
+        matrix.normal_()
+        matrix[1].mul_(5)  # Exercise the active projection as well as the no-op.
+        matrix.requires_grad_()
+    key, value, ctx = torch.randn(3, 24, requires_grad=True).chunk(3, dim=1)
+    gate = torch.tensor([[0., 1.], [.7, .3], [.2, 0.]], requires_grad=True)
+    actual, _, _ = memory.update(state, key, value, ctx, gate)
+
+    k = torch.nn.functional.normalize(key, dim=-1, eps=1e-6)
+    v = value / torch.hypot(value.norm(dim=-1, keepdim=True), value.new_ones(()))
+    fast = memory.fast_logit.sigmoid()
+    rates = (fast, fast * memory.slow_factor_logit.sigmoid())
+    expected = {}
+    for i, (name, matrix) in enumerate(state.items()):
+        alpha = rates[i] * gate[:, i]
+        error = alpha[:, None] * (v - (matrix @ k.unsqueeze(-1)).squeeze(-1))
+        candidate = matrix + error.unsqueeze(-1) * k.unsqueeze(1)
+        scale = (torch.linalg.matrix_norm(candidate, keepdim=True) / 16).clamp_min(1)
+        expected[name] = torch.where(alpha[:, None, None] == 0, matrix, candidate / scale)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=0)
+    inputs = (*state.values(), key, value, gate, memory.fast_logit, memory.slow_factor_logit)
+    weights = tuple(torch.randn_like(x) for x in state.values())
+    got = torch.autograd.grad(tuple(actual.values()), inputs, weights)
+    want = torch.autograd.grad(tuple(expected.values()), inputs, weights)
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=0)
+
+
+def test_packed_writes_across_autocast_dtypes() -> None:
+    memory = build(make_tiny_config(state_dim=4))
+    for dtype in (torch.float16, torch.bfloat16):
+        state = memory.init_state(2, torch.device("cpu"), dtype)
+        event = torch.ones(2, 4, dtype=dtype, requires_grad=True)
+        with torch.autocast("cpu", dtype=dtype):
+            for _ in range(3):
+                state, _, _ = memory.update(state, event, event, event, torch.ones(2, 2))
+        loss = sum(matrix.float().sum() for matrix in state.values())
+        assert torch.isfinite(torch.autograd.grad(loss, event)[0]).all()
+        assert all(matrix.dtype == dtype for matrix in state.values())
+
+
 def test_jacobian_floor_at_exact_top_down_cancellation() -> None:
     memory = build(make_tiny_config(state_dim=2))
     with torch.no_grad():

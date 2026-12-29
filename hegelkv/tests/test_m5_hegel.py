@@ -116,22 +116,98 @@ def test_token_budget_limits_distinct_pages_even_with_spare_purchases():
     assert router.last_unique_phys_cost.tolist() == [[2.0, 32.0]]
 
 
-def test_joint_width_includes_padded_union_slots_and_attachment_prefixes():
+def test_joint_width_packs_attachment_prefixes_into_one_slot_per_proposal():
     cfg = make_tiny_config(beam=1)
     router = build(cfg).eval()
     slate = _slate(cfg, [list(range(20))] * 3)
     slate.valid[0, :2] = False
     slate.resource_cost[:, 2:4] = 10.0
     _allocate(router, slate, budget=8.0)
-    # Three prefix lengths for each of 60 padded union slots. Of 20 IDs,
-    # 16 admit all three prefixes, two admit two, and two exceed the budget.
-    assert type(router.last_alloc_cols) is int and router.last_alloc_cols == 180
+    # The old dense reduction had 3 * 60 columns. The packed reduction has
+    # 60, of which 16 IDs admit three prefixes, two admit two and two fail.
+    assert type(router.last_alloc_cols) is int and router.last_alloc_cols == 60
     assert type(router.last_feasible_cols) is int and router.last_feasible_cols == 52
 
     _allocate(router, slate, groups=[0, 1, 2], budget=8.0)
     assert router.last_alloc_cols == 20 and router.last_feasible_cols == 18
     _allocate(router, make_dummy_slate(cfg, active_rows=3, cand_cap=0))
     assert router.last_alloc_cols == router.last_feasible_cols == 0
+
+
+@pytest.mark.parametrize("sharing", [True, False])
+def test_disjoint_views_keep_all_columns_with_linear_joint_width(sharing):
+    cfg = make_tiny_config(beam=1)
+    router = build(cfg, share_reads=sharing, no_typing=True).eval()
+    # No overlap, so the full union has 60 IDs and one option per ID.
+    slate = _slate(cfg, [list(range(i + 19, i - 1, -1)) for i in (0, 20, 40)])
+    idx, mask, _, _ = _allocate(router, slate, budget=8.0)
+    assert router.last_alloc_cols == router.last_feasible_cols == 60
+    # Equal returns still break ties by increasing ID.
+    assert mask.all() and idx[:, 0].tolist() == [19, 19, 19]
+
+
+def test_compact_shared_prefix_loss_and_gradient_match_all_feasible_options():
+    cfg = make_tiny_config(beam=1)
+    router = build(cfg, no_typing=True).train()
+    slate = _slate(cfg, [[1, 3], [3, 2]])
+    scores = torch.tensor([[0.0, 1.0], [1.0, 0.0]], requires_grad=True)
+    idx, mask, _, aux = _allocate(router, slate, scores=scores, budget=1.25)
+    assert mask.all() and idx.tolist() == [[1], [0]]
+    assert router.last_alloc_cols == router.last_feasible_cols == 4
+    # Single adapters on IDs 1, 2 and 3, then both adapters on ID 3.
+    # Stable sorting gives the first row the single-adapter tie on ID 3.
+    b = torch.nn.functional.softplus(scores) / 3
+    gain = torch.stack((b[0, 0], b[1, 1], b[0, 1], b[0, 1] + b[1, 0]))
+    roi = gain / (scores.new_tensor([1.1, 1.1, 1.1, 1.2]) + 1e-8)
+    expected = (roi.softmax(0) * torch.nn.functional.softplus(-gain)).sum() / 2
+    torch.testing.assert_close(aux, expected)
+    torch.testing.assert_close(torch.autograd.grad(aux, scores), torch.autograd.grad(expected, scores))
+
+
+def test_single_view_prices_match_joint_solver_with_inactive_peer():
+    cfg = make_tiny_config(beam=3)
+    router = build(cfg).train()
+    scores = torch.tensor([[1.5, 2.0, 3.0, 0.5]], requires_grad=True)
+    solo = _slate(cfg, [[4, 2, 2, 3]])
+    joint = _slate(cfg, [[4, 2, 2, 3]] * 2)
+    joint.valid[1] = False
+    for slate in (solo, joint):
+        slate.resource_cost[..., 0] = torch.tensor([0.5, 0.3, 0.3, 0.9])
+    idx, mask, _, loss = _allocate(router, solo, scores=scores, budget=1.5)
+    ref_idx, ref_mask, _, ref_loss = _allocate(
+        router, joint, scores=scores.expand(2, -1), budget=1.5
+    )
+    assert torch.equal(idx, ref_idx[:1]) and torch.equal(mask, ref_mask[:1])
+    # The joint solver averages the same active view over two input rows.
+    torch.testing.assert_close(loss, 2 * ref_loss)
+    torch.testing.assert_close(torch.autograd.grad(loss, scores), torch.autograd.grad(2 * ref_loss, scores))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+def test_replaying_different_purchases_before_backward_preserves_both_plans():
+    cfg = make_tiny_config(beam=2)
+
+    def run(device):
+        router = build(cfg, no_typing=True).to(device).train()
+        slate = make_dummy_slate(cfg, 3, 4, 1, device=device)
+        slate.features.zero_()
+        slate.provenance.valid.zero_()
+        scores = torch.tensor([[3., 1., 4., 2.], [4., 3., 1., 2.], [2., 3., 4., 1.]],
+                              device=device, requires_grad=True)
+        losses, choices = [], []
+        for bids in (scores, scores.flip((0, 1))):
+            idx, mask, _, loss = router.allocate(
+                slate, bids, torch.arange(3, device=device), scores.new_full((3, 3), 1 / 3),
+                torch.zeros(3, dtype=torch.long, device=device), scores.new_full((3, 1), 2.6),
+            )
+            losses.append(loss)
+            choices.append(idx.masked_fill(~mask, -1))
+        grad, = torch.autograd.grad(losses[0] + 2 * losses[1], scores)
+        return torch.stack(choices).cpu(), torch.stack(losses).cpu(), grad.cpu()
+
+    reference = run("cpu")
+    assert not torch.equal(*reference[0].unbind())
+    torch.testing.assert_close(run("cuda"), reference, atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize("sharing, budget, served", [(True, 1.5, 2), (False, 1.5, 1), (True, 1.15, 1)])

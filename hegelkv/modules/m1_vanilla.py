@@ -18,17 +18,39 @@ _HISTORY_SIZE = 4
 
 
 def _read(memory: Tensor, key: Tensor) -> Tensor:
-    return (memory @ key.unsqueeze(-1)).squeeze(-1)
+    return torch.bmm(memory, key.unsqueeze(-1)).squeeze(-1)
 
 
-def _write(memory: Tensor, k: Tensor, v: Tensor, alpha: Tensor) -> Tensor:
-    error = alpha[:, None] * (v - _read(memory, k))
-    candidate = memory + error.unsqueeze(-1) * k.unsqueeze(-2)
-    norm = torch.linalg.matrix_norm(candidate, keepdim=True)
-    projected = candidate / (norm / _MAX_FROB).clamp_min(1.0)
+def _write(
+    fast: Tensor, slow: Tensor, event_k: Tensor, event_v: Tensor, gate: Tensor,
+    fast_logit: Tensor, slow_factor_logit: Tensor, one: Tensor, eps: float, max_frob: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    k = F.normalize(event_k, dim=-1, eps=1e-6)
+    # Smooth radial bound v / sqrt(1 + ||v||²), with unit slope at zero.
+    v_norm = torch.linalg.vector_norm(event_v, dim=-1, keepdim=True)
+    v = event_v / torch.hypot(v_norm, one)
+    # Preserve strict ordering even when a sigmoid rounds to zero or one.
+    eta_fast = fast_logit.sigmoid().clamp_min(eps)
+    factor = slow_factor_logit.sigmoid().clamp_max(1.0 - eps)
+    rates = torch.stack((eta_fast, eta_fast * factor)).to(torch.result_type(eta_fast, gate))
+    alpha = rates * gate
+    memory = torch.stack((fast, slow), dim=1)
+    # Both shells read the same key. Fold them into one [A, 2d, d] read,
+    # then keep the projection and the exact no-op mask per shell and row.
+    prediction = _read(memory.flatten(1, 2), k).view(fast.size(0), 2, fast.size(1))
+    error = alpha.unsqueeze(-1) * (v.unsqueeze(1) - prediction)
+    candidate = memory + error.unsqueeze(-1) * k[:, None, None, :]
+    norm = torch.linalg.vector_norm(candidate, dim=(-2, -1), keepdim=True)
+    projected = candidate / (norm / max_frob).clamp_min(1.0)
     # Gates can be higher precision than the stored state. Cast only the write
     # branch so inactive rows retain every bit, including the sign of zero.
-    return torch.where(alpha[:, None, None] == 0, memory, projected.to(memory.dtype))
+    updated = torch.where(alpha[..., None, None] == 0, memory, projected.to(memory.dtype))
+    norms = torch.linalg.vector_norm(updated.detach(), dim=(-2, -1))
+    means = alpha.detach().sum(0) / max(1, gate.size(0))
+    return updated, alpha, norms, means
+
+
+_scripted_write = torch.jit.script(_write)
 
 
 class ConcentricTwoShell(nn.Module):
@@ -46,6 +68,7 @@ class ConcentricTwoShell(nn.Module):
         self.proj_fast = nn.Linear(self.d, self.d, bias=False)
         self.proj_slow = nn.Linear(self.d, self.d, bias=False)
         self.gain_logits = nn.Parameter(torch.zeros(3))
+        self.register_buffer("_one", torch.ones(()), persistent=False)
 
     def init_state(
         self, batch_size: int, device: torch.device, dtype: torch.dtype
@@ -56,13 +79,6 @@ class ConcentricTwoShell(nn.Module):
             state["memory.history"] = fast.new_zeros(batch_size, _HISTORY_SIZE, self.d, self.d)
         return state
 
-    def _rates(self) -> tuple[Tensor, Tensor]:
-        # Preserve strict ordering even when a sigmoid rounds to zero or one.
-        eps = torch.finfo(self.fast_logit.dtype).eps
-        fast = self.fast_logit.sigmoid().clamp_min(eps)
-        factor = self.slow_factor_logit.sigmoid().clamp_max(1.0 - eps)
-        return fast, fast * factor
-
     def update(
         self,
         state: Mapping[str, Tensor],
@@ -71,32 +87,37 @@ class ConcentricTwoShell(nn.Module):
         event_ctx: Tensor,
         gate: Tensor,
     ) -> tuple[dict[str, Tensor], Tensor, dict[str, Tensor]]:
-        k = F.normalize(event_k, dim=-1, eps=1e-6)
-        # Smooth radial bound v / sqrt(1 + ||v||²), with unit slope at zero.
-        v_norm = event_v.norm(dim=-1, keepdim=True)
-        v = event_v / torch.hypot(v_norm, event_v.new_ones(()))
-        eta_fast, eta_slow = self._rates()
-        alpha_fast = eta_fast * gate[:, 0]
-        alpha_slow = eta_slow * gate[:, 1]
-        fast = _write(state["memory.fast"], k, v, alpha_fast)
-        slow = _write(state["memory.slow"], k, v, alpha_slow)
+        args = (
+            state["memory.fast"], state["memory.slow"], event_k, event_v, gate,
+            self.fast_logit, self.slow_factor_logit, self._one,
+            torch.finfo(self.fast_logit.dtype).eps, _MAX_FROB,
+        )
+        if event_k.is_cuda and not self.training and not torch.is_grad_enabled():
+            from .m1_hegel import _cuda_eval
+
+            updated, alpha, norms, means = _cuda_eval(_write, *args)
+        else:
+            # Keep AMP eager to avoid a stale scripted bmm backward dtype.
+            write = _write if torch.is_autocast_enabled(event_k.device.type) else _scripted_write
+            updated, alpha, norms, means = write(*args)
+        fast, slow = updated.unbind(1)
         new_state = {"memory.fast": fast, "memory.slow": slow}
         if self.untyped_history:
             # Oldest first. Each row advances only on a slow write.
             history = state["memory.history"]
             appended = torch.cat((history[:, 1:], slow[:, None]), dim=1)
             new_state["memory.history"] = torch.where(
-                alpha_slow[:, None, None, None] == 0, history, appended
+                alpha[:, 1, None, None, None] == 0, history, appended
             )
 
-        with torch.no_grad():
-            rows = max(1, gate.size(0))
-            diag = {
-                "fast_norm": torch.linalg.matrix_norm(fast),
-                "slow_norm": torch.linalg.matrix_norm(slow),
-                "mean_alpha_fast": alpha_fast.sum() / rows,
-                "mean_alpha_slow": alpha_slow.sum() / rows,
-            }
+        fast_norm, slow_norm = norms.unbind(1)
+        mean_fast, mean_slow = means.unbind()
+        diag = {
+            "fast_norm": fast_norm,
+            "slow_norm": slow_norm,
+            "mean_alpha_fast": mean_fast,
+            "mean_alpha_slow": mean_slow,
+        }
         return new_state, fast.new_zeros(()), diag
 
     def remap(
