@@ -139,7 +139,46 @@ def test_kvbind16_seed_redaction_directive_and_gold_isolation():
             assert torch.equal(value, getattr(replay, name)), name
 
 
-def test_training_scores_use_only_eligible_neutral_pages_and_pooled_questions():
+def test_pair_loss_switches_scores_through_writer_memory_and_trigger():
+    torch.manual_seed(13)
+    # Leave a full page between the directive and the final local window,
+    # beyond the causal convolution's reach. Only memory can carry the edit.
+    cfg = replace(CFG, local_window=64)
+    pair = r6.make_synthetic_r6_pair(cfg=cfg, seed=1)
+    batch, meta = r6.build_r6_public_batch([pair], cfg)
+    front = r6.KVBind16Frontend(16, cfg)
+    streams = front(batch.frozen)
+    public = replace(batch, frozen=streams)
+    assert torch.equal(streams.questions[0], streams.questions[1])
+    assert torch.equal(streams.neutral_address[0], streams.neutral_address[1])
+    directive = pair.directive_start // cfg.page
+    changed = (streams.writer[0] != streams.writer[1]).any(-1).nonzero().flatten()
+    assert changed.numel() and (changed // cfg.page == directive).all()
+    assert (directive + 2) * cfg.page <= public.cut[0, 3] - cfg.local_window
+
+    model = r6.build_arm("b0_flat", cfg).train()
+    args = SimpleNamespace(page=cfg.page, lambda_final_ce=0., lambda_pair=1., lambda_qdiv=0.)
+    with r6._capture_live_memory(model, public, args) as captured:
+        model(public)
+    assert "remap" not in vars(model.memory)
+    assert not model.page_norm._forward_hooks
+    assert torch.equal(captured.pages[0], captured.pages[1])
+    eligible = r6._live_eligible(public, cfg.page)
+    scores = r6._live_page_scores_from_memory(captured.live_remapped, captured.pages, eligible)
+    # Exclude masked -inf entries before taking differences.
+    scores = scores[:, eligible[0]]
+    assert (scores[0] - scores[1]).abs().max() > 0
+
+    # No route, cross-entropy or question-diversity gradients can contribute.
+    loss = r6._frontend_loss(public, meta["gold_pages"], args, captured)
+    loss.backward()
+    for layer in (front.binding_qk, front.binding_out, model.memory.mix, model.trigger.project,
+                  model.address, model.page_norm, front.address_gate, front.question_gate):
+        assert layer.weight.grad is not None
+        assert 0 < layer.weight.grad.norm() < math.inf
+
+
+def test_training_scores_mask_partial_and_excluded_pages_across_pairs():
     batch, meta = r6.make_synthetic_r6_batch(cfg=CFG, batch_pairs=2)
     front = r6.KVBind16Frontend(16, CFG)
     streams = front(batch.frozen)
@@ -147,16 +186,31 @@ def test_training_scores_use_only_eligible_neutral_pages_and_pooled_questions():
     cut = batch.cut.clone()
     cut[:, 3] = 5 * CFG.page - 1
     public = replace(batch, frozen=streams, cut=cut)
-    scores = r6._live_page_scores(public, CFG.page)
+    model = r6.build_arm("b0_flat", CFG).train()
+    remap = model.memory.remap
+    queries = []
+
+    def record_remap(*inputs):
+        result = remap(*inputs)
+        queries.append(result[0])
+        return result
+
+    model.memory.remap = record_remap
+    args = SimpleNamespace(page=CFG.page, lambda_final_ce=0.5, lambda_pair=0.25, lambda_qdiv=0.1)
+    with r6._capture_live_memory(model, public, args) as captured:
+        model(public)
+    all_queries, = queries
+    torch.testing.assert_close(captured.live_remapped, all_queries[3::9])
+    assert captured.live_remapped.shape == (4, CFG.state_dim)
+    assert captured.pages.shape == (4, 6, CFG.state_dim)
+    eligible = r6._live_eligible(public, CFG.page)
+    scores = r6._live_page_scores_from_memory(captured.live_remapped, captured.pages, eligible)
     assert scores[:, [0, 4, 5]].isneginf().all()
-    assert torch.equal(scores[::2], scores[1::2])
-    addresses = streams.neutral_address.view(4, 6, CFG.page, -1).mean(2)
-    wanted = 10 * torch.cosine_similarity(streams.questions[:, 3], addresses[:, 1:4], dim=-1)
+    wanted = 10 * torch.cosine_similarity(captured.live_remapped[:, None], captured.pages[:, 1:4], dim=-1)
     torch.testing.assert_close(scores[:, 1:4], wanted)
 
     gold = meta["gold_pages"]
-    args = SimpleNamespace(page=CFG.page, lambda_final_ce=0.5, lambda_pair=0.25, lambda_qdiv=0.1)
-    loss = r6._frontend_loss(public, gold, args)
+    loss = r6._frontend_loss(public, gold, args, captured)
     live = gold[:, 3]
     margins = torch.stack([scores[i, live[i]] - scores[i, live[i ^ 1]] for i in range(4)])
     ce = nn.functional.cross_entropy(wanted, live - 1)
@@ -164,16 +218,51 @@ def test_training_scores_use_only_eligible_neutral_pages_and_pooled_questions():
     expected = 0.5 * ce + 0.25 * nn.functional.softplus(1 - margins).mean()
     torch.testing.assert_close(loss, expected + 0.1 * cosine.relu().square().mean())
 
-    # Neither the writer (including notices) nor the same-entity snapshot
-    # participates in the auxiliary scores or the diversity penalty.
+    # The same-entity snapshot does not participate in question diversity.
     questions = streams.questions.clone()
     questions[:, 8] = -questions[:, 3]
-    changed = replace(streams, questions=questions, writer=-streams.writer)
-    assert torch.equal(loss, r6._frontend_loss(replace(public, frozen=changed), gold, args))
-    loss.backward()
-    assert front.binding_qk.weight.grad is None
-    for gate in (front.address_gate, front.question_gate):
-        assert 0 < gate.weight.grad.norm() < math.inf
+    changed = replace(public, frozen=replace(streams, questions=questions))
+    assert torch.equal(loss, r6._frontend_loss(changed, gold, args, captured))
+
+
+def test_memory_capture_restores_existing_remap_on_forward_error():
+    batch, _ = r6.make_synthetic_r6_batch(cfg=CFG)
+    model = r6.build_arm("b0_flat", CFG).train()
+    args = SimpleNamespace(lambda_final_ce=1., lambda_pair=0.)
+
+    def fail(*inputs):
+        assert model.page_norm._forward_hooks
+        raise RuntimeError("remap failed")
+
+    model.memory.remap = fail
+    with pytest.raises(RuntimeError, match="remap failed"):
+        with r6._capture_live_memory(model, batch, args):
+            assert model.memory.remap is not fail
+            model(batch)
+    assert model.memory.remap is fail
+    assert not model.page_norm._forward_hooks
+
+
+@pytest.mark.parametrize("training, weight", [(False, 1.), (True, 0.)])
+def test_memory_capture_skips_eval_and_qdiv_only(training, weight):
+    batch, _ = r6.make_synthetic_r6_batch(cfg=CFG)
+    model = r6.build_arm("b0_flat", CFG).train(training)
+    args = SimpleNamespace(lambda_final_ce=weight, lambda_pair=weight, lambda_qdiv=1.)
+    with r6._capture_live_memory(model, batch, args) as captured:
+        assert captured is None
+        assert "remap" not in vars(model.memory)
+        assert not model.page_norm._forward_hooks
+
+
+def test_zero_capacity_skips_page_loss():
+    batch, meta = r6.make_synthetic_r6_batch(cfg=CFG)
+    public = replace(batch, archive_end=torch.zeros_like(batch.archive_end))
+    model = r6.build_arm("b0_flat", CFG).train()
+    args = SimpleNamespace(page=CFG.page, lambda_final_ce=1., lambda_pair=1., lambda_qdiv=0.)
+    with r6._capture_live_memory(model, public, args) as captured:
+        model(public)
+    assert captured.pages is None
+    assert r6._frontend_loss(public, meta["gold_pages"], args, captured).item() == 0.
 
 
 def test_curriculum_and_lr_schedule():
@@ -186,15 +275,15 @@ def test_curriculum_and_lr_schedule():
 
 @pytest.mark.parametrize("arm", ["b0_flat", "b1_symtree", "m2_hegel", "m4_hegel"])
 def test_kvbind16_training_smoke(arm, capsys, monkeypatch):
-    scored_lengths = []
-    original = r6._live_page_scores
+    captured_lengths = []
+    original = r6._capture_live_memory
 
-    def score(public, page):
-        assert torch.is_grad_enabled()
-        scored_lengths.append(public.frozen.writer.size(1))
-        return original(public, page)
+    def capture(model, public, args):
+        assert model.training and torch.is_grad_enabled()
+        captured_lengths.append(public.frozen.writer.size(1))
+        return original(model, public, args)
 
-    monkeypatch.setattr(r6, "_live_page_scores", score)
+    monkeypatch.setattr(r6, "_capture_live_memory", capture)
     r6.main([
         "--synthetic", "--device", "cpu", "--arm", arm, "--steps", "2",
         "--train-len", "640", "--curriculum", "1:512,1:640", "--eval-lens", "512",
@@ -202,7 +291,7 @@ def test_kvbind16_training_smoke(arm, capsys, monkeypatch):
         "--lambda-final-ce", "0.5", "--lambda-pair", "0.25", "--lambda-qdiv", "0.1",
         "--warmup-steps", "1", "--grad-clip", "1.0", "--weight-decay", "0.0001",
     ])
-    assert scored_lengths == [512, 640]
+    assert captured_lengths == [512, 640]
     report = json.loads(capsys.readouterr().out)
     assert report["arm"] == arm and report["steps"] == 2
     assert math.isfinite(report["last_loss"])
