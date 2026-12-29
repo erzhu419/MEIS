@@ -82,6 +82,7 @@ def test_no_preference_matches_uniform_across_hooks() -> None:
 def test_unit_cost_is_charged_per_query_against_shared_group_cap() -> None:
     cfg = make_tiny_config()
     slate = make_dummy_slate(cfg)
+    slate.kinds.fill_(Kind.LEAF)
     groups = torch.tensor([11, 42, 11, 42])
     goals = torch.tensor([0, 1, 2, 0])
     remaining = torch.ones(4, 2)
@@ -104,10 +105,62 @@ def test_unit_cost_is_charged_per_query_against_shared_group_cap() -> None:
     assert stamps.ids[stamps.valid].unique().numel() == 1
 
 
+@pytest.mark.parametrize("tokens", [1, 16])
+def test_r5_two_distinct_leaves_fit_exactly(tokens) -> None:
+    cfg = make_tiny_config(page=16, top_pages=2)
+    router = build(cfg).eval()
+    slate = make_dummy_slate(cfg, active_rows=3, cand_cap=1)
+    slate.kinds.fill_(Kind.LEAF)
+    slate.ids[:, 0] = torch.tensor([10, 20, 30])  # D, B, O
+    slate.resource_cost[..., 1] = tokens
+    goals = torch.arange(3)
+    groups = torch.zeros_like(goals)
+    prefs = torch.tensor([1., 0., 0.]).expand(3, 3)
+    scores = torch.tensor([[100.], [50.], [0.]])
+    budget = torch.tensor([2., 32.]).expand(3, 2)
+
+    idx, mask, _, _ = router.allocate(slate, scores, goals, prefs, groups, budget)
+    chosen = slate.ids.gather(1, idx)[mask]
+    assert chosen.tolist() == [10, 20]
+    assert [chosen.numel(), cfg.page * chosen.numel()] == budget[0].tolist()
+
+    # One fewer token rules out the pair, even with both purchase slots.
+    _, mask, _, _ = router.allocate(slate, scores, goals, prefs, groups, budget - torch.tensor([0., 1.]))
+    assert mask[:, 0].tolist() == [True, False, False]
+    assert (slate.resource_cost[..., 1] == tokens).all()
+
+
+@pytest.mark.parametrize("top_pages, expected", [(1, [10, 30]), (2, [10, 20])])
+def test_r5_duplicate_paths_and_view_limits_do_not_waste_the_second_purchase(top_pages, expected):
+    cfg = make_tiny_config(beam=3, top_pages=top_pages)
+    slate = make_dummy_slate(cfg, active_rows=2, cand_cap=3)
+    slate.kinds.fill_(Kind.LEAF)
+    slate.ids.copy_(torch.tensor([[10, 10, 20], [30, 40, 50]]))
+    slate.resource_cost[..., 1] = cfg.page
+    idx, mask, _, _ = build(cfg).allocate(
+        slate, torch.tensor([[100., 90., 80.], [60., 50., 40.]]),
+        torch.arange(2), torch.full((2, 3), 1 / 3), torch.zeros(2, dtype=torch.long),
+        torch.tensor([2., 32.]).expand(2, 2),
+    )
+    assert slate.ids.gather(1, idx)[mask].tolist() == expected
+
+
+def test_free_navigation_and_already_paid_page_survive_exhausted_budget() -> None:
+    cfg = make_tiny_config(beam=3)
+    slate = make_dummy_slate(cfg, active_rows=1, cand_cap=4)
+    slate.kinds[0] = torch.tensor([Kind.CHILD, Kind.EDGE, Kind.LEAF, Kind.STOP])
+    slate.resource_cost[0, 2].zero_()
+    idx, mask, _, _ = build(cfg).allocate(
+        slate, slate.score_bias, torch.tensor([0]), torch.full((1, 3), 1 / 3),
+        torch.tensor([0]), torch.zeros(1, 2),
+    )
+    assert idx[mask].sort().values.tolist() == [0, 1, 2]
+
+
 def test_greedy_skips_invalid_and_unaffordable_candidates() -> None:
-    cfg = make_tiny_config(beam=1, top_pages=2)
+    cfg = make_tiny_config(beam=1, top_pages=2, page=1)
     slate = make_dummy_slate(cfg, active_rows=1)
-    slate.kinds.fill_(int(Kind.CHILD))
+    slate.kinds.fill_(Kind.LEAF)
     slate.valid[0, 0] = False
     slate.resource_cost[0] = torch.tensor([[0, 0], [0, 3], [1, 1], [0, 2], [0, 1], [1, 0]])
     scores = torch.tensor([[6.0, 5.0, 4.0, 3.0, 2.0, 1.0]])

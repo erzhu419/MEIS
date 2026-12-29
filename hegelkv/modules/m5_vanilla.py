@@ -27,6 +27,8 @@ class ParetoHyperRouter(nn.Module):
         super().__init__()
         self.no_preference = no_preference
         self.max_picks = max(cfg.beam, cfg.top_pages)
+        self.top_pages = cfg.top_pages
+        self.page = cfg.page
         self.max_deps = cfg.max_deps
         d = cfg.state_dim
         rank = min(16, d)
@@ -54,10 +56,11 @@ class ParetoHyperRouter(nn.Module):
 
     @torch.no_grad()
     def _greedy(
-        self, logits: Tensor, valid: Tensor, cost: Tensor, groups: Tensor, remaining: Tensor
+        self, logits: Tensor, slate: Slate, cost: Tensor, groups: Tensor, remaining: Tensor
     ) -> tuple[Tensor, Tensor]:
         a, c = logits.shape
         k = min(self.max_picks, c)
+        valid = slate.valid
         selected = torch.zeros_like(valid)
         if not a or not k:
             return groups.new_zeros((a, k)), selected[:, :k]
@@ -76,14 +79,23 @@ class ParetoHyperRouter(nn.Module):
         priority = torch.empty_like(order)
         priority[order] = torch.arange(a * c, device=order.device)
         priority = priority.view(a, c)
+        leaf, stop = slate.kinds == Kind.LEAF, slate.kinds == Kind.STOP
         for _ in range(k * int(sizes.max())):
             fits = (spent[group, None] + cost <= cap[group, None]).all(dim=-1)
             eligible = valid & fits & ~selected & (selected.sum(1, keepdim=True) < k)
+            # The executor accepts only a leading, exclusive STOP and at most
+            # top_pages leaves. Reserve budget only for usable attachments.
+            eligible &= ~(selected & stop).any(1, keepdim=True)
+            eligible &= ~stop | ~selected.any(1, keepdim=True)
+            eligible &= ~leaf | ((selected & leaf).sum(1, keepdim=True) < self.top_pages)
             best = priority.masked_fill(~eligible, a * c).amin(dim=1)
             winner = sizes.new_full(sizes.shape, a * c)
             winner.scatter_reduce_(0, group, best, reduce="amin")
             take = priority == winner[group, None]
             selected |= take
+            # Two paths to one leaf in this view are one proposal.
+            bought = slate.ids.masked_fill(~(take & leaf), -1).amax(1, keepdim=True)
+            valid = valid & ~(leaf & (slate.ids == bought))
             # Each query pays full cost, even for an ID another query read.
             spent.index_add_(0, group, cost.masked_fill(~take[..., None], 0).sum(1))
 
@@ -102,7 +114,16 @@ class ParetoHyperRouter(nn.Module):
         goal, h = self._context(goals, preferences)
         kinds = slate.kinds.masked_fill(~slate.valid, int(Kind.PAD))
         logits = scores + self.depth(goal, h).gather(1, kinds)
-        idx, mask = self._greedy(logits, slate.valid, slate.resource_cost, groups, remaining)
+        # Navigation is free. A broadcast unit price in a native two-resource
+        # budget means one page. Preserve explicit prices, replicated unit
+        # budgets and the executor's all-zero price for an already paid ID.
+        terminal = (kinds == Kind.LEAF) | (kinds == Kind.STOP)
+        cost = slate.resource_cost.masked_fill(~terminal[..., None], 0)
+        if cost.size(-1) == 2:
+            native = remaining[:, :1] != remaining[:, 1:]
+            broadcast = (cost == 1).all(-1)
+            cost[..., 1].masked_fill_(native & broadcast, self.page)
+        idx, mask = self._greedy(logits, slate, cost, groups, remaining)
 
         # Penalize concentration above the uniform load on valid candidates.
         # A finite sentinel keeps fully masked rows finite through backward.
