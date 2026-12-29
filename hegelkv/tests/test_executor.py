@@ -7,17 +7,20 @@ import torch
 from torch.nn import functional as F
 
 from hegelkv.baselines import build_b0_flat, build_b1_symtree
+from hegelkv.bench_suite import REINSTATE, sample_batch
 from hegelkv.executor import HegelKVExecutor
 from hegelkv.interface import (
     REQUIRED_PEAK_KEYS,
     REQUIRED_TOTAL_KEYS,
     ROLES,
+    Config,
     EdgeBank,
     FrozenStreams,
     Kind,
 )
 from hegelkv.reopen import certify_or_reopen, update_upper_bound
 from hegelkv.testing import make_dummy_public_batch, make_tiny_config
+from hegelkv.train_eval import build_arm
 
 
 def _build_reopening(cfg):
@@ -98,6 +101,125 @@ def test_exclusive_cut_inside_page(build):
     after = model(replace(batch, tokens=tokens))
     early = cut == start
     torch.testing.assert_close(before.logits[early], after.logits[early], atol=0, rtol=0)
+
+
+def test_tied_leaves_are_independent_of_future_beam_width():
+    torch.manual_seed(468)
+    cfg = Config(width=16, state_dim=8, beam=2, top_pages=2)
+    model = build_arm("m1_vanilla", cfg).eval()
+    batch = make_dummy_public_batch(cfg, 1, 128, 2)
+    batch = replace(batch, cut=torch.tensor([[80, 128]]), archive_end=torch.tensor([80]))
+    batch.tokens.fill_(40)
+    batch.tokens[0, [0, 16, 32, 48]] = torch.arange(256, 260)
+    batch.tokens[0, 64:80] = 45
+    before = model(batch, return_trace=True)
+    changed = batch.tokens.clone()
+    changed[0, 127] = 20
+    after = model(replace(batch, tokens=changed), return_trace=True)
+
+    for route in (before.route, after.route):
+        read = route.chosen[0, 0] & (route.kind[0, 0] == Kind.LEAF)
+        assert route.ids[0, 0][read].tolist() == [0, 1]
+    assert (before.logits[0, 0] - after.logits[0, 0]).abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("arm", ["m4_hegel", "m6_unified"])
+def test_r3_task_loss_trains_bridge_and_guard(arm):
+    torch.manual_seed(1)
+    cfg = Config(width=16, state_dim=8)
+    batch = sample_batch("r3", batch_pairs=1, seq_len=1024, cfg=cfg, seed=1)
+    model = build_arm(arm, cfg).train()
+    out = model(batch.public)
+    assert out.telemetry.totals["edge_scores"] > 0
+    answers = batch.targets.answers[:, :, 0].flatten()
+    F.cross_entropy(out.logits[:, :, 0].flatten(0, 1), answers).backward()
+    bridge = model.geometry
+    for param in (bridge.U_w, bridge.V_w, *bridge.gate.parameters()):
+        assert param.grad is not None and torch.isfinite(param.grad).all()
+        assert param.grad.abs().sum() > 0
+
+
+def test_r2_reinstatement_restores_only_full_rollback_snapshot():
+    cfg = Config(width=16, state_dim=8)
+    batch = sample_batch("r2", batch_pairs=1, seq_len=256, cfg=cfg, seed=1).public
+    # Probe immediately before the cue as well as the original shared-fact query.
+    batch.cut[:, 0] = (batch.tokens == REINSTATE).long().argmax(1)
+
+    def run(full_rollback):
+        torch.manual_seed(14)
+        model = build_arm("m1_hegel", cfg, {"full_rollback": full_rollback}).eval()
+        with torch.no_grad():
+            # Exercise both regime switches and shared writes during churn.
+            model.memory.switch_head.bias.zero_()
+            model.memory.shared_head.bias.fill_(1)
+            return model(batch).logits
+
+    scoped, rollback = run(False), run(True)
+    assert torch.equal(scoped[:, 0], rollback[:, 0])
+    assert not torch.equal(scoped[:, 1], rollback[:, 1])
+
+
+@pytest.mark.parametrize("seed, expected", [
+    # Removing the last exception affects only G2. A base edit affects G1 and G2.
+    (1, {"versioned": 1, "full": 3, "predicate": 0}),
+    (2, {"versioned": 2, "full": 3, "predicate": 2}),
+])
+def test_r5_dependency_invalidation_reuses_unaffected_views(monkeypatch, seed, expected):
+    cfg = Config(width=16, state_dim=8, beam=2)
+    batch = sample_batch("r5", batch_pairs=1, seq_len=256, cfg=cfg, seed=seed).public
+    if seed == 2:
+        # The two triples have identical goal order. Present the later cut first.
+        batch = replace(batch, cut=batch.cut.roll(3, 1))
+    for mode, invalidated in expected.items():
+        torch.manual_seed(1)
+        model = build_arm("m5_hegel", cfg, {"invalidation_mode": mode}).eval()
+        check = model.views.compute_invalidated_mask
+        masks = []
+
+        def record(stamps, changed_ids):
+            mask = check(stamps, changed_ids)
+            masks.append(mask)
+            return mask
+
+        monkeypatch.setattr(model.views, "compute_invalidated_mask", record)
+        out = model(batch, return_trace=True)
+        assert masks
+        assert sum(int(mask.sum()) for mask in masks) == invalidated
+        totals = out.telemetry.totals
+        assert totals["edited"] == invalidated
+        assert totals["verified"] == 6 - invalidated
+        assert totals["inspected"] >= 6
+        routed = out.route.valid.any(dim=(-2, -1))
+        assert routed[batch.cut == batch.cut.max()].sum() == invalidated
+        assert model.views.base_epoch == model.views.exception_epoch == 0
+        # The MOD_B row contains a quoted edit. It cannot change any view.
+        assert torch.equal(out.logits[0, :3], out.logits[0, 3:])
+        cached = torch.eq(out.logits[1, :3], out.logits[1, 3:]).all(dim=(-2, -1))
+        assert cached.tolist() == [True] * (3 - invalidated) + [False] * invalidated
+
+
+def test_r5_changed_parent_invalidates_a_cached_leaf_decision(monkeypatch):
+    torch.manual_seed(1)
+    cfg = Config(width=16, state_dim=8, beam=1)
+    model = build_arm("m5_hegel", cfg).eval()
+    batch = sample_batch("r5", batch_pairs=1, seq_len=256, cfg=cfg, seed=1).public
+    route = model(batch, return_trace=True).route
+    # Select a real dependency from the first descent, absent from the final
+    # leaf allocation. The quoted row has no other cause for invalidation.
+    path = route.chosen[0, 2]
+    assert route.kind[0, 2][path].tolist() == [Kind.CHILD, Kind.LEAF]
+    parent = route.ids[0, 2][path][0]
+    depends = (route.chosen[0, :3, 0] & (route.ids[0, :3, 0] == parent)).any(-1)
+    revise = model.topology.revise
+
+    def changed_parent(*args):
+        edges, changed, diag = revise(*args)
+        changed[3:6, 0] = parent
+        return edges, changed, diag
+
+    monkeypatch.setattr(model.topology, "revise", changed_parent)
+    logits = model(batch).logits[0]
+    assert torch.equal((logits[:3] != logits[3:]).any(dim=(-2, -1)), depends)
 
 
 def test_native_payload_rebinding_is_private():
@@ -350,6 +472,61 @@ def test_budget_group_is_local_to_row_and_cut():
     assert out.telemetry.totals["queries"] == 6
     assert out.telemetry.totals["terminal_count"] == 6
     assert out.telemetry.totals["token_reads"] == 4 * cfg.page + 6 * cfg.local_window
+
+
+@pytest.mark.parametrize("eps_key", ["err_eps", "err"])
+def test_two_hop_error_composes_before_admission(monkeypatch, eps_key):
+    torch.manual_seed(1)
+    cfg = make_tiny_config(beam=1, degree=1)
+    model = HegelKVExecutor(cfg, enable_lateral_scaffold=True, allow_early_stop=False).eval()
+    batch = make_dummy_public_batch(cfg, 1, 384, 1)
+    batch = replace(batch, cut=torch.tensor([[384]]))
+    propose = model.topology.propose
+
+    def chain(bank, edges, frontier, q):
+        # Twelve pages, three parents. Descend to the rightmost parent,
+        # then prefer two causal lateral hops over its ordinary children.
+        slate = propose(bank, edges, frontier, q)
+        edge = slate.kinds == Kind.EDGE
+        bias = slate.score_bias.masked_fill(edge, 100)
+        bias[:, 2] += (slate.kinds[:, 2] == Kind.CHILD) * 50
+        params = {eps_key: edge.float() * 0.1, "lip_L": torch.full_like(bias, 1.74)}
+        return replace(slate, edge_params=params, score_bias=bias)
+
+    monkeypatch.setattr(model.topology, "propose", chain)
+    # Both one-hop bounds and the unweighted sum fit. The composed bound
+    # 0.1 + 1.74 * 0.1 = 0.274 must exclude the second edge.
+    for budget, expected in ((0.21, 1), (0.275, 2)):
+        model.topology.err_budget = budget
+        out = model(batch, return_trace=True)
+        assert out.telemetry.totals["hops"] == expected
+        assert out.telemetry.totals["truncations"] == 2 - expected
+        assert (out.route.valid & (out.route.kind == Kind.EDGE)).sum() == expected
+
+
+@pytest.mark.parametrize("cols", [0, 180])
+def test_revision_and_allocation_work_are_metered(monkeypatch, cols):
+    cfg = make_tiny_config()
+    model = build_b1_symtree(cfg)
+    batch = make_dummy_public_batch(cfg, 1, 128, 1)
+    revise = model.topology.revise
+    allocate = model.views.allocate
+
+    def inspect(*args):
+        edges, changed, diag = revise(*args)
+        return edges, changed, dict(diag, inspected_nodes=torch.tensor(95))
+
+    def joint_plan(*args):
+        result = allocate(*args)
+        model.views.last_alloc_cols = cols
+        return result
+
+    monkeypatch.setattr(model.topology, "revise", inspect)
+    monkeypatch.setattr(model.views, "allocate", joint_plan)
+    telemetry = model(batch).telemetry
+    assert telemetry.totals["inspected"] == 95
+    assert telemetry.peaks["joint_route"] == max(95, cols)
+    assert telemetry.peaks["executed_tile"] >= cols
 
 
 def test_forced_stop_is_public_only():

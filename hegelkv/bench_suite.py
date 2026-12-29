@@ -168,9 +168,10 @@ def _fact(row: _Row, cfg: Config, rng: Random, key: tuple[int, ...], private: bo
 
 
 def _alias_pair(row: _Row, rng: Random, probes: list[_Fact], changed: int,
-                alternate: _Fact) -> list[_Row]:
+                alternate: _Fact, order: list[int] | None = None) -> list[_Row]:
     """A quoted vs operative alias redirects one request to a sibling by name."""
-    order = rng.sample(range(len(probes)), len(probes))
+    if order is None:
+        order = rng.sample(range(len(probes)), len(probes))
     pair = []
     for active in (False, True):
         out = row.fork()
@@ -222,7 +223,7 @@ def _r1(row: _Row, rng: Random, cfg: Config) -> list[_Row]:
     return _alias_pair(row, rng, [g[0] for g in facts], changed, facts[changed][1])
 
 
-def _r2(row: _Row, rng: Random, cfg: Config) -> list[_Row]:
+def _r2(row: _Row, rng: Random, cfg: Config, first_cut: int | None = None) -> list[_Row]:
     length = len(row.tokens)
     cell = _cell(cfg, length)
     a, b, flip, quoted, shift, collateral, *local = _names(rng, 14)
@@ -260,6 +261,9 @@ def _r2(row: _Row, rng: Random, cfg: Config) -> list[_Row]:
     tail = 15 + 6 + 12 + 9  # flip triad, matched cue, observations, repeat/local/control
     room = length - row.pos - 9 - tail
     row.pos += rng.randrange(room // 2 + 1)
+    if first_cut is not None:
+        # The three-token reinstatement and first prompt occupy six tokens.
+        row.pos = first_cut - 6
     row.put(REINSTATE, a, BIND_CLOSE, edit=True)
     row.ask((DETAIL,), 0, private.value, private.span)
     row.ask((SHARED,), 0, new_common)
@@ -451,7 +455,7 @@ def _r3(row: _Row, rng: Random, cfg: Config, ood: bool) -> list[_Row]:
     return pair
 
 
-def _r4(row: _Row, rng: Random, cfg: Config) -> list[_Row]:
+def _r4(row: _Row, rng: Random, cfg: Config, order: list[int] | None = None) -> list[_Row]:
     # A semantic subtree uses one header cell and three atomic leaves. The
     # executor may add any number of physical directory levels above them.
     cell = _cell(cfg, len(row.tokens))
@@ -477,7 +481,7 @@ def _r4(row: _Row, rng: Random, cfg: Config) -> list[_Row]:
     row.archive_end = ((groups * 4 * cell + cfg.page - 1) // cfg.page) * cfg.page
     row.pos = len(row.tokens) - 24
     row.meta["leaf_count"] = groups * 3
-    return _alias_pair(row, rng, probes, 2, sibling)
+    return _alias_pair(row, rng, probes, 2, sibling, order)
 
 
 def _r5(row: _Row, rng: Random, cfg: Config, sid: int) -> list[_Row]:
@@ -560,9 +564,9 @@ def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str
     def column(field: str) -> Tensor:
         return tensor([[getattr(query, field) for query in row.queries] for row in rows])
 
-    # Budget dimensions are route purchases and token reads. Three independent
-    # unit routes cannot fit in R5's joint two-purchase allocation.
-    routes = 2 if regime == "r5" else q * cfg.beam * (cfg.max_hops + 1)
+    # At each cut R5's three goals share two terminal purchases. Each leaf
+    # or summary stop reserves one page. Directory and lateral hops are free.
+    purchases = 2 if regime == "r5" else q * cfg.beam * (cfg.max_hops + 1)
     public = PublicBatch(
         tokens=tensor([row.tokens for row in rows]),
         cut=column("cut"),
@@ -570,7 +574,7 @@ def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str
         goal_id=column("goal"),
         preference=tensor([[row.preference] * q for row in rows], torch.float32),
         group_id=torch.zeros((n, q), dtype=torch.long, device=device),
-        budget=tensor([[[routes, routes * cfg.page]]] * n, torch.float32),
+        budget=tensor([[[purchases, purchases * cfg.page]]] * n, torch.float32),
         archive_end=tensor([row.archive_end for row in rows]),
     )
     answers = tensor([[query.answer + (-100,) * (cfg.n_slots - len(query.answer))
@@ -598,7 +602,8 @@ def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str
 
 
 def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, seed: int,
-                 split: str = "train", device: torch.device | str = "cpu") -> BenchmarkBatch:
+                 split: str = "train", device: torch.device | str = "cpu",
+                 align_to: PublicBatch | None = None) -> BenchmarkBatch:
     """Sample adjacent matched worlds. Metadata is row-aligned unless noted.
 
     fork_pos is the first different token. R3 crossed_sl indexes (source,
@@ -606,6 +611,8 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
     lists (permutation, signed scales, position rank) once per scene/edge.
     Scalar queries occupy slot zero. Byte tasks always use all 256 classes,
     including when using a small input vocabulary.
+    For interchange, align_to matches an independent draw to the public
+    request schedule and preferences of a batch of the same regime.
     """
     if regime not in REGIMES:
         raise ValueError(f"unknown regime {regime!r}")
@@ -615,6 +622,8 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
         raise ValueError("byte copies require at least four answer slots")
     if regime == "r5" and cfg.n_goals < 3:
         raise ValueError("R5 requires three goals")
+    if align_to is not None and (align_to.tokens is None or align_to.tokens.shape != (2 * batch_pairs, seq_len)):
+        raise ValueError("interchange requires a matching native host batch")
 
     ood = split in ("test", "ood")
     scenes = Random(f"{regime}/{split}/{seed}")
@@ -632,13 +641,22 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
         if regime == "r1":
             pair = _r1(row, rng, cfg)
         elif regime == "r2":
-            pair = _r2(row, rng, cfg)
+            first_cut = int(align_to.cut[2 * index, 0]) if align_to is not None else None
+            pair = _r2(row, rng, cfg, first_cut)
         elif regime == "r3":
             pair = _r3(row, rng, cfg, ood)
         elif regime == "r4":
-            pair = _r4(row, rng, cfg)
+            order = None
+            if align_to is not None:
+                # At cut - 4 the short ROOT prompt starts, and longer prompts
+                # have either MID or a leaf's entity ID. Keep the new keys.
+                markers = align_to.tokens[2 * index, align_to.cut[2 * index] - 4]
+                order = [{QUERY_OPEN: 0, MID: 1}.get(token, 2) for token in markers.tolist()]
+            pair = _r4(row, rng, cfg, order)
         else:
             row.preference = weights[index % len(weights)]
+            if align_to is not None:
+                row.preference = tuple(align_to.preference[2 * index, 0].tolist())
             pair = _r5(row, rng, cfg, slices[index % 4])
         fork = next(i for i, (a, b) in enumerate(zip(pair[0].tokens, pair[1].tokens)) if a != b)
         for out in pair:
