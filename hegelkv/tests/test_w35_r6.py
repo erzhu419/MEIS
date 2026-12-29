@@ -77,25 +77,60 @@ def test_exact_single_page_budget():
     assert torch.equal(batch.budget, expected)
 
 
+def test_kvbind16_directive_reaches_endpoint_within_its_page():
+    raw = r6.make_synthetic_r6_batch(cfg=CFG)[0].frozen
+    front = r6.KVBind16Frontend(input_dim=16, cfg=CFG, seed=9)
+    # Hold even the later backbone states fixed to isolate the frontend.
+    packed = raw.writer[:1, :128].repeat(2, 1, 1)
+    packed[1, 8].neg_()
+    packed.requires_grad_()
+    writer = front._writer(packed)
+    assert torch.equal(writer[0, :8], writer[1, :8])
+    assert torch.equal(writer[0, 64:128], writer[1, 64:128])
+    assert (writer[0, 63] - writer[1, 63]).abs().max() > 0
+
+    grad, = torch.autograd.grad(writer[:, 63].sum(), packed)
+    assert torch.isfinite(grad).all()
+    assert (grad[:, 8].norm(dim=-1) > 0).all()
+    assert not grad[:, 64:].count_nonzero()
+
+
 @torch.no_grad()
-def test_kvbind16_causal_window_and_question_mask():
+def test_kvbind16_notice_gate_pools_each_visible_page_prefix():
+    front = r6.KVBind16Frontend(16, CFG).eval()
+    front.binding_out.weight.zero_()  # isolate the contextual notice residual
+    front.notice_gate.weight.fill_(0.125)
+    packed = r6.make_synthetic_r6_batch(cfg=CFG)[0].frozen.writer[:, :67]
+    writer = front._writer(packed)
+    context = front.control(front._split(packed)[0])
+    assert writer.shape == context.shape
+    for t in (0, 8, 63, 64, 66):
+        prefix = context[:, t - t % CFG.page:t + 1]
+        weights = front.notice_gate(prefix).softmax(1)
+        expected = context[:, t] + front.notice_out((weights * prefix).sum(1))
+        torch.testing.assert_close(writer[:, t], expected)
+
+
+@torch.no_grad()
+def test_kvbind16_causal_attention_and_question_mask():
     raw = r6.make_synthetic_r6_batch(cfg=CFG)[0].frozen
     front = r6.KVBind16Frontend(input_dim=16, cfg=CFG, seed=9).eval()
+    # Verify the binding heads span the page even without the notice residual.
+    front.notice_out.weight.zero_()
     features = front(raw)
     for name in ("writer", "neutral_address", "questions"):
         assert getattr(features, name).size(-1) == CFG.width
     assert features.questions.shape == (2, 9, 1, CFG.width)
     assert features.question_valid.shape == (2, 9, 1) and features.question_valid.all()
 
-    # Perturb one raw token inside a page. Later contextual backbone states
-    # are held fixed here to isolate the frontend's own receptive field.
     t = CFG.page + 10
+    end = 2 * CFG.page
     writer = raw.writer.clone()
     writer[:, t] *= -1
     other = front(replace(raw, writer=writer))
     assert torch.equal(features.writer[:, :t], other.writer[:, :t])
-    assert not torch.equal(features.writer[:, t + 1:t + 16], other.writer[:, t + 1:t + 16])
-    assert torch.equal(features.writer[:, t + 16:], other.writer[:, t + 16:])
+    assert not torch.equal(features.writer[:, end - 1], other.writer[:, end - 1])
+    assert torch.equal(features.writer[:, end:], other.writer[:, end:])
     assert torch.equal(features.neutral_address, other.neutral_address)
     suffix = raw.writer.clone()
     suffix[:, t + 1:] *= -1
@@ -108,6 +143,48 @@ def test_kvbind16_causal_window_and_question_mask():
     torch.testing.assert_close(front(padded).questions, features.questions)
     empty = front(replace(raw, question_valid=torch.zeros_like(raw.question_valid)))
     assert torch.equal(empty.questions, torch.zeros_like(empty.questions))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_kvbind16_neutral_salience_is_page_local_and_writer_independent(dtype):
+    raw = r6.make_synthetic_r6_batch(cfg=CFG)[0].frozen
+    front = r6.KVBind16Frontend(16, CFG).to(dtype).eval()
+    # One salient header, then a short page with uniform scores. Padding
+    # must take no mass even when every valid logit on the tail is negative.
+    neutral = raw.neutral_address[:, :CFG.page + 3].to(dtype).clone()
+    neutral[..., :16] = 0
+    neutral[:, 1, 0] = 1
+    front.address_gate.weight.zero_()
+    front.address_gate.weight[0, 0] = 2
+    front.address_gate.bias.fill_(-10)
+    raw = replace(raw, writer=raw.writer.to(dtype), neutral_address=neutral,
+                  questions=raw.questions.to(dtype))
+    actual = front(raw).neutral_address
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual, front(replace(raw, writer=-raw.writer)).neutral_address)
+
+    ctrl, lex = front._split(neutral)
+    values = nn.functional.linear(lex, front.address)
+    logits = front.address_gate(ctrl).double()
+    scales = torch.cat([p.softmax(1) * p.size(1) for p in logits.split(CFG.page, 1)], 1)
+    assert (scales[:, 1] > 0.9 * CFG.page).all()
+    torch.testing.assert_close(actual, (scales * values).to(dtype))
+
+
+@torch.no_grad()
+def test_kvbind16_shared_prompt_token_cannot_saturate_question_pool():
+    raw = r6.make_synthetic_r6_batch(cfg=CFG)[0].frozen
+    front = r6.KVBind16Frontend(16, CFG).eval()
+    # The first token is common to both prompts. A logit gap of 32 would
+    # erase the distinct second tokens even with an FP32 softmax.
+    questions = raw.questions.clone()
+    questions[:, :, 0, :16] = 1
+    questions[:, :, 1, :16] = -1
+    front.question_gate.weight.fill_(1)
+    out = front(replace(raw, questions=questions))
+    cosine = r6._question_cosine(out.questions, out.question_valid)
+    assert torch.isfinite(cosine).all() and (cosine < 1).all()
 
 
 @torch.no_grad()
@@ -172,7 +249,8 @@ def test_pair_loss_switches_scores_through_writer_memory_and_trigger():
     # No route, cross-entropy or question-diversity gradients can contribute.
     loss = r6._frontend_loss(public, meta["gold_pages"], args, captured)
     loss.backward()
-    for layer in (front.binding_qk, front.binding_out, model.memory.mix, model.trigger.project,
+    for layer in (front.binding_qk, front.binding_out, front.notice_gate, front.notice_out,
+                  model.memory.mix, model.trigger.project,
                   model.address, model.page_norm, front.address_gate, front.question_gate):
         assert layer.weight.grad is not None
         assert 0 < layer.weight.grad.norm() < math.inf
@@ -299,7 +377,7 @@ def test_kvbind16_training_smoke(arm, capsys, monkeypatch):
     cell = report["eval_results"]["512"]
     for key in ("h12_rms_pre", "h0_rms_pre", "extract_sec", "route_sec"):
         assert 0 < cell[key] < math.inf
-    assert -1.00001 <= cell["live_vs_unrel_q_cos"] <= 1.00001
+    assert -1.00001 <= cell["live_vs_unrel_q_cos"] < 1.
     margin = cell["correct_vs_stale_margin"]
     assert margin is None or math.isfinite(margin)
     assert cell["uniform_record_baseline"] == pytest.approx(1 / 3)

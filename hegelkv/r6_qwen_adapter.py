@@ -318,7 +318,7 @@ def _rms_norm(x: Tensor) -> Tensor:
 
 
 class KVBind16Frontend(nn.Module):
-    """Map redacted h12 || h0 to the same width-sized streams for every arm.
+    """Page-local KVBind frontend, retaining the kvbind16 CLI name.
 
     input_dim is the width of one backbone stream. Only the contextual
     features control attention. Lexical values share fixed projections
@@ -340,15 +340,22 @@ class KVBind16Frontend(nn.Module):
             self.binding_out = nn.Linear(2 * width, width, bias=False)
             self.address_gate = nn.Linear(input_dim, 1)
             self.question_gate = nn.Linear(input_dim, 1, bias=False)
-        pos = torch.arange(cfg.page)
-        lag = pos[:, None] - pos[None, :]
-        # A W16 window contains the current token and up to 15 predecessors.
-        self.register_buffer("causal", (lag > 0) & (lag < 16), persistent=False)
+            self.notice_gate = nn.Linear(width, 1)
+            self.notice_out = nn.Linear(width, width, bias=False)
+            # Start with uniform notice and question pools. The identity
+            # residual carries early tokens to the endpoint from step zero.
+            nn.init.xavier_uniform_(self.binding_qk.weight)
+            nn.init.zeros_(self.notice_gate.weight)
+            nn.init.zeros_(self.notice_gate.bias)
+            nn.init.eye_(self.notice_out.weight)
+            nn.init.zeros_(self.question_gate.weight)
+        past = torch.ones(self.page, self.page, dtype=torch.bool).tril(-1)
+        self.register_buffer("causal", past, persistent=False)
 
-    @staticmethod
-    def _split(x):
+    def _split(self, x):
         control, identity = x.chunk(2, dim=-1)
-        return _rms_norm(control), _rms_norm(identity)
+        return (_rms_norm(control).to(self.control.weight.dtype),
+                _rms_norm(identity).to(self.entity.dtype))
 
     def _writer(self, packed):
         n, length, _ = packed.shape
@@ -360,12 +367,12 @@ class KVBind16Frontend(nn.Module):
         values = torch.stack((F.linear(identity, self.entity),
                               F.linear(identity, self.address)), dim=2)
         pad = -length % self.page
-        qk = self.binding_qk(context)
         if pad:
             values = F.pad(values, (0, 0, 0, 0, 0, pad))
-            qk = F.pad(qk, (0, 0, 0, pad))
+            context = F.pad(context, (0, 0, 0, pad))
+        context = context.reshape(-1, self.page, width)
         values = values.reshape(-1, self.page, 2, width).transpose(1, 2)
-        query, key = qk.reshape(-1, self.page, 2, 2, width).unbind(2)
+        query, key = self.binding_qk(context).reshape(-1, self.page, 2, 2, width).unbind(2)
         # The first token has no predecessors. Skip its all-masked softmax
         # entirely and retain the current lexical value via the residual.
         past = F.scaled_dot_product_attention(
@@ -373,15 +380,35 @@ class KVBind16Frontend(nn.Module):
             attn_mask=self.causal[1:],
         )
         bound = (values + F.pad(past, (0, 0, 1, 0))).transpose(1, 2)
-        return context + self.binding_out(bound.reshape(n, length + pad, -1)[:, :length])
+        writer = context + self.binding_out(bound.flatten(2))
+        # Mask only future keys here. Each prefix includes its current token,
+        # and right padding cannot contribute to any retained position.
+        logits = self.notice_gate(context).float().transpose(1, 2)
+        weights = logits.masked_fill(self.causal.T, -torch.inf).softmax(-1)
+        notice = weights.to(writer.dtype) @ writer
+        writer = writer + self.notice_out(notice)
+        return writer.reshape(n, length + pad, width)[:, :length]
 
     def forward(self, streams: FrozenStreams) -> FrozenStreams:
         writer = self._writer(streams.writer)
         ctrl, lex = self._split(streams.neutral_address)
-        neutral = self.address_gate(ctrl).sigmoid() * F.linear(lex, self.address)
+        # Scale each page to unit mean weight, excluding any right padding.
+        logits = self.address_gate(ctrl).squeeze(-1).float()
+        pad = -logits.size(1) % self.page
+        if pad:
+            logits = F.pad(logits, (0, pad), value=-torch.inf)
+        logits = logits.unflatten(1, (-1, self.page))
+        page_len = logits.isfinite().sum(-1, keepdim=True) if pad else self.page
+        scales = (logits.softmax(-1) * page_len).flatten(1)[:, :lex.size(1)]
+        values = F.linear(lex, self.address)
+        neutral = (scales[..., None] * values).to(values.dtype)
+
         valid = streams.question_valid
         ctrl, lex = self._split(streams.questions.masked_fill(~valid[..., None], 0))
-        logits = self.question_gate(ctrl).squeeze(-1).float().masked_fill(~valid, -torch.inf)
+        # Bound the logit gap before masking so a shared prompt token cannot
+        # drive the distinct entity tokens' softmax weights to zero.
+        logits = self.question_gate(ctrl).squeeze(-1).float()
+        logits = (2. * torch.tanh(logits / 2.)).masked_fill(~valid, -torch.inf)
         # If a whole prompt is padding, its masked lexical values pool to zero.
         weights = logits.masked_fill(~valid.any(-1, keepdim=True), 0.).softmax(-1)
         questions = (weights[..., None] * F.linear(lex, self.entity)).sum(2, keepdim=True)
