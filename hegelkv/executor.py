@@ -7,7 +7,9 @@ outside both the hook interface and snapshots.
 from __future__ import annotations
 
 import math
+from collections import ChainMap
 from dataclasses import dataclass, replace
+from itertools import repeat
 from typing import Mapping
 
 import torch
@@ -28,6 +30,18 @@ def _mv(m: Tensor, x: Tensor) -> Tensor:
 def _masked_softmax(scores: Tensor, mask: Tensor) -> Tensor:
     # Empty rows must have zero mass, including in the backward pass.
     return scores.masked_fill(~mask, torch.finfo(scores.dtype).min).softmax(-1) * mask
+
+
+class _CausalBlock(nn.Module):
+    def __init__(self, width, dilation):
+        super().__init__()
+        self.depthwise = nn.Conv1d(width, width, 3, dilation=dilation, groups=width)
+        self.pointwise = nn.Linear(width, width)
+
+    def forward(self, x):
+        past = F.pad(x.transpose(1, 2), (2 * self.depthwise.dilation[0], 0))
+        update = self.depthwise(past).transpose(1, 2)
+        return x + 0.5 * self.pointwise(F.silu(update))
 
 
 class _DeltaMemory(nn.Module):
@@ -289,6 +303,8 @@ class _Archive:
     bank: NodeBank
     complete: Tensor
     payload: Tensor
+    redacted: Tensor
+    tokens: Tensor | None
     visible: Tensor
     leaf: Tensor
     page: Tensor
@@ -298,6 +314,7 @@ class _Archive:
 class _Prefill:
     archive: _Archive
     query: Tensor
+    prompt: Tensor | None
     state: Snapshot
     event_logits: Tensor
     event_pos: Tensor
@@ -400,23 +417,48 @@ class HegelKVExecutor(nn.Module):
         self.allow_early_stop = allow_early_stop
         d, w = cfg.state_dim, cfg.width
         self.embedding = nn.Embedding(cfg.vocab_size, w)
-        self.conv = nn.Conv1d(w, w, 3, groups=w)
-        self.control = nn.Linear(w, w)
-        self.context = nn.Linear(w, d)
+        self.conv = nn.Sequential(*(_CausalBlock(w, rate) for rate in (1, 2, 4)), nn.LayerNorm(w))
+        self.context = nn.Linear(w, d, bias=False)
         self.events = nn.Linear(w, 3 * d)
-        self.page_pool = nn.Parameter(torch.randn(cfg.page, w) / math.sqrt(cfg.page))
+        self.local_q = nn.Linear(d, 2 * d)
+        self.local_k = nn.Linear(d, 2 * d, bias=False)
+        self.local_out = nn.Linear(2 * d, d, bias=False)
+        # Start with a narrow and a broader recency head. The last column
+        # always corresponds to the token just before the exclusive cut.
+        lag = torch.arange(cfg.local_window, 0, -1, dtype=torch.float)
+        self.local_bias = nn.Parameter(-torch.stack(((lag - 2.5).square(),
+                                                    ((lag - 4) / 2).square())).log1p())
+        self.query_norm = nn.LayerNorm(d)
+        self.page_pool = nn.Parameter(-(torch.arange(cfg.page, dtype=torch.float) - 2).square().log1p())
+        self.page_gate = nn.Linear(w, 1, bias=False)
         self.address = nn.Linear(w, d, bias=False)
-        self.public = nn.Linear(d, cfg.n_classes)
-        self.reader = nn.Linear(w, 2 * d, bias=False)
-        self.position = nn.Parameter(torch.randn(cfg.page, d))
+        self.page_norm = nn.LayerNorm(d)
+        self.public = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, cfg.n_classes))
+        self.public_q = nn.Linear(d, d)
+        self.public_value = nn.Linear(w, d, bias=False)
+        self.mode_gate = nn.Linear(d, 1)
+        self.match_bias = nn.Parameter(torch.zeros(d))
+        self.reader = nn.Linear(w, d, bias=False)
+        self.position = nn.Parameter(torch.randn(cfg.page, d) * 0.25)
         self.slot = nn.Parameter(torch.randn(cfg.n_slots, d))
-        self.copy = nn.Linear(d, cfg.n_classes, bias=False)
+        self.slot_bias = nn.Linear(d, d, bias=False)
+        self.copy = nn.Sequential(nn.Linear(w, w, bias=False), nn.GELU())
+        self.copy_proj = nn.Linear(w, cfg.n_classes, bias=False)
         self.memory = memory if memory is not None else _DeltaMemory(cfg)
         self.trigger = trigger if trigger is not None else _Trigger(cfg)
         self.geometry = geometry if geometry is not None else _Geometry(cfg)
         self.views = views if views is not None else _Views(cfg)
         self.topology = topology if topology is not None else _Directory(
             cfg, flat_mode, allow_early_stop, enable_lateral_scaffold)
+        # Start with residual paths for both heads and the default view.
+        # The default dot-product projections start in the same basis.
+        with torch.no_grad():
+            eye = torch.eye(d)
+            self.local_out.weight.add_(torch.cat((eye, eye), 1))
+            if topology is None and geometry is None:
+                self.topology.key.weight.copy_(self.geometry.q_proj.weight)
+            if views is None:
+                self.views.conditioner.weight[:, :d].add_(eye)
 
     def _frozen_features(self, x):
         # Frozen backbone width is independent of the trainable control width.
@@ -493,12 +535,18 @@ class HegelKVExecutor(nn.Module):
             col = prefix[r, (p + 1) * page] - 1
             features[r, col] += pooled[r, p]
         features = features.masked_fill((event_pos < 0)[..., None], 0)
-        if type(self.memory) is _DeltaMemory and type(self.trigger) is _Trigger:
-            # Even the last WY block must have fixed geometry. A longer
-            # suffix must not change rounding in the leading triangular solve.
-            pad = -features.size(1) % self.memory.block
-            features = F.pad(features, (0, 0, 0, pad))
-        return self.events(features).chunk(3, -1), event_pos, counts, resets
+        # A suffix can change the number of events. Even before the WY solve,
+        # a different GEMM shape can change CUDA rounding on earlier events.
+        # Project full blocks and discard padding before any stateful hook.
+        block = _DeltaMemory.block
+        features = F.pad(features, (0, 0, 0, -features.size(1) % block))
+        if features.size(1) > block:
+            projected = torch.cat([self.events(x.contiguous()) for x in features.split(block, 1)], 1)
+        else:
+            projected = self.events(features)
+        if type(self.memory) is not _DeltaMemory or type(self.trigger) is not _Trigger:
+            projected = projected[:, :event_pos.size(1)]
+        return projected.chunk(3, -1), event_pos, counts, resets
 
     def _write(self, events, counts, resets):
         """Chronological recurrence for stateful hooks, WY for fixed default gates."""
@@ -506,10 +554,18 @@ class HegelKVExecutor(nn.Module):
         n, length, d = k.shape
         aux = k.new_zeros(())
         if type(self.memory) is _DeltaMemory and type(self.trigger) is _Trigger:
-            gate, logits, _, aux = self.trigger.trigger(
-                *(x.flatten(0, 1) for x in events), {}, None)
-            gate = gate.view(n, length, self.cfg.shells)
-            logits = logits.view(n, length)
+            def project(chunk):
+                gate, logit, _, _ = self.trigger.trigger(
+                    *(x.flatten(0, 1) for x in chunk), {}, None)
+                return gate.view(n, -1, self.cfg.shells), logit.view(n, -1)
+
+            block = self.memory.block
+            if length > block:
+                chunks = zip(*(x.split(block, 1) for x in events))
+                gates, raw = zip(*map(project, chunks))
+                gate, logits = torch.cat(gates, 1), torch.cat(raw, 1)
+            else:
+                gate, logits = project(events)
             memory = self.memory.scan(k, v, gate, counts)
         else:
             memory = self.memory.init_state(n, k.device, k.dtype)
@@ -520,20 +576,28 @@ class HegelKVExecutor(nn.Module):
             wanted = set(checkpoints.tolist())
             history = []
             gates, raw = [], []
-            probes = k.new_zeros(n, 4, d)
-            for step, (ek, ev, ec) in enumerate(zip(*[x.unbind(1) for x in events])):
+            schedule = {step: torch.as_tensor(rows, device=k.device, dtype=torch.long)
+                        for step, rows in resets.items()}
+            # An overlapping view of the previous four keys is safe for
+            # backward even when a trigger saves its input probes.
+            probes = repeat(None)
+            if type(self.trigger) is not _Trigger:
+                windows = F.pad(k, (0, 0, 4, 0)).unfold(1, 4, 1).transpose(2, 3)
+                probes = windows[:, :length].unbind(1)
+            steps = zip(k.unbind(1), v.unbind(1), ctx.unbind(1), probes)
+            for step, (ek, ev, ec, probe) in enumerate(steps):
                 if step in wanted:
-                    history.append({name: value.clone() for name, value in memory.items()})
-                if step in resets:
-                    affected = k.new_tensor(resets[step], dtype=torch.long)
+                    # Hooks return new state, so a checkpoint can retain this one.
+                    history.append(memory)
+                affected = schedule.get(step)
+                if affected is not None:
                     restored, _ = self.memory.reinstate_scope(
                         {name: value[affected] for name, value in memory.items()}, ec[affected])
                     memory = {name: value.index_copy(0, affected, restored[name])
                               for name, value in memory.items()}
-                gate, logit, trigger, loss = self.trigger.trigger(
-                    ek, ev, ec, {**trigger, **memory}, probes)
+                state = ChainMap(memory, trigger) if trigger else memory
+                gate, logit, trigger, loss = self.trigger.trigger(ek, ev, ec, state, probe)
                 memory, update_loss, _ = self.memory.update(memory, ek, ev, ec, gate)
-                probes = torch.cat((probes[:, 1:], ek[:, None]), 1)
                 gates.append(gate)
                 raw.append(logit)
                 aux = aux + loss + update_loss
@@ -557,8 +621,7 @@ class HegelKVExecutor(nn.Module):
         rows = torch.arange(n, device=device)[:, None]
         # A dummy zero key makes even a length-zero stream indexable.
         if t:
-            conv = self.conv(F.pad(writer.transpose(1, 2), (2, 0))).transpose(1, 2)
-            h_ctrl = writer + self.control(F.silu(conv))
+            h_ctrl = self.conv(writer)
         else:
             h_ctrl = writer.new_zeros(n, 1, cfg.width)
         local = self.context(h_ctrl)
@@ -568,8 +631,19 @@ class HegelKVExecutor(nn.Module):
         offset = torch.arange(window, device=device) - window
         pos = cut[..., None] + offset
         tail = local[rows[:, :, None], pos.clamp_min(0)]
-        weights = _masked_softmax((tail * question[:, :, None]).sum(-1) / math.sqrt(cfg.state_dim), pos >= 0)
-        query = (question + (weights[..., None] * tail).sum(2)).flatten(0, 1)
+        heads = self.local_q(question).unflatten(-1, (2, cfg.state_dim))
+        keys = self.local_k(tail).unflatten(-1, (2, cfg.state_dim))
+        scores = (heads.unsqueeze(2) * keys).sum(-1).transpose(-1, -2) / math.sqrt(cfg.state_dim)
+        weights = _masked_softmax(scores + self.local_bias[:, cfg.local_window - window:].to(scores.dtype),
+                                  (pos >= 0).unsqueeze(2))
+        query = self.query_norm(question + self.local_out((weights @ tail).flatten(2))).flatten(0, 1)
+        # Carry a short public suffix of this same window for matching
+        # literal phrases on purchased pages. It stays with the host on KV swaps.
+        prompt = None
+        if batch.tokens is not None:
+            recent = pos[..., -4:]
+            ids = batch.tokens[rows[:, :, None], recent.clamp_min(0)]
+            prompt = ids.masked_fill((recent < 0) | (ids >= 192), -1).flatten(0, 1)
 
         events, event_pos, count, resets = self._event_stream(batch, h_ctrl, cut)
         memory, logits, gates, aux = self._write(events, count, resets)
@@ -590,10 +664,17 @@ class HegelKVExecutor(nn.Module):
             barred = batch.frozen.excluded[:, :p]
             complete = complete & ~F.pad(barred, (0, p - barred.size(1)), value=True)[:, None]
         complete = complete.flatten(0, 1)
+        # Reset the causal stack at each archive boundary so excluded pages
+        # cannot affect the next address. Frozen streams use the independent
+        # directive-neutral prefix. The writer and local context stay continuous.
         if capacity > 0:
-            records = neutral[:, :p * page].reshape(n, p, page, cfg.width)
-            pages = self.address((records * self.page_pool).sum(2))
+            records = self.conv(neutral[:, :p * page].reshape(n * p, page, cfg.width))
+            records = records.view(n, p, page, cfg.width)
+            redacted = records.flatten(1, 2)
+            pool = (self.page_gate(records).squeeze(-1) + self.page_pool).softmax(-1)
+            pages = self.page_norm(self.address((pool[..., None] * records).sum(2)))
         else:
+            redacted = h_ctrl[:, :0]
             pages = local.new_zeros(n, 1, cfg.state_dim)
             complete = torch.zeros_like(complete)
         pages = pages[:, None].expand(-1, q, -1, -1).flatten(0, 1)
@@ -608,7 +689,9 @@ class HegelKVExecutor(nn.Module):
         visible &= torch.where(unit_pages, end * page, end) <= valid_end.reshape(-1, 1)
         visible &= complete.any(-1, keepdim=True)
         visible &= ~leaf | ((ordinal < p) & complete.gather(1, ordinal.clamp(0, p - 1)))
-        archive = _Archive(bank, complete, raw[:, :capacity * page], visible, leaf, ordinal)
+        tokens = None if batch.tokens is None else batch.tokens[:, :capacity * page]
+        archive = _Archive(bank, complete, raw[:, :capacity * page], redacted, tokens,
+                           visible, leaf, ordinal)
         aux = aux + loss
 
         # The revision hook receives the causal post-archive evidence at this
@@ -633,7 +716,9 @@ class HegelKVExecutor(nn.Module):
         totals.update(queries=batch.valid.sum(), eligible=eligible.sum(), writes=writes.sum(),
                       token_reads=cut.clamp_max(window).sum(), edited=edited.sum(),
                       revision_population=edit.sum(), inspected=edit.sum() + inspected)
-        bank_bytes = _nbytes(*vars(bank).values(), archive.payload, complete, visible, leaf, ordinal)
+        bank_bytes = _nbytes(*vars(bank).values(), archive.payload, redacted, complete, visible, leaf, ordinal)
+        if tokens is not None:
+            bank_bytes += _nbytes(tokens)
         edge_bytes = 0 if edges is None else _nbytes(edges.endpoints, edges.live, edges.version,
                                                     *edges.params.values())
         state_bytes = _nbytes(*memory.values(), state.versions)
@@ -643,10 +728,12 @@ class HegelKVExecutor(nn.Module):
         if edges is not None:
             totals["edit_bytes"] += edited.sum() * (edge_bytes // max(1, edges.live.numel()))
         totals["read_bytes"] = totals["token_reads"] * (cfg.state_dim * local.element_size())
+        if prompt is not None:
+            totals["read_bytes"] += cut.clamp_max(prompt.size(1)).sum() * prompt.element_size()
         peaks["joint_local"] = cut.clamp_max(window).amax()
-        peaks["executed_tile"] = cut.new_tensor(window)
-        peaks["scratch_bytes"] = cut.new_tensor(_nbytes(tail, weights, *events))
-        return _Prefill(archive, query, state, logits.masked_fill(~eligible, 0), event_pos, changed, aux,
+        peaks["executed_tile"] = cut.new_tensor(max(window, page if capacity else 0))
+        peaks["scratch_bytes"] = cut.new_tensor(_nbytes(tail, keys, scores, weights, *events))
+        return _Prefill(archive, query, prompt, state, logits.masked_fill(~eligible, 0), event_pos, changed, aux,
                         Telemetry(totals, peaks, extra))
 
     def _candidates(self, archive, state, rows, node, path_q, visited, hops, path_err, price):
@@ -765,7 +852,7 @@ class HegelKVExecutor(nn.Module):
             price[:, 1] = torch.where(budget[:, 0] == budget[:, 1], 1, self.cfg.page)
         return sequence, groups, budget, price
 
-    def _route(self, batch, archive, state, requests, q, telemetry, rounds, corrections, history, pricing):
+    def _route(self, batch, archive, state, requests, q, prompt, telemetry, rounds, corrections, history, pricing):
         cfg = self.cfg
         bank = archive.bank
         totals, peaks = telemetry.totals, telemetry.peaks
@@ -918,12 +1005,23 @@ class HegelKVExecutor(nn.Module):
             new = torch.zeros_like(q).index_copy(0, requests, remapped)
             corrections.extend(self._reopen(archive, pages, old, new, last_step, telemetry, pricing, spent))
         feature = self.views.adapt(remapped + evidence[requests], goals[requests], pref[requests])
-        remote = self._gather(archive, pages[requests], feature, groups[requests], sequence[requests], telemetry)
-        # Slot zero also serves scalar tasks. Summary-only routes contribute
-        # exactly zero private logits in every slot.
-        public = self.public(feature).unsqueeze(1)
-        logits = self.copy(remote) + F.pad(public, (0, 0, 0, self.cfg.n_slots - 1))
-        return logits, aux
+        feature, copy, available = self._gather(
+            archive, pages[requests], feature, groups[requests], sequence[requests], telemetry,
+            None if prompt is None else prompt[requests])
+        # Slot zero is shared. Mix distributions so the public vocabulary
+        # cannot veto a byte. No payload means a purely public prediction.
+        public = self.public(feature)
+        mode = self.mode_gate(feature)
+        if self.training or archive.tokens is None:
+            mixed = torch.logaddexp(F.logsigmoid(-mode) + public.log_softmax(-1),
+                                    F.logsigmoid(mode) + copy[:, 0].log_softmax(-1))
+            first = torch.where(available, mixed.to(public.dtype), public)
+        else:
+            # Weight the two actions by their answer lengths, as in the
+            # per-slot training loss. A scalar decision has no copy tail.
+            use_copy = available & (mode + math.log(cfg.n_slots) >= 0)
+            first = torch.where(use_copy, copy[:, 0], public)
+        return torch.cat((first[:, None], copy[:, 1:]), 1), aux
 
     @staticmethod
     def _trace(rounds, batch, corrections, pricing):
@@ -1024,35 +1122,79 @@ class HegelKVExecutor(nn.Module):
             peaks["steps"] = torch.maximum(peaks["steps"], steps)
         return corrections
 
-    def _gather(self, archive, pages, feature, groups, sequence, telemetry):
+    def _copy_bytes(self, tokens, weights, remote):
+        # Decode only after attention. A high/low pair must be adjacent
+        # inside the same purchased page, never across two attachments.
+        following = F.pad(tokens[..., 1:], (0, 1))
+        pair = ((tokens >= 192) & (tokens < 208) & (following >= 208) & (following < 224))
+        high = (tokens - 192) * 16 + following - 208
+        decoded = torch.where(pair, high, tokens - 256)
+        low = F.pad(pair[..., :-1], (1, 0))
+        decoded = torch.where(low, F.pad(high[..., :-1], (1, 0)), decoded)
+        ids = decoded.flatten(1)[:, None].long()
+        valid = (ids >= 0) & (ids < min(256, self.cfg.n_classes))
+        probs = weights.new_zeros(*weights.shape[:2], self.cfg.n_classes, dtype=torch.float32)
+        probs.scatter_add_(2, ids.masked_fill(~valid, 0).expand_as(weights), (weights * valid).float())
+        residual = self.copy_proj(remote)
+        # Center the uniform floor at zero, including for public-only reads.
+        return torch.log1p(probs * 1e4).to(residual.dtype) + 0.1 * residual
+
+    def _gather(self, archive, pages, feature, groups, sequence, telemetry, prompt):
         cfg = self.cfg
         rows, rank = (pages >= 0).nonzero(as_tuple=True)
         if not rows.numel():
-            return feature.new_zeros(len(pages), cfg.n_slots, cfg.state_dim)
+            return (feature, feature.new_zeros(len(pages), cfg.n_slots, cfg.n_classes),
+                    pages.new_zeros(len(pages), 1, dtype=torch.bool))
         reads = torch.stack((sequence[rows], groups[rows], pages[rows, rank]), 1)
         unique, attachment = torch.unique(reads, dim=0, return_inverse=True)
-        tokens = unique[:, 2, None] * cfg.page + torch.arange(cfg.page, device=pages.device)
-        raw = archive.payload[unique[:, 0, None], tokens]
-        keys, values = self.reader(raw).chunk(2, -1)
-        # Only selected pages pass through the private KV projection. Packed
-        # pages are scattered into a bounded slot attention, never all P pages.
-        count = pages.size(0)
-        shape = (count, cfg.top_pages, cfg.page, cfg.state_dim)
-        k, v = keys.new_zeros(shape), values.new_zeros(shape)
-        k[rows, rank] = (keys + self.position).to(k.dtype)[attachment]
-        v[rows, rank] = values[attachment]
-        slot_q = feature[:, None] + self.slot
-        scores = (slot_q @ k.flatten(1, 2).mT) / math.sqrt(cfg.state_dim)
+        offsets = unique[:, 2, None] * cfg.page + torch.arange(cfg.page, device=pages.device)
+        physical = (unique[:, 0, None], offsets)
+        raw, redacted = archive.payload[physical], archive.redacted[physical]
+        keys = self.reader(redacted)
+
+        # Project each physical purchase once. Every attached view can attend
+        # only to the at most top_pages * page positions in its own read.
+        def attach(x):
+            packed = x.new_zeros(*pages.shape, *x.shape[1:])
+            packed[rows, rank] = x[attachment]
+            return packed
+
+        k = attach(keys + self.position.to(keys.dtype)).flatten(1, 2)
         mask = (pages >= 0).repeat_interleave(cfg.page, 1)
-        weights = _masked_softmax(scores, mask[:, None])
-        remote = weights @ v.flatten(1, 2)
+        tokens = None if archive.tokens is None else attach(archive.tokens[physical])
+        private = mask if tokens is None else tokens.flatten(1) >= 192
+        public = mask if tokens is None else mask & ~private
+        values = attach(raw).flatten(1, 2)
+        public_scores = (self.public_q(feature)[:, None] @ k.mT) / math.sqrt(cfg.state_dim)
+        public_weights = _masked_softmax(public_scores, public[:, None])
+        safe = values.masked_fill(~public[..., None], 0)
+        feature = feature + self.public_value((public_weights @ safe).squeeze(1))
+        if tokens is not None and prompt is not None and prompt.size(1) >= 2:
+            # A shared public bigram is evidence of a matching record.
+            # Never match a redacted token, padding, or a pair across pages.
+            public_ids = tokens.masked_fill(~public.view_as(tokens), -2)
+            same = prompt[:, :, None, None] == public_ids[:, None]
+            match = (same[:, 1:, :, 1:] & same[:, :-1, :, :-1]).any((1, 2, 3))
+            feature = feature + match[:, None] * self.match_bias.to(feature.dtype)
+
+        slot_q = self.slot + 0.1 * self.slot_bias(feature)[:, None]
+        scores = (slot_q.to(k.dtype) @ k.mT) / math.sqrt(cfg.state_dim)
+        weights = _masked_softmax(scores, private[:, None])
+        remote = weights @ values
+        if tokens is None:
+            copy = self.copy_proj(self.copy(remote))
+        else:
+            copy = self._copy_bytes(tokens, weights, remote)
         peaks, totals = telemetry.peaks, telemetry.totals
         peaks["joint_remote"] = torch.maximum(peaks["joint_remote"], mask.sum(1).amax())
         peaks["executed_tile"] = peaks["executed_tile"].clamp_min(scores.size(-1))
-        peaks["scratch_bytes"] = peaks["scratch_bytes"].clamp_min(_nbytes(k, v, scores, weights))
+        peaks["scratch_bytes"] = peaks["scratch_bytes"].clamp_min(
+            _nbytes(k, values, safe, scores, weights, public_scores, public_weights, remote, copy))
         totals["token_reads"] += unique.size(0) * cfg.page
-        totals["read_bytes"] += _nbytes(raw)
-        return remote
+        totals["read_bytes"] += _nbytes(raw, redacted)
+        if tokens is not None:
+            totals["read_bytes"] += offsets.numel() * tokens.element_size()
+        return feature, copy, private.any(1, keepdim=True)
 
     def _view_plan(self, batch, changed_ids):
         """Match repeated public requests by scene, group and goal, in cut order."""
@@ -1165,7 +1307,7 @@ class HegelKVExecutor(nn.Module):
         source = torch.arange(n * q, device=batch.cut.device)
 
         def evaluate(requests):
-            return self._route(batch, archive, state, requests, host.query, telemetry,
+            return self._route(batch, archive, state, requests, host.query, host.prompt, telemetry,
                                rounds, corrections, history, pricing)
 
         requests = cold.nonzero().flatten()

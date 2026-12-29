@@ -97,10 +97,34 @@ def test_exclusive_cut_inside_page(build):
     tokens = batch.tokens.clone()
     start = int(cut.min())
     tokens[:, start:] = (tokens[:, start:] + 1) % cfg.vocab_size
-    before = model(batch)
-    after = model(replace(batch, tokens=tokens))
+    before = model(batch, return_trace=True, return_snapshot=True)
+    after = model(replace(batch, tokens=tokens), return_trace=True, return_snapshot=True)
     early = cut == start
     torch.testing.assert_close(before.logits[early], after.logits[early], atol=0, rtol=0)
+    for name in ("ids", "kind", "valid", "scores", "chosen", "cost"):
+        a, b = (getattr(out.route, name)[early] for out in (before, after))
+        # Later paths can need different amounts of trace padding.
+        assert torch.equal(a[before.route.valid[early]], b[after.route.valid[early]]), name
+    for name, value in before.state_snapshot.memory.items():
+        assert torch.equal(value[early.flatten()], after.state_snapshot.memory[name][early.flatten()])
+
+
+def test_frontend_receptive_field_and_isolated_page_pool():
+    torch.manual_seed(7)
+    cfg = make_tiny_config()
+    model = build_b0_flat(cfg)
+    x = torch.randn(1, 32, cfg.width, requires_grad=True)
+    model.conv(x)[0, 20, 0].backward()
+    assert (x.grad[0].abs().sum(1) > 0).nonzero().flatten().tolist() == list(range(6, 21))
+
+    batch = make_dummy_public_batch(cfg, batch_size=1, seq_len=64, n_queries=1)
+    changed = batch.tokens.clone()
+    changed[:, :cfg.page] = 15
+    a = model._prefill(batch).archive
+    b = model._prefill(replace(batch, tokens=changed)).archive
+    assert not torch.equal(a.bank.key[:, 0], b.bank.key[:, 0])
+    assert torch.equal(a.bank.key[:, 1], b.bank.key[:, 1])
+    assert torch.equal(a.redacted[:, cfg.page:], b.redacted[:, cfg.page:])
 
 
 def test_tied_leaves_are_independent_of_future_beam_width():
@@ -222,7 +246,7 @@ def test_r5_changed_parent_invalidates_a_cached_leaf_decision(monkeypatch):
     assert torch.equal((logits[:3] != logits[3:]).any(dim=(-2, -1)), depends)
 
 
-def test_native_payload_rebinding_is_private():
+def test_native_payload_rebinding_is_private(monkeypatch):
     torch.manual_seed(31)
     cfg = make_tiny_config(vocab_size=512, n_classes=256)
     model = build_b1_symtree(cfg).eval()
@@ -234,6 +258,16 @@ def test_native_payload_rebinding_is_private():
     batch = replace(batch, tokens=tokens, cut=torch.tensor([[128]]))
     rebound = tokens.clone()
     rebound[:, :64].view(1, 4, cfg.page)[..., 4:8] += 100
+    attention, public, gate = [], [], []
+    copy = model._copy_bytes
+
+    def record(ids, weights, remote):
+        attention.append(weights)
+        return copy(ids, weights, remote)
+
+    monkeypatch.setattr(model, "_copy_bytes", record)
+    model.public.register_forward_hook(lambda _, args, output: public.append(output))
+    model.mode_gate.register_forward_hook(lambda _, args, output: gate.append(output))
     before = model(batch, return_trace=True, return_snapshot=True)
     after = model(replace(batch, tokens=rebound), return_trace=True, return_snapshot=True)
     assert torch.equal(before.event_logits, after.event_logits)
@@ -241,7 +275,90 @@ def test_native_payload_rebinding_is_private():
         assert torch.equal(field, after.state_snapshot.memory[name]), name
     assert torch.equal(before.route.scores, after.route.scores)
     assert torch.equal(before.route.chosen, after.route.chosen)
+    assert torch.equal(before.route.ids, after.route.ids)
+    for pair in (attention, public, gate):
+        assert len(pair) == 2 and torch.equal(*pair)
     assert not torch.equal(before.logits, after.logits)
+
+
+@pytest.mark.parametrize("vocab", [256, 512])
+def test_pointer_copies_every_byte_and_uses_donor_ids(vocab):
+    torch.manual_seed(4)
+    cfg = make_tiny_config(vocab_size=vocab, n_classes=256)
+    model = build_b0_flat(cfg).eval()
+    batch = make_dummy_public_batch(cfg, batch_size=64, seq_len=32, n_queries=1)
+    answers = torch.arange(256).reshape(64, 4)
+
+    def encode(data):
+        tokens = torch.full_like(batch.tokens, 40)
+        if vocab == 512:
+            tokens[:, 4:8] = data + 256
+        else:
+            tokens[:, 4:12:2] = data // 16 + 192
+            tokens[:, 5:12:2] = data % 16 + 208
+        return replace(batch, tokens=tokens)
+
+    # Supply known alignments only. Neither embeddings nor the residual
+    # projection have been trained on these 256 classes.
+    with torch.no_grad():
+        model.reader.weight.zero_()
+        model.slot_bias.weight.zero_()
+        model.mode_gate.weight.zero_()
+        model.mode_gate.bias.fill_(8)
+        model.slot.copy_(torch.eye(4, cfg.state_dim))
+        repeat = 2 if vocab == 256 else 1
+        model.position[4:4 + 4 * repeat] = 12 * model.slot.repeat_interleave(repeat, 0)
+    host, donor = encode(answers), encode(255 - answers)
+    result = model.compute_interchange(host, donor, mode="kv")
+    assert torch.equal(result["host"][:, 0].argmax(-1), answers)
+    assert torch.equal(result["kv"][:, 0].argmax(-1), 255 - answers)
+    assert torch.equal(result["host"], result["state"])
+    assert torch.equal(result["kv"], result["state+kv"])
+
+    # A public prediction on the very same physical page cannot change.
+    with torch.no_grad():
+        model.mode_gate.bias.fill_(-8)
+        assert torch.equal(model(host).logits[:, :, 0], model(donor).logits[:, :, 0])
+
+
+def test_first_copy_loss_trains_redacted_keys_slots_and_gate():
+    torch.manual_seed(21)
+    cfg = make_tiny_config(vocab_size=512, n_classes=256)
+    model = build_b0_flat(cfg).train()
+    batch = make_dummy_public_batch(cfg, batch_size=2, seq_len=32, n_queries=1)
+    batch.tokens.fill_(40)
+    gold = torch.tensor([255, 1, 128, 1])
+    batch.tokens[0, 5:9] = 256 + gold
+    out = model(batch)
+    assert torch.isfinite(out.logits).all()
+    assert not out.logits[1, 0, 1:].count_nonzero()
+    F.cross_entropy(out.logits[0, 0], gold).backward()
+    for param in (model.reader.weight, model.slot, model.slot_bias.weight, model.position,
+                  model.mode_gate.weight, model.copy_proj.weight):
+        assert torch.isfinite(param.grad).all() and param.grad.norm() > 1e-6
+
+
+def test_public_gather_masks_payload_and_counts_shared_positions_once():
+    torch.manual_seed(7)
+    cfg = make_tiny_config(local_window=3, top_pages=2, n_classes=256, vocab_size=512)
+    batch = make_dummy_public_batch(cfg, batch_size=1, seq_len=64, n_queries=1)
+    batch.tokens.fill_(40)
+    batch.tokens[0, 3:7] = torch.tensor([256, 257, 258, 259])
+    batch.tokens[0, 20] = 180
+    model = build_b0_flat(cfg).eval()
+    with torch.no_grad():
+        model.mode_gate.weight.zero_()
+        model.mode_gate.bias.fill_(-8)
+    out = model(batch)
+    out.logits[0, 0, 0].square().sum().backward()
+    assert model.embedding.weight.grad[180].norm() > 0
+    assert not model.embedding.weight.grad[192:].count_nonzero()
+    assert model.public_q.weight.grad.norm() > 0
+    peaks = out.telemetry.peaks
+    assert peaks["joint_local"] == 3
+    assert peaks["joint_route"] == 2
+    assert peaks["joint_remote"] == peaks["executed_tile"] == 2 * cfg.page
+    assert out.telemetry.totals["token_reads"] == 3 + 2 * cfg.page
 
 
 def test_interchange_holds_host_request_fixed():
@@ -312,6 +429,9 @@ def test_frozen_streams_and_exclusions():
     questions = frozen.questions.masked_fill(~frozen.question_valid[..., None], 1000)
     replay = model(replace(batch, frozen=replace(frozen, questions=questions)))
     torch.testing.assert_close(replay.logits, out.logits)
+    out.logits.square().mean().backward()
+    for param in (model.copy[0].weight, model.copy_proj.weight, model.public_value.weight):
+        assert torch.isfinite(param.grad).all() and param.grad.abs().sum() > 0
 
 
 @pytest.mark.parametrize("block", [1, 16, 64])
@@ -397,6 +517,31 @@ def test_causal_events_and_truncated_replay():
         torch.testing.assert_close(ref.logits[:, j:j + 1], replay.logits, atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.parametrize("arm", ["b0_flat", "m1_hegel", "m3_hegel"])
+@torch.no_grad()
+def test_event_compaction_cannot_change_earlier_rounding(arm):
+    # CUDA may select different GEMMs for different event counts.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(42)
+    cfg = Config(width=64, state_dim=32)
+    batch = sample_batch("r2", batch_pairs=1, seq_len=256, cfg=cfg, seed=101, device=device).public
+    model = build_arm(arm, cfg).to(device).eval()
+    cut = int(batch.cut[0, 0])
+    changed = batch.tokens.clone()
+    changed[:, cut:] = 130
+    a, b = (model(x, return_trace=True, return_snapshot=True)
+            for x in (batch, replace(batch, tokens=changed)))
+    assert b.event_pos.size(1) > a.event_pos.size(1)
+    early = (a.event_pos >= 0) & (a.event_pos < cut)
+    assert torch.equal(a.event_logits[early], b.event_logits[:, :early.size(1)][early])
+    assert torch.equal(a.logits[:, 0], b.logits[:, 0])
+    for name in ("ids", "chosen", "scores"):
+        assert torch.equal(getattr(a.route, name)[:, 0], getattr(b.route, name)[:, 0])
+    for name, value in a.state_snapshot.memory.items():
+        stride = batch.cut.size(1)
+        assert torch.equal(value[::stride], b.state_snapshot.memory[name][::stride])
+
+
 def test_chunked_delta_matches_ordered_plugin_scan():
     torch.manual_seed(100)
     cfg = make_tiny_config(shells=1, state_dim=9)
@@ -426,6 +571,34 @@ def test_chunked_delta_matches_ordered_plugin_scan():
     torch.testing.assert_close(fast.logits, ordered.logits, rtol=2e-5, atol=1e-6)
     ordered.logits.square().mean().backward()
     assert model.trigger.inner.project.weight.grad.abs().sum() > 0
+
+
+def test_m3_probe_windows_preserve_prefixes_and_gradients(monkeypatch):
+    torch.manual_seed(5)
+    cfg = make_tiny_config()
+    model = build_arm("m3_hegel", cfg)
+    events = tuple(torch.randn(2, 9, cfg.state_dim, requires_grad=True) for _ in range(3))
+    counts = torch.tensor([[0, 5, 9, 5], [9, 3, 0, 2]])
+    trigger = model.trigger.trigger
+    seen = []
+
+    def check(k, v, ctx, state, probes):
+        step = len(seen)
+        prefix = events[0][:, max(0, step - 4):step]
+        assert torch.equal(probes, F.pad(prefix, (0, 0, 4 - prefix.size(1), 0)))
+        seen.append(probes)
+        return trigger(k, v, ctx, state, probes)
+
+    monkeypatch.setattr(model.trigger, "trigger", check)
+    memory, logits, gates, aux = model._write(events, counts, {})
+    assert len(seen) == 9
+    assert torch.equal(memory["memory.slow"][1], memory["memory.slow"][3])
+    # The last window sees exactly four past keys, excluding the current key.
+    grad, = torch.autograd.grad(seen[-1].sum(), events[0], retain_graph=True)
+    assert torch.equal(grad, F.pad(torch.ones_like(seen[-1]), (0, 0, 4, 1)))
+    (memory["memory.slow"].square().mean() + gates.mean() + logits.mean() + aux).backward()
+    for x in events:
+        assert torch.isfinite(x.grad).all() and x.grad.abs().sum() > 0
 
 
 def test_score_bias_once_and_all_masked_plugin(monkeypatch):
