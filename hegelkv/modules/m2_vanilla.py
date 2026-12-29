@@ -164,7 +164,7 @@ class DynamicVertTree(nn.Module):
             join = (kids >= 0).sum(-1) > 1
             start = starts.masked_fill(kids < 0, p).amin(-1)
             span = torch.stack((start, ends.amax(-1)), -1)
-            kids = kids.gather(-1, (kids < 0).argsort(dim=-1, stable=True))
+            kids = kids.gather(-1, (kids < 0).long().argsort(dim=-1, stable=True))
             parent = add_level(span, kids, join, False)
             active = torch.where(join[..., None], parent, blocks.amax(2))
 
