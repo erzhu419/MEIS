@@ -628,7 +628,8 @@ class HegelKVExecutor(nn.Module):
         extra["gate_mean"] = (gates.detach().float() * eligible[..., None]).sum() / (
             eligible.sum().clamp_min(1) * gates.size(-1))
         inspected = int(diag.get("inspected_nodes", 0))
-        peaks["joint_route"] = cut.new_tensor(inspected)
+        per_query_rev_width = min(inspected, cfg.edge_proposals) if inspected > 0 else 0
+        peaks["joint_route"] = cut.new_tensor(per_query_rev_width)
         totals.update(queries=batch.valid.sum(), eligible=eligible.sum(), writes=writes.sum(),
                       token_reads=cut.clamp_max(window).sum(), edited=edited.sum(),
                       revision_population=edit.sum(), inspected=edit.sum() + inspected)
