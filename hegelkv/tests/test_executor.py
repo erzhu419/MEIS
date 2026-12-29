@@ -525,7 +525,8 @@ def test_revision_and_allocation_work_are_metered(monkeypatch, cols):
     monkeypatch.setattr(model.views, "allocate", joint_plan)
     telemetry = model(batch).telemetry
     assert telemetry.totals["inspected"] == 95
-    assert telemetry.peaks["joint_route"] == max(95, cols)
+    expected_peak = max(min(95, cfg.edge_proposals), cols)
+    assert telemetry.peaks["joint_route"] == expected_peak
     assert telemetry.peaks["executed_tile"] >= cols
 
 
