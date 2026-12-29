@@ -260,6 +260,79 @@ def test_disentanglement_penalizes_projection_onto_the_private_map():
     assert torch.isfinite(gradient).all() and gradient.abs().sum() > 0
 
 
+def test_packed_private_writes_match_separate_factor_reads_and_gradients():
+    torch.manual_seed(19)
+    model, state = _memory(batch=3)
+    state["memory.active_slot"] = torch.tensor([2, 0, 1])
+    state["memory.slot_valid"].fill_(True)
+    for name in ("memory.slot_scope", "memory.slow", "memory.res_u", "memory.res_v"):
+        state[name].normal_(std=0.2).requires_grad_()
+    key, value = (torch.randn(3, 8, requires_grad=True) for _ in range(2))
+    ctx = torch.cat((A, B, A + B)).requires_grad_()
+    gate = torch.tensor([[0., .4], [.3, .5], [.7, .1]], requires_grad=True)
+    result, loss, diag = model.update(state, key, value, ctx, gate)
+
+    # Read each row's old decomposition and shift only its active slot.
+    k = torch.nn.functional.normalize(key, dim=-1)
+    guards = torch.nn.functional.normalize(state["memory.slot_scope"], dim=-1)
+    query = torch.nn.functional.normalize(model.scope_selector(ctx), dim=-1)
+    scores = (guards @ query[..., None]).squeeze(-1)
+    pi = (8 * torch.nn.functional.pad(scores, (0, 1), value=0.5)).softmax(-1)
+    u, v = state["memory.res_u"], state["memory.res_v"]
+    slow = state["memory.slow"]
+    residuals = (u @ (v.mT @ k[:, None, :, None])).squeeze(-1)
+    prediction = (slow @ k[..., None]).squeeze(-1)
+    old_read = prediction + (pi[:, :-1, None] * residuals).sum(1)
+    # The hard heads both reject. Preserve their straight-through derivatives.
+    switch = model.switch_head(ctx).sigmoid()
+    common = model.shared_head(ctx).sigmoid()
+    write = gate[:, 1:] * (1 - (switch - switch.detach()))
+    delta = write * (1 - (common - common.detach())) * (value - old_read)
+    rows, active = torch.arange(3), state["memory.active_slot"]
+    expected = []
+    for factor, tail, name in ((u, delta, "memory.res_u"), (v, k, "memory.res_v")):
+        shifted = factor.clone()
+        shifted[rows, active] = torch.cat((factor[rows, active, :, 1:], tail[..., None]), -1)
+        torch.testing.assert_close(result[name], shifted, atol=1e-6, rtol=0)
+        expected.append(torch.nn.functional.normalize(shifted, dim=-2, eps=model.eps_floor))
+
+    # Evaluate the old per-factor regularizer, including the shared write's
+    # gradient even though its hard forward contribution is zero.
+    shared_delta = write * (common - common.detach()) * (value - prediction)
+    shared = slow + shared_delta[..., None] * k[:, None]
+    shared = torch.nn.functional.normalize(shared, dim=(-2, -1), eps=model.eps_floor)
+    penalty = (expected[0].mT @ (shared[:, None] @ expected[1])).square().sum((-2, -1))
+    for factor in expected:
+        penalty = penalty + (factor.mT @ factor).triu(1).square().sum((-2, -1))
+    reference = penalty.mean()
+    torch.testing.assert_close(loss, reference, atol=1e-6, rtol=0)
+    inputs = (key, value, ctx, gate, u, v, slow, *model.parameters())
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, inputs), torch.autograd.grad(reference, inputs),
+        atol=1e-5, rtol=0,
+    )
+    assert not diag["drift_bound"].requires_grad
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+@torch.no_grad()
+def test_cuda_replay_uses_current_weights_and_preserves_prior_state():
+    model, _ = _memory(batch=2, full_rollback=True)
+    model.cuda().eval()
+    state = model.init_state(2, torch.device("cuda"), torch.float32)
+    args = [x.expand(2, -1).cuda() for x in (KEY, PRIVATE, SHARED)]
+    gate = torch.tensor([[0., 1.], [.5, .5]], device="cuda")
+    old, _, _ = model.update(state, *args, gate)
+    saved = {name: value.clone() for name, value in old.items()}
+    model.switch_head.bias.fill_(1.)
+    replay = model.update(old, *args, gate)
+    torch.testing.assert_close(old, saved, atol=0, rtol=0)
+    # A training-mode memory has the same write equations and skips replay.
+    reference = model.train().update(saved, *args, gate)
+    torch.testing.assert_close(replay, reference, atol=1e-6, rtol=0)
+    assert replay[0]["memory.active_slot"].tolist() == [1, 1]
+
+
 def test_last_remaining_slot_evicts_the_old_regime_on_switch():
     model, state = _memory()
     state = _write(model, state, KEY, PRIVATE, A)

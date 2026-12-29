@@ -133,3 +133,31 @@ def test_hard_threshold_only_masks_ineligible_eval_writes() -> None:
     torch.testing.assert_close(gate[1:], train_gate[1:])  # Includes equality at 0.5.
     model.hard_eval_threshold = 0.0
     torch.testing.assert_close(model.trigger(*args)[0], train_gate)
+
+
+def test_scripted_features_match_eager_gate_and_gradients() -> None:
+    torch.manual_seed(73)
+    model = build(make_tiny_config(state_dim=8))
+    k, v, ctx = (torch.randn(3, 8, requires_grad=True) for _ in range(3))
+    slow = torch.randn(3, 8, 8, requires_grad=True)
+    state = model.init_state(3, k.device, k.dtype)
+    state["memory.slow"] = slow
+    state["trigger.has_pred"][0] = True
+    gate, raw, _, _ = model.trigger(k, v, ctx, state, k[:, None])
+
+    pred = torch.bmm(slow, k.unsqueeze(-1)).squeeze(-1)
+    scale = torch.maximum(v.abs(), pred.abs()).amax(-1, keepdim=True).clamp_min(1).detach()
+    value, pred = v / scale, pred / scale
+    denom = value.norm(dim=-1, keepdim=True) + pred.norm(dim=-1, keepdim=True) + 1e-6 / scale
+    surprise = (2 * (value - pred).norm(dim=-1, keepdim=True) / denom).clamp(0, 2)
+    missing = (~state["trigger.has_pred"]).float().unsqueeze(-1)
+    logits = model.elig_net(torch.cat((ctx, surprise, missing), dim=1))
+    radial = (model.beta.abs() * (surprise - model.thresholds())).sigmoid()
+    expected = (logits.sigmoid() * radial * model.log_eta_s.sigmoid()).clamp(0, 1)
+    torch.testing.assert_close(raw, logits.squeeze(-1), atol=1e-6, rtol=0)
+    torch.testing.assert_close(gate, expected, atol=1e-6, rtol=0)
+    inputs = (k, v, ctx, slow, *model.parameters())
+    torch.testing.assert_close(
+        torch.autograd.grad(gate.sum(), inputs), torch.autograd.grad(expected.sum(), inputs),
+        atol=1e-6, rtol=0,
+    )

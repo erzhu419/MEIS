@@ -18,13 +18,48 @@ def _bounded_surprise(value: Tensor, prediction: Tensor) -> Tensor:
     dtype = torch.promote_types(value.dtype, torch.float32)
     v, pred = value.to(dtype), prediction.to(dtype)
     # The scale cancels from the ratio, including the epsilon term.
-    scale = torch.maximum(v.abs(), pred.abs()).amax(dim=-1, keepdim=True).clamp_min(1).detach()
+    scale = torch.maximum(v.detach().abs(), pred.detach().abs()).amax(-1, keepdim=True).clamp_min_(1)
     v, pred = v / scale, pred / scale
     residual = torch.linalg.vector_norm(v - pred, dim=-1, keepdim=True)
     size = torch.linalg.vector_norm(v, dim=-1, keepdim=True) + torch.linalg.vector_norm(
         pred, dim=-1, keepdim=True
     )
     return (2 * residual / (size + eps / scale)).clamp(0, 2).to(value.dtype)
+
+
+@torch.jit.script
+def _features(value: Tensor, prediction: Tensor, ctx: Tensor, seen: Tensor) -> tuple[Tensor, Tensor]:
+    surprise = _bounded_surprise(value, prediction)
+    missing = (~seen).to(ctx.dtype).unsqueeze(-1)
+    return torch.cat((ctx, surprise, missing), dim=-1), surprise
+
+
+def _thresholds(theta_0: Tensor, c: Tensor, log_tau_ratio: Tensor) -> Tensor:
+    return theta_0 + F.softplus(c) * log_tau_ratio
+
+
+@torch.jit.script
+def _admit(
+    logits: Tensor, surprise: Tensor, threshold: float, theta_0: Tensor,
+    c: Tensor, log_tau_ratio: Tensor, beta: Tensor, log_eta_s: Tensor,
+    value: Tensor, seen: Tensor, count: Tensor,
+) -> tuple[Tensor, Tensor, dict[str, Tensor], Tensor]:
+    eligibility = logits.sigmoid()
+    if threshold > 0.0:
+        eligibility = eligibility.masked_fill(eligibility < threshold, 0.0)
+    theta = _thresholds(theta_0, c, log_tau_ratio)
+    penetration = eligibility.unsqueeze(-1) * torch.sigmoid(beta.abs() * (surprise - theta))
+    gate = penetration * log_eta_s.sigmoid()
+
+    # Encourage sparse decisions and a small margin even when adjacent thresholds converge.
+    sparsity = penetration.sum() / max(penetration.numel(), 1)
+    aux_loss = 1e-4 * (sparsity + F.relu(0.05 - theta.diff()).sum())
+    new_state = {
+        "trigger.last_pred": value.detach().clone(),
+        "trigger.has_pred": torch.ones_like(seen),
+        "trigger.seen_count": count + 1,
+    }
+    return gate, logits, new_state, aux_loss
 
 
 class ScalarSurprisePen(nn.Module):
@@ -52,7 +87,7 @@ class ScalarSurprisePen(nn.Module):
         }
 
     def thresholds(self) -> Tensor:
-        return self.theta_0 + F.softplus(self.c) * self.log_tau_ratio
+        return _thresholds(self.theta_0, self.c, self.log_tau_ratio)
 
     def trigger(
         self,
@@ -69,28 +104,22 @@ class ScalarSurprisePen(nn.Module):
         else:
             prediction = torch.bmm(slow, event_k.unsqueeze(-1)).squeeze(-1)
 
-        surprise = _bounded_surprise(event_v, prediction)
-        missing = (~state["trigger.has_pred"]).to(event_ctx.dtype).unsqueeze(-1)
-        features = torch.cat((event_ctx, surprise, missing), dim=-1)
+        # Keep bmm eager for autocast backward, and preserve eligibility hooks.
+        seen = state["trigger.has_pred"]
+        replay = event_k.is_cuda and not self.training and not torch.is_grad_enabled()
+        if replay:
+            from .m1_hegel import _cuda_eval
+
+            features, surprise = _cuda_eval(_features, event_v, prediction, event_ctx, seen)
+        else:
+            features, surprise = _features(event_v, prediction, event_ctx, seen)
         raw_elig_logits = self.elig_net(features).squeeze(-1)
-        eligibility = raw_elig_logits.sigmoid()
-        if not self.training and self.hard_eval_threshold > 0:
-            eligibility = eligibility.masked_fill(eligibility < self.hard_eval_threshold, 0.0)
-
-        theta = self.thresholds()
-        penetration = eligibility.unsqueeze(-1) * torch.sigmoid(self.beta.abs() * (surprise - theta))
-        eta_s = self.log_eta_s.sigmoid()
-        gate = (penetration * eta_s).clamp(0, 1)
-
-        # Encourage sparse decisions and a small margin even when adjacent thresholds converge.
-        sparsity = penetration.sum() / max(penetration.numel(), 1)
-        aux_loss = 1e-4 * (sparsity + F.relu(0.05 - theta.diff()).sum())
-        new_state = {
-            "trigger.last_pred": event_v.detach().clone(),
-            "trigger.has_pred": torch.ones_like(state["trigger.has_pred"]),
-            "trigger.seen_count": state["trigger.seen_count"] + 1,
-        }
-        return gate, raw_elig_logits, new_state, aux_loss
+        args = (
+            raw_elig_logits, surprise, 0. if self.training else self.hard_eval_threshold,
+            self.theta_0, self.c, self.log_tau_ratio, self.beta, self.log_eta_s,
+            event_v, seen, state["trigger.seen_count"],
+        )
+        return _cuda_eval(_admit, *args) if replay else _admit(*args)
 
 
 def build(cfg: Config, **kwargs) -> nn.Module:

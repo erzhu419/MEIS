@@ -1,5 +1,4 @@
 """Typed view contracts, joint physical reads and bounded view dependencies."""
-from __future__ import annotations
 
 from typing import NamedTuple
 
@@ -24,6 +23,185 @@ class _AllocationStats(NamedTuple):
     dedup_count: Tensor
     alloc_cols: int
     feasible_cols: Tensor
+
+
+@torch.jit.script
+def _single_view(
+    cols: Tensor, bids: Tensor, available: Tensor, reads: Tensor, cap: Tensor,
+    beam: int, adapt_cost: float, training: bool, floor: float,
+) -> tuple[Tensor, Tensor, Tensor, _AllocationStats]:
+    """One view cannot attach to a purchased ID again. Price all rounds at once."""
+    batch, width = bids.shape
+    rounds = min(beam, width)
+    group = torch.arange(batch, device=cols.device)
+    n = torch.arange(1, rounds + 1, device=cols.device)
+    gain = bids[:, None] / n[:, None]
+    roi = gain / ((reads + adapt_cost).sum(-1) + 1e-8)[:, None]
+    debit = n.to(reads.dtype) * adapt_cost
+    physical = torch.zeros_like(cap, dtype=reads.dtype)
+    idx = cols.new_zeros((batch, beam))
+    mask = torch.zeros_like(idx, dtype=torch.bool)
+    fits = []
+    # A failed round exhausts a group. Future rounds only increase its debit.
+    for step in range(rounds):
+        used = physical[:, None] + reads + debit[step]
+        feasible = available & (used <= cap[:, None]).all(-1)
+        fits.append(feasible)
+        item = roi[:, step].masked_fill(~feasible, floor).argmax(1)
+        buy = feasible[group, item]
+        physical = torch.where(buy[:, None], physical + reads[group, item], physical)
+        idx[:, step] = torch.where(buy, cols[group, item], 0)
+        mask[:, step] = buy
+        available.scatter_(1, item[:, None], False)
+    feasible = torch.stack(fits, dim=1)
+    aux = bids.new_zeros(())
+    if training:
+        loss = F.softplus(-gain).masked_fill(~feasible, 0)
+        aux = (roi.masked_fill(~feasible, floor).softmax(-1) * loss).sum()
+    stats = _AllocationStats(physical.detach(), cols.new_zeros(()), width, feasible.sum(-1).amax())
+    return idx[:, None], mask[:, None], aux, stats
+
+
+def _prefix_slots(available: Tensor, rank: Tensor, width: int, shared: bool) -> Tensor:
+    """Pack possible (prefix, ID) pairs in the same tie order as dense flatten."""
+    # Each ID has at most one attachment per proposing view. The total number
+    # of prefixes is therefore bounded by the number of input proposals.
+    possible = rank[:, None] < available.sum(1, keepdim=True) if shared else available
+    # Keep even the compaction scans bounded by the group width. Offsets
+    # join the independent ID scans in ascending prefix order.
+    local = possible.long().cumsum(2)
+    sizes = local[:, :, -1:]
+    dest = (local + (sizes.cumsum(1) - sizes) - 1).clamp_min_(0)
+    item = torch.arange(possible.size(2), device=available.device)
+    source = (rank[:, None] * possible.size(2) + item).masked_fill(~possible, -1)
+    # Each kept position has one nonnegative source. Absent entries cannot
+    # overwrite it, even if they map to the same destination.
+    packed = dest.new_full((possible.size(0), width), -1)
+    return packed.scatter_reduce_(1, dest.flatten(1), source.flatten(1), "amax")
+
+
+class _Plan(NamedTuple):
+    scales: Tensor
+    order: Tensor
+    positions: Tensor
+    denominator: Tensor
+    feasible: Tensor
+
+
+@torch.jit.script
+def _joint_loss(bids: Tensor, plan: _Plan, shared: bool, floor: float) -> Tensor:
+    """Differentiate the selected ordering for all rounds in parallel."""
+    gain = bids.unsqueeze(0) / plan.scales
+    if shared:
+        # Feasible prefixes end before the inactive suffix of each ordering.
+        gain = gain.gather(2, plan.order).clamp_min(0).cumsum(2)
+    gain = gain.flatten(2).gather(2, plan.positions.expand_as(plan.feasible))
+    roi = (gain / plan.denominator).masked_fill(~plan.feasible, floor)
+    loss = F.softplus(-gain).masked_fill(~plan.feasible, 0)
+    return (roi.softmax(-1) * loss).sum()
+
+
+@torch.jit.script
+def _joint_views(
+    cols: Tensor, bids: Tensor, available: Tensor, reads: Tensor, cap: Tensor, capacity: int,
+    beam: int, adapt_cost: float, shared: bool, training: bool, floor: float,
+) -> tuple[Tensor, Tensor, _AllocationStats, _Plan | None]:
+    """Select one purchase per group per round. Only compare packed prefixes."""
+    batch, rows, union = cols.shape
+    physical = torch.zeros_like(cap, dtype=reads.dtype)
+    count = cols.new_zeros((batch, rows))
+    idx = cols.new_zeros((batch, rows, beam))
+    group = torch.arange(batch, device=cols.device)
+    rank = torch.arange(rows, device=cols.device)
+    slot = torch.arange(beam, device=cols.device)
+    positions = _prefix_slots(available, rank, rows * capacity, shared)
+    present = positions >= 0
+    positions = positions.clamp_min(0)
+    prefix, items = positions // union, positions % union
+    attachments = cols.new_zeros((batch, union))
+    if shared:
+        # Charge the conservative envelope of all eligible occurrences
+        # of an ID once. Subsequent purchases pay only for adaptation.
+        shared_cost = reads.amax(1)
+        prices = shared_cost[group[:, None], items]
+        adapters = (prefix + 1).to(reads.dtype)
+    else:
+        shared_cost = reads
+        prices = reads.flatten(1, 2)[group[:, None], positions]
+        adapters = torch.ones_like(prefix, dtype=reads.dtype)
+    debit = (adapters * adapt_cost).unsqueeze(-1)
+    charge = (prices + debit).sum(-1) + 1e-8
+    adapter_charge = debit.expand_as(prices).sum(-1) + 1e-8
+    fits, scales, orders, denominators = [], [], [], []
+    for _ in range(rows * min(capacity, beam)):
+        active = available & (count < beam).unsqueeze(-1)
+        # Diminishing marginal value as this view accumulates support.
+        scale = 1 + count.unsqueeze(-1)
+        gain = bids / scale
+        if shared:
+            # Each union slot is one (group, ID). Later attachments only
+            # pay for adaptation, even when made in a different round.
+            paid = attachments.gather(1, items) > 0
+            reads = prices.masked_fill(paid.unsqueeze(-1), 0)
+            denominator = torch.where(paid, adapter_charge, charge)
+            # At a fixed adapter count k, the top k active bids maximize
+            # summed benefit. Price every prefix, including partial fits.
+            ordered, order = gain.masked_fill(~active, -1).sort(
+                dim=1, descending=True, stable=True
+            )
+            gain = ordered.clamp_min(0).cumsum(1)
+            active = ordered >= 0
+        else:
+            reads, denominator = prices, charge
+            order = cols
+        gain = gain.flatten(1).gather(1, positions)
+        active = active.flatten(1).gather(1, positions) & present
+
+        # Count adapters before multiplying to avoid rounding a sequence
+        # of small debits differently from an equivalent joint purchase.
+        total_adapt = (count.sum(1, keepdim=True) + adapters) * adapt_cost
+        used = physical[:, None] + reads + total_adapt.unsqueeze(-1)
+        feasible = active & (used <= cap[:, None]).all(-1)
+        # Scalarize only for ranking. Every resource must fit independently.
+        roi = (gain / denominator).masked_fill(~feasible, floor)
+        fits.append(feasible)
+        if training:
+            scales.append(scale)
+            if shared:
+                orders.append(order)
+            denominators.append(denominator)
+
+        winner = roi.argmax(1)
+        k, item = prefix[group, winner], items[group, winner]
+        buy = feasible[group, winner]
+        if cols.device.type == "cpu" and not buy.any():
+            break
+        physical = torch.where(buy[:, None], physical + reads[group, winner], physical)
+        if shared:
+            attach = torch.zeros_like(count, dtype=torch.bool)
+            attach.scatter_(1, order[group, :, item], rank <= k[:, None])
+            attachments[group, item] += buy * (k + 1)
+        else:
+            attach = rank == k[:, None]
+        attach &= buy[:, None]
+        write = attach.unsqueeze(-1) & (slot == count.unsqueeze(-1))
+        idx = torch.where(write, cols[group, :, item].unsqueeze(-1), idx)
+        available[group, :, item] &= ~attach
+        count += attach
+    # The training proxy and width diagnostics do not affect the next
+    # purchase. Batch these reductions across all rounds, independently.
+    feasible = torch.stack(fits)
+    feasible_cols = feasible.sum(-1).amax()
+    plan: _Plan | None = None
+    if training:
+        plan = _Plan(torch.stack(scales), torch.stack(orders) if shared else cols,
+                     positions, torch.stack(denominators), feasible)
+    dedup_count = cols.new_zeros(())
+    if shared:
+        # Zero-cost directory moves never perform a physical read.
+        dedup_count = ((attachments - 1).clamp_min(0) * shared_cost.any(-1)).sum()
+    stats = _AllocationStats(physical.detach(), dedup_count, positions.size(1), feasible_cols)
+    return idx, slot < count.unsqueeze(-1), stats, plan
 
 
 class TypedViewContractRouter(nn.Module):
@@ -122,12 +300,17 @@ class TypedViewContractRouter(nn.Module):
     def _union_columns(ids: Tensor, bids: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
         """Map each group-local ID to its best eligible column in each row."""
         batch, rows, capacity = ids.shape
-        ordered, perm = ids.flatten(1).sort(dim=1)
+        ordered, perm = ids.masked_fill(~valid, -1).flatten(1).sort(dim=1)
         # Consecutive equal IDs get one union slot regardless of column order.
         starts = F.pad(ordered[:, 1:] != ordered[:, :-1], (1, 0))
         rank = starts.long().cumsum(1)
         slots = torch.empty_like(rank).scatter_(1, perm, rank).view_as(ids)
-        shape = (batch, rows, rows * capacity)
+        # Narrow the temporary row lookup when cheap. On accelerators keep
+        # its static upper bound to avoid a device-to-host scalar read.
+        union = rows * capacity
+        if rows > 1 and ids.device.type == "cpu":
+            union = int(rank[:, -1].max()) + 1
+        shape = (batch, rows, union)
         best = bids.new_full(shape, -1)
         best.scatter_reduce_(2, slots, bids.detach().masked_fill(~valid, -1), "amax")
         winner = valid & (bids == best.gather(2, slots))
@@ -140,80 +323,35 @@ class TypedViewContractRouter(nn.Module):
         self, ids: Tensor, bids: Tensor, valid: Tensor, cost: Tensor, cap: Tensor
     ) -> tuple[Tensor, Tensor, Tensor, _AllocationStats]:
         """Run independent equal-size groups in parallel, one purchase per round."""
-        batch, rows, capacity = ids.shape
+        _, rows, capacity = ids.shape
         cols, available = self._union_columns(ids, bids, valid)
         bids = bids.gather(2, cols)
         reads = cost.gather(2, cols.unsqueeze(-1).expand(*cols.shape, cost.size(-1)))
         reads = reads.masked_fill(~available.unsqueeze(-1), 0)
-        if self.share_reads:
-            # A physical ID has one cost. Take the conservative envelope if
-            # proposers disagree, excluding absent and inadmissible occurrences.
-            shared_cost = reads.amax(1)
-            attachments = ids.new_zeros(batch, cols.size(2))
-        physical = torch.zeros_like(cap, dtype=cost.dtype)
-        feasible_cols = ids.new_zeros(())
-        count = ids.new_zeros(batch, rows)
-        idx = ids.new_zeros(batch, rows, self.cfg.beam)
-        aux = bids.new_zeros(())
-        group = torch.arange(batch, device=ids.device)
-        rank = torch.arange(rows, device=ids.device)
-        slot = torch.arange(self.cfg.beam, device=ids.device)
-        adapters = (rank + 1 if self.share_reads else torch.ones_like(rank)).to(cost.dtype)
+        floor = torch.finfo(torch.promote_types(bids.dtype, cost.dtype)).min
+        replay = ids.is_cuda and not torch.is_grad_enabled()
+        if rows == 1:
+            args = (cols[:, 0], bids[:, 0], available[:, 0], reads[:, 0], cap, self.cfg.beam,
+                    self.adapt_cost, self.training, floor)
+            if replay:
+                from .m1_hegel import _cuda_eval
 
-        for _ in range(rows * min(capacity, self.cfg.beam)):
-            active = available & (count < self.cfg.beam).unsqueeze(-1)
-            # Diminishing marginal value as this view accumulates support.
-            gain = bids / (1 + count.unsqueeze(-1))
-            if self.share_reads:
-                # Each union slot is one (group, ID). Later attachments only
-                # pay for adaptation, even when made in a different round.
-                marginal = shared_cost.masked_fill(attachments[..., None] > 0, 0)
-                reads = marginal[:, None].expand_as(reads)
-                # At a fixed adapter count k, the top k active bids maximize
-                # summed benefit. Price every prefix, including partial fits.
-                ordered, order = gain.masked_fill(~active, -1).sort(
-                    dim=1, descending=True, stable=True
-                )
-                gain = ordered.clamp_min(0).cumsum(1)
-                active = ordered >= 0
+                return _cuda_eval(_single_view, *args)
+            return _single_view(*args)
 
-            # Count adapters before multiplying to avoid rounding a sequence
-            # of small debits differently from an equivalent joint purchase.
-            total_adapt = (count.sum(1, keepdim=True) + adapters) * self.adapt_cost
-            used = physical[:, None, None] + reads + total_adapt[:, :, None, None]
-            feasible = active & (used <= cap[:, None, None]).all(-1)
-            # Scalarize only for ranking. Every resource must fit independently.
-            charge = reads + (adapters * self.adapt_cost)[None, :, None, None]
-            roi = gain / (charge.sum(-1) + 1e-8)
-            roi = roi.masked_fill(~feasible, torch.finfo(roi.dtype).min).flatten(1)
-            feasible_cols = torch.maximum(feasible_cols, feasible.flatten(1).sum(1).amax())
-            if self.training:
-                # Soft expected residual loss. A finished group contributes
-                # exactly zero, including when every proposal was masked.
-                loss = F.softplus(-gain).masked_fill(~feasible, 0)
-                aux = aux + (roi.softmax(1) * loss.flatten(1)).sum()
+        # Selection is discrete. Keep trainable prices on the ordinary autograd
+        # path, otherwise only the batched proxy needs a gradient graph.
+        args = (cols, bids.detach(), available, reads, cap, capacity, self.cfg.beam,
+                self.adapt_cost, self.share_reads, self.training, floor)
+        if ids.is_cuda and not reads.requires_grad:
+            from .m1_hegel import _cuda_eval
 
-            winner = roi.argmax(1)
-            k, item = winner // cols.size(2), winner % cols.size(2)
-            buy = feasible[group, k, item]
-            physical = torch.where(buy[:, None], physical + reads[group, k, item], physical)
-            if self.share_reads:
-                attach = torch.zeros_like(count, dtype=torch.bool)
-                attach.scatter_(1, order[group, :, item], rank <= k[:, None])
-                attachments[group, item] += buy * (k + 1)
-            else:
-                attach = rank == k[:, None]
-            attach &= buy[:, None]
-            write = attach.unsqueeze(-1) & (slot == count.unsqueeze(-1))
-            idx = torch.where(write, cols[group, :, item].unsqueeze(-1), idx)
-            available[group, :, item] &= ~attach
-            count += attach
-        dedup_count = ids.new_zeros(())
-        if self.share_reads:
-            # Zero-cost directory moves never perform a physical read.
-            dedup_count = ((attachments - 1).clamp_min(0) * shared_cost.any(-1)).sum()
-        stats = _AllocationStats(physical.detach(), dedup_count, roi.size(1), feasible_cols)
-        return idx, slot < count.unsqueeze(-1), aux, stats
+            with torch.no_grad():
+                idx, mask, stats, plan = _cuda_eval(_joint_views, *args)
+        else:
+            idx, mask, stats, plan = _joint_views(*args)
+        aux = bids.new_zeros(()) if plan is None else _joint_loss(bids, plan, self.share_reads, floor)
+        return idx, mask, aux, stats
 
     def allocate(
         self,
@@ -225,11 +363,8 @@ class TypedViewContractRouter(nn.Module):
         remaining: Tensor,
     ) -> tuple[Tensor, Tensor, DependencyStamp, Tensor]:
         bids, valid = self._bids(slate, scores, goals, preferences)
-        idx = goals.new_zeros(goals.numel(), self.cfg.beam)
-        mask = torch.zeros_like(idx, dtype=torch.bool)
         # Retain a zero gradient for an empty slate without reducing large bids.
         aux = bids.flatten()[:0].sum()
-        _, owner, sizes = groups.unique(return_inverse=True, return_counts=True)
         # Preserve the precision of the budget when pricing low-precision reads.
         dtype = torch.promote_types(slate.resource_cost.dtype, remaining.dtype)
         cost = slate.resource_cost.to(torch.promote_types(dtype, torch.float32))
@@ -239,15 +374,26 @@ class TypedViewContractRouter(nn.Module):
             tokens = cost[..., 1]
             cost = cost.clone()
             cost[..., 1] = torch.where(slate.kinds == Kind.LEAF, tokens.clamp_min(self.cfg.page), tokens)
-        physical = cost.new_zeros(len(sizes), cost.size(-1))
-        dedup_count = goals.new_zeros(())
-        alloc_cols = 0
-        feasible_cols = goals.new_zeros(())
-        if slate.ids.numel():
+        if groups.numel() == 1 and slate.ids.numel():
+            # Isolated revisions need neither group sorting nor scatter-back.
+            idx, mask, loss, stats = self._greedy(
+                slate.ids[None], bids[None], valid[None], cost[None], remaining
+            )
+            idx, mask, aux = idx[0], mask[0], aux + loss
+            physical, dedup_count, alloc_cols, feasible_cols = stats
+        else:
+            idx = goals.new_zeros(goals.numel(), self.cfg.beam)
+            mask = torch.zeros_like(idx, dtype=torch.bool)
+            _, owner, sizes = groups.unique(return_inverse=True, return_counts=True)
+            physical = cost.new_zeros(len(sizes), cost.size(-1))
+            dedup_count = goals.new_zeros(())
+            alloc_cols = 0
+            feasible_cols = goals.new_zeros(())
             # Pack by cardinality to bound union storage by each group's slate.
             packed = owner.argsort(stable=True)
             starts = sizes.cumsum(0) - sizes
-            for size in sizes.unique().tolist():
+            cardinalities = sizes.unique().tolist() if slate.ids.numel() else ()
+            for size in cardinalities:
                 same_size = sizes == size
                 offsets = starts[same_size, None] + torch.arange(size, device=groups.device)
                 rows = packed[offsets]
@@ -263,10 +409,11 @@ class TypedViewContractRouter(nn.Module):
         # One physical vector per sorted group ID, excluding adapter charges.
         # Independent groups run in parallel, so report peak reduction widths.
         self.last_unique_phys_cost = physical
-        self.last_shared_dedup_count = int(dedup_count)
         self.last_alloc_cols = alloc_cols
-        self.last_feasible_cols = int(feasible_cols)
         stamps = self._stamps(slate.provenance, idx, mask, goals, groups)
+        self.last_shared_dedup_count, self.last_feasible_cols = torch.stack(
+            (dedup_count, feasible_cols)
+        ).tolist()
         return idx, mask, stamps, aux / max(1, goals.numel())
 
     def _stamps(

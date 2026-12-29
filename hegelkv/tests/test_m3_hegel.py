@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from hegelkv.interface import build_plugin
-from hegelkv.modules.m3_hegel import ROLE, FourStageCUSUMTrigger, build
+from hegelkv.modules.m3_hegel import ROLE, FourStageCUSUMTrigger, _decision_relevance, build
 from hegelkv.testing import assert_plugin_contract, make_tiny_config
 
 
@@ -240,3 +240,34 @@ def test_scan_gradients_through_probes_memory_and_all_trainable_heads():
         assert tensor.grad is not None
         assert torch.isfinite(tensor.grad).all() and tensor.grad.abs().sum() > 0
     assert final["memory.slow"].requires_grad
+
+
+def test_batched_probe_ranking_matches_separate_topk_values_and_gradients():
+    torch.manual_seed(137)
+    key, residual = (torch.randn(3, 8, requires_grad=True) for _ in range(2))
+    slow = torch.randn(3, 8, 8, requires_grad=True)
+    with torch.no_grad():
+        slow[0].zero_()
+    probes = torch.randn(3, 4, 8, requires_grad=True)
+    inputs = key, residual, slow, probes
+    actual = _decision_relevance(*inputs, alpha=0.7)
+
+    # Replay the two original rankings, including a tie for the old winner.
+    shift = 0.7 * (probes * key[:, None]).sum(-1, keepdim=True) * residual[:, None]
+    norms = shift.norm(dim=-1)
+    impact = 0.5 * (norms.amax(1) + norms.mean(1))
+    before = probes @ slow.transpose(1, 2)
+    after = before + shift
+    old, winners = before.topk(2)
+    new, rivals = after.topk(2)
+    incumbent = winners[..., 0]
+    rival = torch.where(rivals[..., 0] == incumbent, new[..., 1], new[..., 0])
+    gap = old[..., 0] - old[..., 1]
+    new_gap = after.gather(-1, incumbent.unsqueeze(-1)).squeeze(-1) - rival
+    impact = impact + ((new_gap - gap).abs() / (1 + gap)).amax(1)
+    expected = impact / (1 + impact)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(expected.sum(), inputs),
+        atol=1e-6, rtol=0,
+    )

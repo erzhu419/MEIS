@@ -12,6 +12,145 @@ from hegelkv.interface import Config
 ROLE = "trigger"
 
 
+def _decision_relevance(
+    k: Tensor, residual: Tensor, slow: Tensor, probes: Tensor, alpha: float
+) -> Tensor:
+    # Apply the rank-one delta directly to the addresses, without forming
+    # a trial memory matrix or looking at any future question.
+    overlap = (probes * k.unsqueeze(1)).sum(-1, keepdim=True)
+    if alpha != 1.0:
+        overlap = alpha * overlap
+    shift = overlap * residual.unsqueeze(1)
+    norms = torch.linalg.vector_norm(shift, dim=-1)
+    impact = 0.5 * (norms.amax(dim=1) + norms.mean(dim=1))
+
+    # The hook has no answer head. Use read coordinates as rival scores
+    # and track the old winner even when a reversal preserves the gap size.
+    if k.size(-1) >= 2:
+        before = torch.bmm(probes, slow.transpose(1, 2))
+        after = before + shift
+        scores, winners = torch.stack((before, after)).topk(2, dim=-1)
+        old, new = scores.unbind()
+        incumbent, winner = winners.select(-1, 0).unbind()
+        best, second = new.unbind(-1)
+        rival = torch.where(winner == incumbent, second, best)
+        # Under autocast the original scores can be lower precision than shift.
+        first, runner_up = old.to(before.dtype).unbind(-1)
+        old_gap = first - runner_up
+        new_gap = after.gather(-1, incumbent.unsqueeze(-1)).squeeze(-1) - rival
+        sensitivity = (new_gap - old_gap).abs() / (1.0 + old_gap)
+        impact = impact + sensitivity.amax(dim=1)
+    return impact / (1.0 + impact)
+
+
+def _score(head: tuple[Tensor, Tensor], features: Tensor) -> Tensor:
+    weight, bias = head
+    return F.linear(features.to(weight.dtype), weight, bias).squeeze(-1).to(features.dtype)
+
+
+def _trigger_step(
+    event_k: Tensor, event_v: Tensor, event_ctx: Tensor, probes: Tensor, memory: Tensor | None,
+    noise: Tensor, local: Tensor, gram: Tensor, cusum: Tensor, seen: Tensor,
+    elig_head: tuple[Tensor, Tensor], fast_head: tuple[Tensor, Tensor],
+    direct_head: tuple[Tensor, Tensor], gain_head: tuple[Tensor, Tensor],
+    c_w: Tensor, alpha: float, lambda_g: float, kappa: float, h_thr: float, temperature: float,
+    disable_cusum: bool, disable_decision_rel: bool, disable_value_gate: bool,
+    shells: int, training: bool, advance_slow: bool,
+) -> tuple[Tensor, Tensor, dict[str, Tensor], Tensor]:
+    ctx = event_ctx.to(noise.dtype)
+    k = F.normalize(event_k.to(noise.dtype), dim=-1, eps=1e-6)
+    v = event_v.to(noise.dtype)
+    if memory is None:
+        # Broadcast an empty map across rows. Its read has a well-defined
+        # zero key derivative even when both impact and gain are ablated.
+        slow = k.new_zeros((1, k.size(1), k.size(1)))
+    else:
+        slow = memory.to(noise.dtype)
+    if slow.size(0) != k.size(0):
+        slow = slow.expand(k.size(0), -1, -1)
+    raw = _score(elig_head, ctx)
+    elig = raw.sigmoid() if training else (raw >= 0).to(raw.dtype)
+
+    # 1. The preceding local value challenges the slow prediction. No
+    # local history means no discount. Repeated evidence retains a floor.
+    core = torch.bmm(slow, k.unsqueeze(-1)).squeeze(-1)
+    residual = v - core
+    r_core = torch.linalg.vector_norm(residual, dim=-1)
+    r_local = torch.linalg.vector_norm(v - local, dim=-1)
+    r_local = torch.where(seen, r_local, r_core)
+    explain_ratio = (r_local / (r_core + 1e-6)).clamp_max(1.0)
+    local_weight = 0.5 + 0.5 * explain_ratio
+
+    # 2. Both denominators come from the prefix. Bound the contribution
+    # of one shock to Page's statistic before updating the noise model.
+    z = local_weight * (r_core / noise.clamp_min(1e-6)).clamp_max(3.0)
+    k2 = k.square()
+
+    # 3. Counterfactual impact on the prefix probe bank.
+    if disable_decision_rel or probes.size(1) == 0:
+        decision_rel = torch.zeros_like(z)
+    else:
+        decision_rel = _decision_relevance(k, residual, slow, probes.to(noise.dtype), alpha)
+
+    # 4. Only the ambiguous path pays the persistence and value tests.
+    if disable_cusum:
+        s = torch.zeros_like(z)
+        persistence = torch.ones_like(z)
+    else:
+        s = F.relu(cusum + z - kappa)
+        persistence = torch.sigmoid((s - h_thr) / temperature)
+    if disable_value_gate:
+        value = torch.ones_like(z)
+    else:
+        support = (k2 * (gram / (gram + lambda_g))).sum(-1).clamp(0.0, 1.0)
+        stats = torch.stack((r_core, r_local, z, support, decision_rel, s), dim=-1)
+        gain = _score(gain_head, torch.cat((stats, ctx), dim=-1))
+        value = torch.sigmoid((gain - c_w) / temperature)
+    p_persist = persistence * value
+    direct_features = torch.cat((ctx, decision_rel.unsqueeze(-1)), dim=-1)
+    p_direct = _score(direct_head, direct_features).sigmoid()
+    g_slow = elig * (p_direct + (1.0 - p_direct) * p_persist)
+    fast_features = torch.cat((z.unsqueeze(-1), r_local.unsqueeze(-1), ctx), dim=-1)
+    g_fast = elig * _score(fast_head, fast_features).sigmoid()
+    if shells == 2:
+        gate = torch.stack((g_fast, g_slow), dim=-1)
+    else:
+        gate = torch.cat((g_fast.unsqueeze(-1), g_slow.unsqueeze(-1).expand(-1, shells - 1)), dim=1)
+    gate = gate.clamp(0.0, 1.0)
+
+    # A majority slow admission commits just this row. Keep the soft
+    # gate differentiable, and make rejected inference events exact no-ops.
+    next_noise = torch.lerp(noise, r_core, 0.1)
+    next_s = torch.where(g_slow >= 0.5, 0.0, s)
+    next_gram = gram + k2
+    if training:
+        next_local = event_v.clone()
+        next_seen = torch.ones_like(seen)
+    else:
+        active = raw >= 0
+        next_local = torch.where(active.unsqueeze(-1), event_v, local)
+        next_noise = torch.where(active, next_noise, noise)
+        next_s = torch.where(active, next_s, cusum)
+        next_gram = torch.where(active.unsqueeze(-1), next_gram, gram)
+        next_seen = seen | active
+    next_state = {
+        "trigger.local_pred": next_local,
+        "trigger.noise_ema": next_noise,
+        "trigger.cusum_s": next_s,
+        "trigger.key_gram_diag": next_gram,
+        "trigger.has_pred": next_seen,
+    }
+    if advance_slow:
+        delta = (alpha * g_slow.unsqueeze(-1) * residual).unsqueeze(-1) * k.unsqueeze(1)
+        next_state["memory.slow"] = slow + delta
+    return gate, raw, next_state, gate.new_zeros(())
+
+
+# Script only the tensor recurrence. PyTorch 2.8 can specialize scripted
+# bmm backward to the first autocast dtype, so AMP uses the same code eagerly.
+_scripted_step = torch.jit.script(_trigger_step)
+
+
 class FourStageCUSUMTrigger(nn.Module):
     """Each active row is one scope. Only the executor owns actual memory writes."""
 
@@ -73,38 +212,6 @@ class FourStageCUSUMTrigger(nn.Module):
             "trigger.has_pred": torch.zeros(batch_size, device=device, dtype=torch.bool),
         }
 
-    def _decision_relevance(
-        self, k: Tensor, residual: Tensor, slow: Tensor, probes: Tensor
-    ) -> Tensor:
-        if self.disable_decision_rel or probes.size(1) == 0:
-            return k.new_zeros(k.size(0))
-
-        # Apply the rank-one delta directly to the addresses, without forming
-        # a trial memory matrix or looking at any future question.
-        overlap = (probes * k[:, None, :]).sum(-1, keepdim=True)
-        shift = self.alpha * overlap * residual[:, None, :]
-        norms = shift.norm(dim=-1)
-        impact = 0.5 * (norms.amax(dim=1) + norms.mean(dim=1))
-
-        # The hook has no answer head. Use read coordinates as rival scores
-        # and track the old winner even when a reversal preserves the gap size.
-        if k.size(-1) >= 2:
-            before = probes @ slow.transpose(1, 2)
-            after = before + shift
-            old, winners = before.topk(2, dim=-1)
-            new, rivals = after.topk(2, dim=-1)
-            incumbent = winners[..., 0]
-            rival = torch.where(rivals[..., 0] == incumbent, new[..., 1], new[..., 0])
-            old_gap = old[..., 0] - old[..., 1]
-            new_gap = after.gather(-1, incumbent.unsqueeze(-1)).squeeze(-1) - rival
-            sensitivity = (new_gap - old_gap).abs() / (1.0 + old_gap)
-            impact = impact + sensitivity.amax(dim=1)
-        return impact / (1.0 + impact)
-
-    @staticmethod
-    def _score(head: nn.Linear, features: Tensor) -> Tensor:
-        return head(features.to(head.weight.dtype)).squeeze(-1).to(features.dtype)
-
     def trigger(
         self,
         event_k: Tensor,
@@ -126,80 +233,22 @@ class FourStageCUSUMTrigger(nn.Module):
         *,
         advance_slow: bool,
     ) -> tuple[Tensor, Tensor, dict[str, Tensor], Tensor]:
-        noise = state["trigger.noise_ema"]
-        ctx = event_ctx.to(noise.dtype)
-        k = F.normalize(event_k.to(noise.dtype), dim=-1, eps=1e-6)
-        v = event_v.to(noise.dtype)
-        slow = state.get("memory.slow")
-        if slow is None:
-            # Broadcast an empty map across rows. Its read has a well-defined
-            # zero key derivative even when both impact and gain are ablated.
-            slow = k.new_zeros(1, self.cfg.state_dim, self.cfg.state_dim)
-        else:
-            slow = slow.to(noise.dtype)
-        raw = self._score(self.elig_net, ctx)
-        elig = raw.sigmoid() if self.training else (raw >= 0).to(raw.dtype)
+        args = (
+            event_k, event_v, event_ctx, probes, state.get("memory.slow"),
+            state["trigger.noise_ema"], state["trigger.local_pred"],
+            state["trigger.key_gram_diag"], state["trigger.cusum_s"], state["trigger.has_pred"],
+            (self.elig_net.weight, self.elig_net.bias), (self.fast_net.weight, self.fast_net.bias),
+            (self.direct_net.weight, self.direct_net.bias), (self.gain_net.weight, self.gain_net.bias),
+            self.c_w, self.alpha, self.lambda_g, self.kappa, self.h_thr, self.temperature,
+            self.disable_cusum, self.disable_decision_rel, self.disable_value_gate,
+            self.cfg.shells, self.training, advance_slow,
+        )
+        if event_k.is_cuda and not self.training and not torch.is_grad_enabled():
+            from .m1_hegel import _cuda_eval
 
-        # 1. The preceding local value challenges the slow prediction. No
-        # local history means no discount. Repeated evidence retains a floor.
-        core = (slow @ k.unsqueeze(-1)).squeeze(-1)
-        residual = v - core
-        r_core = residual.norm(dim=-1)
-        r_local = (v - state["trigger.local_pred"]).norm(dim=-1)
-        r_local = torch.where(state["trigger.has_pred"], r_local, r_core)
-        explain_ratio = (r_local / (r_core + 1e-6)).clamp_max(1.0)
-        local_weight = 0.5 + 0.5 * explain_ratio
-
-        # 2. Both denominators come from the prefix. Bound the contribution
-        # of one shock to Page's statistic before updating the noise model.
-        z = local_weight * (r_core / noise.clamp_min(1e-6)).clamp_max(3.0)
-        gram = state["trigger.key_gram_diag"]
-        k2 = k.square()
-        support = (k2 * (gram / (gram + self.lambda_g))).sum(-1).clamp(0.0, 1.0)
-
-        # 3. Counterfactual impact on the prefix probe bank.
-        decision_rel = self._decision_relevance(k, residual, slow, probes.to(noise.dtype))
-
-        # 4. Only the ambiguous path pays the persistence and value tests.
-        if self.disable_cusum:
-            s = torch.zeros_like(z)
-            persistence = torch.ones_like(z)
-        else:
-            s = F.relu(state["trigger.cusum_s"] + z - self.kappa)
-            persistence = torch.sigmoid((s - self.h_thr) / self.temperature)
-        if self.disable_value_gate:
-            value = torch.ones_like(z)
-        else:
-            stats = torch.stack((r_core, r_local, z, support, decision_rel, s), dim=-1)
-            gain = self._score(self.gain_net, torch.cat((stats, ctx), dim=-1))
-            value = torch.sigmoid((gain - self.c_w) / self.temperature)
-        p_persist = persistence * value
-        direct_features = torch.cat((ctx, decision_rel[:, None]), dim=-1)
-        p_direct = self._score(self.direct_net, direct_features).sigmoid()
-        g_slow = elig * (p_direct + (1.0 - p_direct) * p_persist)
-        fast_features = torch.cat((z[:, None], r_local[:, None], ctx), dim=-1)
-        g_fast = elig * self._score(self.fast_net, fast_features).sigmoid()
-        gate = torch.cat((g_fast[:, None], g_slow[:, None].expand(-1, self.cfg.shells - 1)), dim=1)
-        gate = gate.clamp(0.0, 1.0)
-
-        # A majority slow admission commits just this row. Keep the soft
-        # gate differentiable, and make rejected inference events exact no-ops.
-        next_state = {
-            "trigger.local_pred": event_v.clone(),
-            "trigger.noise_ema": torch.lerp(noise, r_core, 0.1),
-            "trigger.cusum_s": torch.where(g_slow >= 0.5, 0.0, s),
-            "trigger.key_gram_diag": gram + k2,
-            "trigger.has_pred": torch.ones_like(state["trigger.has_pred"]),
-        }
-        if not self.training:
-            active = raw >= 0
-            for name, updated in next_state.items():
-                mask = active if updated.ndim == 1 else active[:, None]
-                next_state[name] = torch.where(mask, updated, state[name])
-        if advance_slow:
-            delta = (self.alpha * g_slow[:, None] * residual).unsqueeze(-1) * k[:, None, :]
-            next_state["memory.slow"] = slow + delta
-        return gate, raw, next_state, gate.new_zeros(())
+            return _cuda_eval(_trigger_step, *args)
+        step = _trigger_step if torch.is_autocast_enabled(event_k.device.type) else _scripted_step
+        return step(*args)
 
     def ordered_event_scan(
         self,
