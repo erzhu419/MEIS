@@ -1,7 +1,7 @@
 # MEIS v3 (`meis-v3-hegel-kv`) — Master Final Scoreboard (5-Seed Confirmed)
 
 - **Wave-2.5 completed**: **100 / 100** (96 main + 4 R6-v1 Qwen)
-- **Wave-3.5 + Wave-4 completed**: **135 / 137** (native SHA `183ed79`, R6-v3 SHA `ebfd2ef`)
+- **Wave-3.5 + Wave-4 completed**: **137 / 137** (native SHA `183ed79`, R6-v3 SHA `ebfd2ef`)
 - **Frozen boundaries**: `remapkv/`, `hegelkv/interface.py`, `hegelkv/__init__.py` = 0 diff
 - **Precision**: Native arms pinned `--amp fp16` + FP32 `_Trigger` across ALL 4 GPU nodes; `R6-v2`/`R6-v3` pinned `--amp bf16` on `jtl110gpu2` (`transformers 4.57.6`).
 - **Stats**: `mean ± sample SD` (exact per-arm `n` shown in every table).
@@ -32,7 +32,7 @@
 | `m5_hegel_fullinval` | 3 | 67.80±1.92% | 67.84±2.07% | 73.20±3.11% / 57.14±0.00% | 57.14±0.00% / 100.00±0.00% | 0.1969±0.0076 / 0.1953±0.0068 | 0.198±0.006 / 0.195±0.007 | 22±0 / 128±0 |
 | `m5_hegel_noshare` | 3 | 55.33±5.42% | 55.46±5.73% | 55.43±7.19% / 55.51±2.84% | 57.14±0.00% / 97.14±4.96% | 0.2162±0.0164 / 0.2188±0.0170 | 0.217±0.018 / 0.219±0.017 | 22±0 / 128±0 |
 | `m5_vanilla` | 3 | 23.21±12.59% | 13.50±16.76% | 4.02±2.41% / 32.48±54.43% | 34.04±57.13% / 65.10±56.43% | 0.0005±0.0007 / 0.0000±0.0000 | 0.014±0.018 / 0.000±0.000 | 21±1 / 128±0 |
-| `m6_unified` | 1 | 51.99% | 56.42% | 59.29% / 50.67% | 50.67% / 100.00% | 0.1707 / 0.2218 | 0.352 / 0.324 | 24 / 128 |
+| `m6_unified` | 3 | 47.30±9.99% | 47.27±11.13% | 46.99±13.89% / 47.82±6.13% | 47.86±6.06% / 99.91±0.16% | 0.1512±0.0767 / 0.1541±0.0868 | 0.322±0.059 / 0.307±0.116 | 24±0 / 128±0 |
 
 ## 3. Stage `P5_base` — Frozen Test `R5 packed` (No Sketch, Paired 7-Pref HV)
 
