@@ -27,7 +27,8 @@ class TelemetryAccumulator:
         # Transfer scalar counters together, keeping them in int64 all the way
         # to the host (byte counts in particular can exceed float precision).
         totals, peaks = telemetry.totals, telemetry.peaks
-        counts = {k: v for k, v in telemetry.extra.items() if k.startswith("trunc_")}
+        counts = {k: v.long() for k, v in telemetry.extra.items()
+                  if k.startswith("trunc_") or k in ("leaf_attachments", "distinct_group_pages", "fetched_pages")}
         counters = torch.stack([*totals.values(), *peaks.values(), *counts.values()]).tolist()
         batch = dict(zip(totals, counters))
         for key, count in batch.items():
@@ -40,7 +41,8 @@ class TelemetryAccumulator:
         weight = batch["queries"]
         # Per-query read diagnostics are reduced with labels by the evaluator.
         extras = {k: v for k, v in telemetry.extra.items()
-                  if k not in counts and k not in ("type_private", "record_page", "paid_pages")}
+                  if k not in counts and k not in ("type_private", "record_page", "paid_pages", "first_edge",
+                                                   "effective_write_rate_1e4")}
         if weight and extras:
             values = torch.stack([v.detach().mean(dtype=torch.float64) for v in extras.values()])
             for key, value in zip(extras, values.tolist()):
@@ -50,6 +52,9 @@ class TelemetryAccumulator:
     @property
     def extra(self) -> dict[str, float]:
         averages = {key: total / self._extra_weights[key] for key, total in self._extra_sums.items()}
+        # Write opportunities vary per sequence independently of query count.
+        averages["effective_write_rate_1e4"] = _ratio(
+            self.totals.get("effective_writes_1e4", 0), self.totals["eligible"])
         return {**averages, **self._extra_counts}
 
 
@@ -72,6 +77,7 @@ def compute_summary_metrics(
         "early_stop_rate": _ratio(t["stops"], queries),
         "write_rate": _ratio(t["writes"], t["eligible"]),
         "blanket_touched_frac": _ratio(t["inspected"], t["revision_population"]),
+        "blanket_nodes_per_rev": _ratio(t["inspected"], t["revision_population"]),
         "hop_rate": _ratio(t["hops"], queries),
         "trunc_rate": _ratio(t["truncations"], queries),
         "depth_mean": _ratio(depth_sum, terminals),

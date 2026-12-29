@@ -42,6 +42,55 @@ def _entity(x):
     return (x >= syntax.ENTITY) & (x < syntax.REL)
 
 
+def _address_bits(name, relation, valid):
+    """Hash public fields only. Bit 255 is reserved for invalid addresses."""
+    valid = valid & _entity(name) & (relation >= syntax.REL) & (relation < syntax.VALUE)
+    e, r = name - syntax.ENTITY, relation - syntax.REL
+    bits = torch.stack(((17 * e + r) % 128, 128 + (e + 31 * r) % 127), -1)
+    return bits.masked_fill(~valid[..., None], 255)
+
+
+def _address_sketch(tokens, complete, visible, start, end, *, flat):
+    """OR redacted, page-local headers over each visible node's physical span."""
+    n, pages = len(tokens), complete.size(1)
+    public = tokens.masked_fill(tokens >= syntax.NIBBLE, -1).unflatten(1, (pages, -1))
+    outer, opener, name, relation = F.pad(public, (3, 0), value=-1).unfold(-1, 4, 1).unbind(-1)
+    # R1 and R5 records use (entity, relation), including R5 exceptions.
+    # R4 leaf addresses use (root, mid, relation). Ignore unmarked bigrams.
+    header = ((opener == syntax.REC_OPEN) | (opener == syntax.EXCEP_OPEN)
+              | ((outer == syntax.REC_OPEN) & _entity(opener)))
+    bits = _address_bits(name, relation, header)
+    sketch = public.new_zeros(n, pages, 256, dtype=torch.bool)
+    sketch.scatter_(2, bits.flatten(2), True)
+    sketch[..., 255] = False
+
+    if flat:
+        return (sketch[:, None] & visible.view(n, -1, pages, 1)).flatten(0, 1)
+
+    # Native pages complete in prefix order. Positive per-bit counts over
+    # each visible span give the child OR even for root-first adaptive trees.
+    # Share the prefix across requests, clipping to each exclusive cut.
+    prefix = F.pad(sketch.cumsum(1, dtype=torch.int32), (0, 0, 1, 0))
+    row = torch.arange(n, device=tokens.device).repeat_interleave(len(complete) // n)[:, None]
+    end = torch.minimum(end.clamp_min(0), complete.sum(1, keepdim=True))
+    start = torch.minimum(start.clamp_min(0), end)
+    present = prefix[row, end] > prefix[row, start]
+    return present & visible[..., None]
+
+
+def _query_address(batch, prompt, sequence):
+    tail = prompt[:, -5:]
+    if tail.size(1) < 5:
+        # The public query can be longer than the learned attention window.
+        cut = batch.cut.flatten().clamp(0, batch.tokens.size(1))
+        pos = cut[:, None] + torch.arange(-5, 0, device=cut.device)
+        ids = batch.tokens[sequence[:, None], pos.clamp_min(0)]
+        tail = ids.masked_fill((pos < batch.archive_end[sequence, None]) | (ids >= syntax.NIBBLE), -1)
+    outer, opener, name, relation, close = tail.unbind(-1)
+    query = (opener == syntax.QUERY_OPEN) | ((outer == syntax.QUERY_OPEN) & _entity(opener))
+    return _address_bits(name, relation, query & (close == syntax.QUERY_CLOSE))
+
+
 def _revision_mask(tokens):
     """Positions at which a public revision is complete, including observations."""
     a, b, c, d = F.pad(tokens, (3, 0), value=-1).unfold(1, 4, 1).unbind(-1)
@@ -436,9 +485,13 @@ class _Trigger(nn.Module):
         return {}
 
     def trigger(self, event_k, event_v, event_ctx, state, probes):
-        values = self.project(torch.cat((event_k, event_v, event_ctx), -1))
-        raw = values[..., 0]
-        gate = raw.sigmoid()[..., None] * values[..., 1:].sigmoid()
+        # Autocast would otherwise downcast even a float input to linear.
+        # Keep small nonzero writes intact through the default FP32 scan.
+        with torch.autocast(device_type=event_k.device.type, enabled=False):
+            events = torch.cat((event_k, event_v, event_ctx), -1).float()
+            values = F.linear(events, self.project.weight.float(), self.project.bias.float())
+            raw = values[..., 0]
+            gate = raw.sigmoid()[..., None] * values[..., 1:].sigmoid()
         return gate, raw, {}, raw.new_zeros(())
 
 
@@ -520,7 +573,8 @@ class _Directory(nn.Module):
         b = bank.key[row, donor.clamp_min(0)].masked_fill(~live[..., None], 0)
         eps = (a.float() - b.float()).norm(dim=-1) / math.sqrt(a.size(-1))
         params = dict(anchor_a=a, anchor_b=b, err_eps=eps, lip_L=torch.ones_like(eps),
-                      scale=torch.ones_like(a), shift=torch.zeros_like(a))
+                      scale=torch.ones_like(a), shift=torch.zeros_like(a),
+                      standalone_peer=torch.ones_like(live))
         return EdgeBank(endpoints, live, live.long(), params)
 
     def revise(self, bank, edges, event_k, event_v, event_ctx, state):
@@ -567,6 +621,8 @@ class _Directory(nn.Module):
                 value = edges.params[name][row, node]
                 pad = (0, 0) * (value.ndim - 2) + (width, 0)
                 params[name] = F.pad(value, pad, value=int(name in ("scale", "lip_L")))
+            if "standalone_peer" in edges.params:
+                params["standalone_peer"] = F.pad(edges.params["standalone_peer"][row, node], (width, 0))
             params.update(err=params["err_eps"], is_edge=(kinds == Kind.EDGE) & valid)
         deps = DependencyStamp(ids[..., None], versions[..., None],
                                valid[..., None], torch.zeros_like(valid))
@@ -650,6 +706,7 @@ class _Archive:
     visible: Tensor
     leaf: Tensor
     page: Tensor
+    address_sketch: Tensor | None = None
 
 
 @dataclass
@@ -752,6 +809,7 @@ class HegelKVExecutor(nn.Module):
         views: nn.Module | None = None,
         flat_mode: bool = False,
         use_reopen: bool = False,
+        use_address_sketch: bool = False,
         allow_early_stop: bool = True,
         enable_lateral_scaffold: bool = False,
     ) -> None:
@@ -759,6 +817,7 @@ class HegelKVExecutor(nn.Module):
         self.cfg = cfg
         self.flat_mode = flat_mode
         self.use_reopen = use_reopen
+        self.use_address_sketch = use_address_sketch
         self.allow_early_stop = allow_early_stop
         d, w = cfg.state_dim, cfg.width
         self.embedding = nn.Embedding(cfg.vocab_size, w)
@@ -1054,6 +1113,7 @@ class HegelKVExecutor(nn.Module):
         events = tuple(x[:, :length] for x in events)
         eligible = event_pos >= 0
         writes = (gates != 0).any(-1) & eligible
+        effective_writes = (gates.detach().float().abs().amax(-1) > 1e-4) & eligible
         epochs = F.pad(writes.long().cumsum(1), (1, 0)).gather(1, count)
 
         # Build independently masked public banks, never pool a future sibling
@@ -1092,8 +1152,12 @@ class HegelKVExecutor(nn.Module):
         visible &= complete.any(-1, keepdim=True)
         visible &= ~leaf | ((ordinal < p) & complete.gather(1, ordinal.clamp(0, p - 1)))
         tokens = None if batch.tokens is None else batch.tokens[:, :capacity * page]
+        sketch = None
+        if self.use_address_sketch and tokens is not None and capacity:
+            sketch = _address_sketch(tokens, complete, visible, ordinal, torch.where(unit_pages, end, end // page),
+                                     flat=isinstance(self.topology, _Directory) and self.topology.flat)
         archive = _Archive(bank, complete, raw[:, :capacity * page], redacted, tokens,
-                           visible, leaf, ordinal)
+                           visible, leaf, ordinal, sketch)
         aux = aux + loss
 
         # The revision hook receives the causal post-archive evidence at this
@@ -1126,11 +1190,15 @@ class HegelKVExecutor(nn.Module):
         per_query_rev_width = min(inspected, cfg.edge_proposals) if inspected > 0 else 0
         peaks["joint_route"] = cut.new_tensor(per_query_rev_width)
         totals.update(queries=batch.valid.sum(), eligible=eligible.sum(), writes=writes.sum(),
+                      effective_writes_1e4=effective_writes.sum(),
                       token_reads=cut.clamp_max(window).sum(), edited=edited.sum(),
                       revision_population=edit.sum(), inspected=edit.sum() + inspected)
+        extra["effective_write_rate_1e4"] = totals["effective_writes_1e4"] / totals["eligible"].clamp_min(1)
         bank_bytes = _nbytes(*vars(bank).values(), archive.payload, redacted, complete, visible, leaf, ordinal)
         if tokens is not None:
             bank_bytes += _nbytes(tokens)
+        if sketch is not None:
+            bank_bytes += _nbytes(sketch)
         edge_bytes = 0 if edges is None else _nbytes(edges.endpoints, edges.live, edges.version,
                                                     *edges.params.values())
         state_bytes = _nbytes(*memory.values(), state.versions)
@@ -1148,7 +1216,8 @@ class HegelKVExecutor(nn.Module):
         return _Prefill(archive, query, prompt, state, logits.masked_fill(~eligible, 0), event_pos, changed, aux,
                         Telemetry(totals, peaks, extra))
 
-    def _candidates(self, archive, state, rows, node, path_q, visited, hops, path_err, path_gain, price):
+    def _candidates(self, archive, state, rows, node, path_q, visited, hops, path_err, path_gain, price,
+                    address=None):
         """Score packed paths once, then join sibling frontiers for global beam pruning."""
         bank = archive.bank
         frontier = torch.stack((rows, node), 1)
@@ -1257,6 +1326,12 @@ class HegelKVExecutor(nn.Module):
         slate = replace(slate, valid=valid, kinds=kinds, resource_cost=work)
         geo, tq, guard, aux = self.geometry.score(path_q, slate)
         scores = geo + slate.score_bias
+        if address is not None:
+            # Look up just the two bits for each candidate, using the host
+            # question even when the archive comes from a KV interchange.
+            match = archive.address_sketch[rows[:, None, None], target[..., None], address[rows, None]].all(-1)
+            vertical = (kinds == Kind.CHILD) | (kinds == Kind.LEAF)
+            scores = scores + (vertical & match).to(scores.dtype) * 8.0
         scores = torch.where(edge, scores + F.logsigmoid(guard.clamp(-12., 12.)), scores)
         scores = scores.masked_fill(~valid, 0)
         # Keep leaf IDs as physical page ordinals in the route trace.
@@ -1273,6 +1348,8 @@ class HegelKVExecutor(nn.Module):
             padded = t.new_full((len(active) * width, *t.shape[1:]), fill)
             return padded.index_copy(0, slots, t).view(len(active), width * t.size(1), *t.shape[2:])
 
+        # Count all scores for each request before pruning peer destinations.
+        scored_peak = torch.zeros_like(active).index_add_(0, inverse, valid.sum(dim=1)).amax()
         if width > 1 and self.cfg.top_pages > 1 and state.edges is not None:
             # A peer already being expanded cannot add a new destination.
             # Compare only against this query's bounded beam of live parents.
@@ -1285,7 +1362,7 @@ class HegelKVExecutor(nn.Module):
                        {k: pack(v) for k, v in slate.edge_params.items()}, stamp, pack(slate.score_bias))
         parent = pack(path[:, None].expand_as(ids))
         return (active, joined, pack(scores), pack(tq), parent, pack(target), pack(next_err), pack(next_gain),
-                aux, truncated, ids.numel())
+                aux, truncated, ids.numel(), scored_peak)
 
     def _pricing(self, batch):
         # Group labels are local to both the sequence and the exclusive cut.
@@ -1318,6 +1395,7 @@ class HegelKVExecutor(nn.Module):
         remapped, _ = self.memory.remap(memory, conditioned, q[requests])
         aux = q.new_zeros(())
         sequence, groups, budget, price, owners = pricing
+        address = _query_address(batch, prompt, sequence) if archive.address_sketch is not None else None
         spent = torch.zeros_like(budget)
         paid = groups.new_empty(0)
         rows = requests
@@ -1339,10 +1417,12 @@ class HegelKVExecutor(nn.Module):
         while rows.numel():
             depth += 1
             (active, slate, scores, tq, parent, targets, next_err, next_gain,
-             loss, blocked, physical) = self._candidates(
-                archive, state, rows, node, path_q, visited, hops, path_err, path_gain, price)
+             loss, blocked, physical, scored_peak) = self._candidates(
+                archive, state, rows, node, path_q, visited, hops, path_err, path_gain, price, address)
             aux = aux + loss
             valid, kinds = slate.valid, slate.kinds
+            peaks["joint_route"] = torch.maximum(
+                peaks["joint_route"], torch.maximum(scored_peak, valid.sum(dim=1).amax()))
             if cfg.top_pages > 1 and (depth > 1 or state.edges is not None):
                 # Keep the highest scoring path to each node. Stops are
                 # separate purchases and an attached leaf cannot be rebought.
@@ -1400,6 +1480,20 @@ class HegelKVExecutor(nn.Module):
                 blocked["trunc_depth_fuse"] = keep.sum()
                 keep = torch.zeros_like(keep)
             chosen = take | keep | (chosen & stop)
+            if "first_edge" in telemetry.extra:
+                # Record only hops surviving the allocator, beam and depth caps.
+                # Packed parent and target pointers are local to the ledger in
+                # both M2 and M4, even when the trace exposes stable span IDs.
+                first_edge = telemetry.extra["first_edge"]
+                hop = chosen & (kind == Kind.EDGE) & (first_edge[active, None] < 0)
+                r, j = (hop & (hop.long().cumsum(1) == 1)).nonzero(as_tuple=True)
+                pick = (r, idx[r, j])
+                request, recipient, donor = active[r], node[parent[pick]], targets[pick]
+                edges = state.edges
+                matches = edges.live[request, recipient] & (
+                    edges.endpoints[request, recipient, :, 0] == donor[:, None])
+                slot = matches.long().argmax(1)
+                first_edge[request] = (recipient * matches.size(1) + slot).masked_fill(~matches.any(1), -1)
             selected = torch.zeros_like(valid)
             selected[ar.expand_as(idx)[chosen], idx[chosen]] = True
             failed = ~selected.any(1)
@@ -1453,6 +1547,8 @@ class HegelKVExecutor(nn.Module):
             totals["node_scores"] += (valid & (kinds != Kind.EDGE)).sum() + failed.sum()
             totals["padded_scores"] += physical - valid.sum()
             totals["read_bytes"] += valid.sum() * (cfg.state_dim * slate.features.element_size())
+            if address is not None:
+                totals["read_bytes"] += 2 * physical * archive.address_sketch.element_size()
             peaks["joint_route"] = torch.maximum(peaks["joint_route"], (valid.sum(1) + failed).amax())
             peaks["executed_tile"] = peaks["executed_tile"].clamp_min(c)
             peaks["scratch_bytes"] = peaks["scratch_bytes"].clamp_min(_nbytes(scores, tq, slate.features))
@@ -1470,6 +1566,14 @@ class HegelKVExecutor(nn.Module):
             rows = active[next_row]
             node = targets[pick]
             path_q = tq[pick]
+            if self.training and "standalone_peer" in slate.edge_params:
+                # Direct donor scores bypass transport. Extend the soft
+                # training path to unchosen peer queries so transport can
+                # learn from subsequent decisions even before a peer wins.
+                peer = slate.edge_params["standalone_peer"] & feasible & (kinds == Kind.EDGE) & ~selected
+                weight = soft.detach().masked_fill(~peer, 0)
+                transported = (weight[..., None] * tq).sum(1)
+                path_q = path_q + (transported - transported.detach())[next_row].to(path_q.dtype)
             visited = torch.cat((visited[previous], node[:, None]), 1)
             hops = hops[previous] + (kinds[pick] == Kind.EDGE).long()
             path_err = next_err[pick]
@@ -1479,12 +1583,12 @@ class HegelKVExecutor(nn.Module):
         if self.use_reopen:
             old = torch.zeros_like(q).index_copy(0, requests, conditioned)
             new = torch.zeros_like(q).index_copy(0, requests, remapped)
-            corrections.extend(self._reopen(archive, pages, old, new, last_step, telemetry, pricing, spent))
+            corrections.extend(self._reopen(archive, pages, old, new, last_step, telemetry, pricing, spent, address))
         feature = self.views.adapt(remapped + evidence[requests], goals[requests], pref[requests])
         tail = None if prompt is None else prompt[requests]
         feature, copy, available, observed, record_page = self._gather(
             archive, pages[requests], feature, owners[requests], sequence[requests], telemetry,
-            tail)
+            tail, budget_groups=groups[requests] if owners is not groups else None)
         # Slot zero is shared. Mix distributions so the public vocabulary
         # cannot veto a byte. No payload means a purely public prediction.
         public = self.public(feature)
@@ -1559,7 +1663,7 @@ class HegelKVExecutor(nn.Module):
         return Trace(*(x.unflatten(0, (n, q)) for x in (ids, kind, valid, scores, chosen, cost)))
 
     @torch.no_grad()
-    def _reopen(self, archive, pages, old, new, last_step, telemetry, pricing, spent):
+    def _reopen(self, archive, pages, old, new, last_step, telemetry, pricing, spent, address=None):
         """Certify the linear page winner only. No decoder result is reused."""
         if isinstance(self.geometry, _Geometry):
             old, new = self.geometry.q_proj(old), self.geometry.q_proj(new)
@@ -1574,7 +1678,12 @@ class HegelKVExecutor(nn.Module):
             bank = archive.bank
             leaves = archive.leaf[row] & archive.visible[row]
             spans = bank.span[row, leaves]
-            keys = bank.key[row, leaves][spans[:, 0].argsort(stable=True)]
+            order = spans[:, 0].argsort(stable=True)
+            keys = bank.key[row, leaves][order]
+            priors = keys.new_zeros(len(keys))
+            if address is not None:
+                match = archive.address_sketch[row, :, address[row]].all(-1)
+                priors = match[leaves][order].to(keys.dtype) * 8.0
             if keys.size(0) != allowed.numel():
                 raise ValueError("reopening needs one fixed address per eligible page")
             group = groups[row]
@@ -1583,10 +1692,10 @@ class HegelKVExecutor(nn.Module):
             if shared and (spent[group] + price[row] > budget[row]).any():
                 # Replacing only this attachment would require a new page.
                 feasible = torch.isin(allowed, bought)
-                keys, allowed = keys[feasible], allowed[feasible]
+                keys, allowed, priors = keys[feasible], allowed[feasible], priors[feasible]
             incumbent = (allowed == pages[row, 0]).nonzero().item()
             result = certify_or_reopen(
-                keys, keys.new_zeros(len(keys)), old[row].double(), new[row].double() - old[row].double(), incumbent,
+                keys, priors, old[row].double(), new[row].double() - old[row].double(), incumbent,
                 scale=self.cfg.state_dim ** -0.5, fanout=self.cfg.fanout)
             winner = allowed[result["winner_idx"]]
             # Preserve the read budget if a lower-ranked page wins.
@@ -1650,15 +1759,23 @@ class HegelKVExecutor(nn.Module):
             2, pos, mass[:, None].expand_as(pos))
         return weights, selected[:, 0]
 
-    def _gather(self, archive, pages, feature, groups, sequence, telemetry, prompt):
+    def _gather(self, archive, pages, feature, owners, sequence, telemetry, prompt, *, budget_groups=None):
         cfg = self.cfg
         record_page = pages.new_full((len(pages),), -1)
         rows, rank = (pages >= 0).nonzero(as_tuple=True)
         if not rows.numel():
             return (feature, feature.new_zeros(len(pages), cfg.n_slots, cfg.n_classes),
                     pages.new_zeros(len(pages), 1, dtype=torch.bool), None, record_page)
-        reads = torch.stack((sequence[rows], groups[rows], pages[rows, rank]), 1)
+        reads = torch.stack((sequence[rows], owners[rows], pages[rows, rank]), 1)
         unique, attachment = torch.unique(reads, dim=0, return_inverse=True)
+        # Shared reads already use the (sequence, cut, group) namespace.
+        # In no-share mode the same group-page can be fetched by several owners.
+        distinct = len(unique)
+        if budget_groups is not None:
+            distinct = torch.unique(budget_groups[rows] * archive.complete.size(1) + pages[rows, rank]).numel()
+        telemetry.extra["leaf_attachments"] += len(rows)
+        telemetry.extra["distinct_group_pages"] += distinct
+        telemetry.extra["fetched_pages"] += len(unique)
         offsets = unique[:, 2, None] * cfg.page + torch.arange(cfg.page, device=pages.device)
         physical = (unique[:, 0, None], offsets)
         raw, redacted = archive.payload[physical], archive.redacted[physical]
@@ -1826,13 +1943,16 @@ class HegelKVExecutor(nn.Module):
         tel = host.telemetry
         telemetry = Telemetry({k: v.clone() for k, v in tel.totals.items()},
                               dict(tel.peaks), dict(tel.extra))
-        for key in ("trunc_cycle", "trunc_hops", "trunc_err", "trunc_depth_fuse"):
+        for key in ("trunc_cycle", "trunc_hops", "trunc_err", "trunc_depth_fuse",
+                    "leaf_attachments", "distinct_group_pages", "fetched_pages"):
             telemetry.extra[key] = batch.cut.new_zeros(())
         observations = return_trace and not self.training and archive.tokens is not None
         if observations:
             telemetry.extra.update(paid_pages=batch.cut.new_full((n * q, self.cfg.top_pages), -1),
                                    type_private=batch.valid.new_zeros(n * q),
                                    record_page=batch.cut.new_full((n * q,), -1))
+            if state.edges is not None and state.edges.live.size(-1):
+                telemetry.extra["first_edge"] = batch.cut.new_full((n * q,), -1)
         snapshot = _snapshot(state) if return_snapshot else None
         cold, chains = self._view_plan(batch, host.changed_ids)
         rounds, corrections = [] if return_trace else None, []
@@ -1891,6 +2011,8 @@ class HegelKVExecutor(nn.Module):
         if observations:
             for key in ("paid_pages", "type_private", "record_page"):
                 telemetry.extra[key] = telemetry.extra[key][source].unflatten(0, (n, q))
+            if "first_edge" in telemetry.extra:
+                telemetry.extra["first_edge"] = telemetry.extra["first_edge"].view(n, q)
         trace = self._trace(rounds, batch, corrections, pricing) if return_trace else None
         return ForwardResult(logits, trace, host.event_logits, host.event_pos, aux, telemetry, snapshot)
 
@@ -1904,6 +2026,40 @@ class HegelKVExecutor(nn.Module):
             _check_alignment(state, state_override)
             state = _snapshot(state_override)
         return self._read(batch, host, host.archive, state, return_trace, return_snapshot)
+
+    @torch.no_grad()
+    def compute_physical_edge_drop(self, host: PublicBatch) -> Mapping[str, Tensor] | None:
+        """Replay R3 reads with the first traversed edge removed, then with all edges off."""
+        training = self.training
+        try:
+            self.eval()
+            h = self._prefill(host)
+            edges = h.state.edges
+            if edges is None or not edges.live.size(-1):
+                return None
+
+            def read(live, trace):
+                # Change physical eligibility only. Logical permissions, fitted
+                # maps, revisions, memory and the archive stay with the host.
+                state = replace(h.state, edges=replace(edges, live=live))
+                result = self._read(host, h, h.archive, state, return_trace=trace)
+                return result.logits[:, :, 0].argmax(-1), result.telemetry.extra
+
+            before, base = read(edges.live, True)
+            first = base["first_edge"]
+            rows = (first.flatten() >= 0).nonzero().flatten()
+            index = first.flatten()[rows]
+            live = edges.live.clone()
+            degree = live.size(-1)
+            live[rows, index // degree, index % degree] = False
+            after, dropped = read(live, True)
+            all_off, _ = read(torch.zeros_like(live), False)
+            paid = base["paid_pages"].sort(-1).values
+            changed = paid.ne(dropped["paid_pages"].sort(-1).values).any(-1)
+            return dict(before=before, after=after, all_off=all_off, has_hop=first >= 0,
+                        paid_changed=changed)
+        finally:
+            self.train(training)
 
     @torch.no_grad()
     def compute_edge_single(self, host: PublicBatch) -> Mapping[str, Tensor] | None:
