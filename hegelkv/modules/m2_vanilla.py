@@ -23,21 +23,35 @@ class _TreeBank(NodeBank):
 
 def _compact(
     spans: list[Tensor], children: list[Tensor], stops: list[Tensor]
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Reverse construction order gives each live root local index zero."""
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Pack each row with the root at zero and unambiguous child pointers."""
     span = torch.cat(spans, 1)
-    live = span[..., 0] >= 0
+    start, end = span.unbind(-1)
+    live = start >= 0
     size = live.sum(1, keepdim=True)
-    rank = size - live.cumsum(1)
-    row, old = live.nonzero(as_tuple=True)
+    # Route supervision decodes these triangular span IDs. The executor also
+    # accepts local pointers, so reserve each in-range ID for its own node.
+    # Zero is safe for the root because no child can point back to the root.
+    ids = (end * (end - 1) // 2 + start).masked_fill(~live, -1)
+    rank = ids.masked_fill((ids <= 0) | (ids >= size), -1)
+    rank.masked_fill_(live & (live.cumsum(1) == size), 0)
     order = span.new_full((span.size(0), max(1, int(size.max()))), -1)
+    row, old = (rank >= 0).nonzero(as_tuple=True)
     order[row, rank[row, old]] = old
+
+    # Pair the remaining nodes and free slots in row-major order.
+    slots = torch.arange(order.size(1), device=span.device)
+    row, old = (live & (rank < 0)).nonzero(as_tuple=True)
+    _, free = ((order < 0) & (slots < size)).nonzero(as_tuple=True)
+    rank[row, old] = free
+    order[row, free] = old
     rows = torch.arange(span.size(0), device=span.device)[:, None]
+    ids = ids[rows, order].masked_fill(order < 0, -1)
     span = span[rows, order].masked_fill(order[..., None] < 0, 0)
     stop = torch.cat(stops, 1)[rows, order] & (order >= 0)
     kids = torch.cat(children, 1)[rows, order]
     kids = rank[rows[..., None], kids].masked_fill((kids < 0) | (order[..., None] < 0), -1)
-    return span, kids, stop
+    return ids, span, kids, stop
 
 
 class DynamicVertTree(nn.Module):
@@ -89,7 +103,7 @@ class DynamicVertTree(nn.Module):
 
     def _layout(
         self, pages: Tensor, complete: Tensor, signals: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Build bottom-up using (local index, start, end) at each live span's start."""
         n, p = complete.shape
         f = self.cfg.fanout
@@ -162,11 +176,8 @@ class DynamicVertTree(nn.Module):
         pages = redacted_pages.masked_fill(~complete[..., None], 0)
         keys = F.normalize(self.key_proj(pages), dim=-1, eps=1e-6)
         signals = self._signals(pages, keys, complete)
-        span, children, can_stop, aux = self._layout(pages, complete, signals)
+        ids, span, children, can_stop, aux = self._layout(pages, complete, signals)
         start, end = span.unbind(-1)
-        # Triangular numbering is unique for nonempty spans, independent of P
-        # and unaffected by compaction in this or any other row.
-        ids = (end * (end - 1) // 2 + start).masked_fill(end == start, -1)
 
         # Pool the actual leaves, so a shallow summary and a singleton have
         # their respective page weights. Radii are RMS distances to the means.
@@ -203,6 +214,10 @@ class DynamicVertTree(nn.Module):
         row, node = frontier.unbind(1)
         target = bank.children[row, node]
         kinds = torch.full_like(target, Kind.CHILD)
+        # A singleton tree has no parent from which to buy its only page.
+        singleton = (node == 0) & (bank.ids[row, node] >= 0) & (target < 0).all(-1)
+        target[:, 0] = torch.where(singleton, node, target[:, 0])
+        kinds[:, 0].masked_fill_(singleton, Kind.LEAF)
         if self.allow_stop:
             stop = node.masked_fill(~bank.can_stop[row, node], -1)
             target = torch.cat((target, stop[:, None]), 1)
@@ -218,11 +233,16 @@ class DynamicVertTree(nn.Module):
         split = bank.split[row, node, None]
         preference = torch.where(kinds == Kind.STOP, 1 - split, split)
         bias = (preference + (1 + preference) * match).masked_fill(~valid, 0)
-        cost = valid.to(q.dtype)[..., None].expand(-1, -1, 2)
+        leaf = (bank.children[row[:, None], target] < 0).all(-1)
+        terminal = valid & (leaf | (kinds == Kind.STOP))
+        cost = terminal[..., None] * q.new_tensor([1.0, float(self.cfg.page)])
         stamp = DependencyStamp(
             ids=ids[..., None], versions=valid.long()[..., None], valid=valid[..., None],
             overflow=torch.zeros_like(valid),
         )
+        # A singleton has no child pointers for stable-ID resolution. Route
+        # directly to its local slot and preserve its span ID in the stamp.
+        ids = torch.where(kinds == Kind.LEAF, target, ids)
         return Slate(ids, kinds, valid, features, cost, {}, stamp, bias)
 
     def revise(
