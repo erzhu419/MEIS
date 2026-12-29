@@ -449,10 +449,14 @@ class _Directory(nn.Module):
         super().__init__()
         self.cfg, self.flat = cfg, flat
         self.lateral = lateral and not flat and cfg.degree > 0
+        if self.lateral:
+            self.edge_bias = nn.Parameter(torch.tensor(-0.75))
         self.key = nn.Linear(cfg.state_dim, cfg.state_dim, bias=False)
         self.stop = nn.Linear(cfg.state_dim, 1) if stops and not flat else None
         if self.stop is not None:
-            nn.init.constant_(self.stop.bias, -1.0)
+            # A pooled summary is naturally closer than its children in
+            # distance geometry. Give descent room before learning to stop.
+            nn.init.constant_(self.stop.bias, -3.0 if self.lateral else -1.0)
 
     def index(self, redacted_pages, complete):
         cfg = self.cfg
@@ -558,7 +562,7 @@ class _Directory(nn.Module):
             versions = torch.cat((versions, edges.version[row, node]), 1)
             kinds = F.pad(kinds, (0, degree), value=int(Kind.EDGE))
             feat = torch.cat((feat, source), 1)
-            bias = F.pad(bias, (0, degree))
+            bias = torch.cat((bias, self.edge_bias.to(bias).expand_as(donor)), 1)
             for name in ("anchor_a", "anchor_b", "err_eps", "lip_L", "scale", "shift"):
                 value = edges.params[name][row, node]
                 pad = (0, 0) * (value.ndim - 2) + (width, 0)
@@ -797,7 +801,17 @@ class HegelKVExecutor(nn.Module):
         with torch.no_grad():
             eye = torch.eye(d)
             self.local_out.weight.add_(torch.cat((eye, eye), 1))
-            if topology is None and geometry is None:
+            if getattr(self.topology, "lateral", False):
+                # Start redacted pages and local context in a common basis.
+                # These are initial values only, not shared parameters.
+                self.address.weight.copy_(self.context.weight)
+                if isinstance(self.topology, _Directory):
+                    self.topology.key.weight.copy_(eye)
+                else:
+                    self.events.weight[:d].copy_(self.address.weight)
+                if geometry is None:
+                    self.geometry.q_proj.weight.copy_(eye)
+            elif topology is None and geometry is None:
                 self.topology.key.weight.copy_(self.geometry.q_proj.weight)
             if views is None:
                 self.views.conditioner.weight[:, :d].add_(eye)
@@ -1102,6 +1116,10 @@ class HegelKVExecutor(nn.Module):
         peaks = {k: cut.new_zeros(()) for k in REQUIRED_PEAK_KEYS}
         extra = {k: value.detach().float().mean() for k, value in diag.items()
                  if isinstance(value, Tensor) and value.numel()}
+        if edges is not None and "postings_overflow" in edges.params:
+            # This is a property of the index, independent of edit count.
+            # The metrics accumulator weights batch means by valid queries.
+            extra["postings_overflow"] = edges.params["postings_overflow"].sum() / batch.valid.sum().clamp_min(1)
         extra["gate_mean"] = (gates.detach().float() * eligible[..., None]).sum() / (
             eligible.sum().clamp_min(1) * gates.size(-1))
         inspected = int(diag.get("inspected_nodes", 0))
@@ -1186,9 +1204,13 @@ class HegelKVExecutor(nn.Module):
         first = insert[:, None] & (torch.arange(ids.size(1), device=ids.device) == 0)
         target = torch.where(first | (kinds == Kind.STOP), node[:, None], target)
         kinds = torch.where(first, int(Kind.LEAF), kinds)
+        # An edge landing on a leaf must offer the same key scale as descent.
+        leaf_key = bank.key[rows, node, None]
+        if hasattr(self.topology, "key_scale"):
+            leaf_key = leaf_key * self.topology.key_scale
         slate = replace(slate, ids=torch.where(first, node[:, None], ids),
                         valid=(slate.valid & (~at_leaf[:, None] | continuation)) | first,
-                        features=torch.where(first[..., None], bank.key[rows, node, None], slate.features),
+                        features=torch.where(first[..., None], leaf_key, slate.features),
                         score_bias=slate.score_bias.masked_fill(first, 0))
         valid = slate.valid & (target >= 0) & (target < bank.ids.size(1))
         target = target.clamp(0, bank.ids.size(1) - 1)
@@ -1251,6 +1273,12 @@ class HegelKVExecutor(nn.Module):
             padded = t.new_full((len(active) * width, *t.shape[1:]), fill)
             return padded.index_copy(0, slots, t).view(len(active), width * t.size(1), *t.shape[2:])
 
+        if width > 1 and self.cfg.top_pages > 1 and state.edges is not None:
+            # A peer already being expanded cannot add a new destination.
+            # Compare only against this query's bounded beam of live parents.
+            frontier = pack(node[:, None].masked_fill(~valid.any(1, keepdim=True), -1), -1)
+            redundant = (target[..., None] == frontier[inverse, None]).any(-1)
+            valid = valid & ~(edge & redundant)
         dep = slate.provenance
         stamp = DependencyStamp(pack(dep.ids, -1), pack(dep.versions), pack(dep.valid), pack(dep.overflow))
         joined = Slate(pack(stable, -1), pack(kinds), pack(valid), pack(slate.features), pack(cost),
@@ -1315,18 +1343,18 @@ class HegelKVExecutor(nn.Module):
                 archive, state, rows, node, path_q, visited, hops, path_err, path_gain, price)
             aux = aux + loss
             valid, kinds = slate.valid, slate.kinds
-            if cfg.top_pages > 1 and depth > 1:
-                # Several parents can reach the same physical leaf. Keep
-                # its highest scoring path before allocation, and never use
-                # another slot for a page already attached to this query.
+            if cfg.top_pages > 1 and (depth > 1 or state.edges is not None):
+                # Keep the highest scoring path to each node. Stops are
+                # separate purchases and an attached leaf cannot be rebought.
                 leaf = valid & (kinds == Kind.LEAF)
                 attached = (slate.ids[..., None] == pages[active, None]).any(-1)
                 rank = scores.argsort(dim=1, descending=True, stable=True)
-                offers = slate.ids.masked_fill(~leaf, -1).gather(1, rank)
+                route = valid & (kinds != Kind.STOP)
+                offers = targets.masked_fill(~route, -1).gather(1, rank)
                 ordered, order = offers.sort(dim=1, stable=True)
                 repeat = F.pad(ordered[:, 1:] == ordered[:, :-1], (1, 0))
                 duplicate = torch.zeros_like(leaf).scatter_(1, rank.gather(1, order), repeat)
-                valid = valid & ~(leaf & (attached | duplicate))
+                valid = valid & ~((leaf & attached) | (route & duplicate))
                 slate = replace(slate, valid=valid)
             last_step[active] = depth
             remaining = budget[active] - spent[groups[active]]

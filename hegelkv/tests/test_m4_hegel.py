@@ -41,6 +41,16 @@ def test_fixed_curvature():
         build(cfg, fixed_curvature=0)
 
 
+@pytest.mark.parametrize("dim", [8, 32, 64])
+def test_bridge_controls_start_with_matched_distance_scale(dim):
+    cfg = make_tiny_config(state_dim=dim)
+    curved = build(cfg)
+    flat = build(cfg, euclidean_bridge=True)
+    assert 0.9 < curved.c.item() * dim < 1.1
+    assert F.softplus(curved.raw_temp).item() == pytest.approx(2 * math.sqrt(dim), rel=1e-3)
+    assert torch.equal(curved.raw_temp, flat.raw_temp)
+
+
 @pytest.mark.parametrize("c", [0.05, 1.0, 3.0])
 def test_frame_roundtrip(c):
     rng = torch.Generator().manual_seed(11)

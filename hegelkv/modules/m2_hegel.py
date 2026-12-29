@@ -66,6 +66,10 @@ def _push(x: Tensor, u: Tensor, v: Tensor) -> Tensor:
 
 
 class HegelWormholeTree(nn.Module):
+    # The ledger uses the same public coordinates for queries, page keys
+    # and edit keys. Keep that initialization for the edges-off control.
+    lateral = True
+
     def __init__(
         self,
         cfg: Config,
@@ -87,6 +91,7 @@ class HegelWormholeTree(nn.Module):
         self.allow_stop = allow_stop
         self.err_budget = err_budget
         d, r = cfg.state_dim, cfg.roles
+        self.key_scale = d**0.5
         h = self.slot_dim = max(4, d // r)
         self.rank = min(4, d)
         self.boundary = nn.Sequential(nn.Linear(2 * d + 1, d), nn.SiLU(), nn.Linear(d, 1))
@@ -95,6 +100,7 @@ class HegelWormholeTree(nn.Module):
         self.split_bias = nn.Parameter(torch.tensor(0.65))
         self.residual = nn.Linear(d, d, bias=False)
         self.stop_guard = nn.Linear(2 * d + 2, 1)
+        nn.init.constant_(self.stop_guard.bias, -2.0)
         self.role_proj = nn.Linear(d, r * h)
         self.sinkhorn_scorer = nn.Linear(h, h, bias=False)
         self.relation = nn.Sequential(nn.Linear(2 * d + h, d), nn.SiLU())
@@ -102,6 +108,7 @@ class HegelWormholeTree(nn.Module):
         self.output_gauge = nn.Linear(d, (2 * self.rank + 1) * d)
         self.scope_guard = nn.Linear(d, 1)
         self.error_head = nn.Linear(d, 1)
+        self.edge_bias = nn.Parameter(torch.tensor(-0.75))
 
         # Fixed hyperplanes keep lookup deterministic across interventions.
         sketch_dim = h + r * (r - 1) // 2
@@ -274,8 +281,10 @@ class HegelWormholeTree(nn.Module):
         # a proposal. Smaller buckets leave room for neighboring hashes.
         own = rank - offsets.gather(1, code)
         peers = (offsets[:, 1:] - offsets[:, :-1]).gather(1, code) - 1
-        overflow = (peers - k).clamp_min(0).masked_fill(~bank.postable, 0)
-        first = torch.minimum((own - k // 2).clamp_min(0), overflow)
+        # Count a crowded bucket once, at its first posting. Its excess
+        # width still limits how far each recipient can slide the window.
+        overflow = (bank.postable & (own == 0) & (peers > k)).long()
+        first = torch.minimum((own - k // 2).clamp_min(0), (peers - k).clamp_min(0))
         slot = first[..., None] + slots
         slot = slot + (slot >= own[..., None]).long()
         donor = lookup(postings, code, slot).masked_fill(~bank.postable[..., None], -1)
@@ -310,13 +319,18 @@ class HegelWormholeTree(nn.Module):
         candidates, revision, overflow = self._candidates(bank, sketch)
         safe = candidates.clamp_min(0)
         distance = (sketch[rows, safe] - sketch[:, :, None]).square().mean(-1)
-        # Select on the invariant sketch alone. Even ties between identical
-        # pages cannot depend on the reduction order of the slot matcher.
+        # Even ties between identical pages cannot depend on the reduction
+        # order of the slot matcher.
         scores = (-distance).masked_fill(candidates < 0, -torch.inf)
-        # Prefer peers at the same scale on ties with pooled ancestors.
-        length = bank.span[..., 1] - bank.span[..., 0]
+        # A pooled ancestor often resembles its own children, yet going
+        # back to it after descent would immediately trip the cycle guard.
+        # Prefer peers at discovery without changing the selected map scores.
+        lo, hi = bank.span.unbind(-1)
+        length = hi - lo
         cross_scale = length[rows, safe] != length[:, :, None]
+        ancestor = (lo[rows, safe] <= lo[..., None]) & (hi[rows, safe] >= hi[..., None])
         priority = scores.float() - cross_scale * torch.finfo(torch.float32).eps
+        priority = priority - 0.75 * ancestor
         top = priority.topk(degree, -1).indices
         score = scores.gather(2, top)
         donor = candidates.gather(2, top)
@@ -339,9 +353,16 @@ class HegelWormholeTree(nn.Module):
         left, right, bias = factors.split((d * self.rank, d * self.rank, d), dim=-1)
         left = left.unflatten(-1, (d, self.rank)) / d**0.5
         right = right.unflatten(-1, (d, self.rank)) / d**0.5
-        # Conservative spectral bound for I + left @ right.T. Keep the
-        # error ledger at least FP32 even under mixed precision.
+        # Keep the error ledger at least FP32 even under mixed precision.
         guard_dtype = torch.promote_types(left.dtype, torch.float32)
+
+        # Bound the residual itself before certifying the returned map.
+        # With ||U||_F, ||V||_F <= 1/2 its gain is at most 1 + 1/4.
+        def bounded(factor: Tensor) -> Tensor:
+            norm = factor.to(guard_dtype).norm(dim=(-2, -1), keepdim=True)
+            return factor / (2 * norm).clamp_min(1).to(factor.dtype)
+
+        left, right = bounded(left), bounded(right)
         lip = (1 + left.to(guard_dtype).norm(dim=(-2, -1))
                * right.to(guard_dtype).norm(dim=(-2, -1)))
         eps = F.softplus(self.error_head(relation).squeeze(-1).to(guard_dtype) - 2)
@@ -362,7 +383,7 @@ class HegelWormholeTree(nn.Module):
             anchor_a=a, anchor_b=b, map_version=live.long(), src_version=torch.zeros_like(donor),
             delta_cache=torch.zeros_like(a), last_source=a, accum_err=torch.zeros_like(eps),
             revoked=torch.zeros_like(live), source_slot=torch.full_like(donor, -1),
-            # Charge each recipient's excess matching postings only once.
+            # Store each bucket marker in a single degree slot.
             postings_overflow=F.pad(overflow[..., None], (0, degree - 1)),
         )
         return self._shuffle(EdgeBank(endpoints, live, live.long(), params)), aux, revision
@@ -519,7 +540,7 @@ class HegelWormholeTree(nn.Module):
             ids[:, f:end] = donor.masked_fill(~alive, -1)
             kinds[:, f:end] = torch.where(alive, Kind.EDGE, Kind.PAD)
             valid[:, f:end] = alive & ~truncated
-            edge_score = p["score"][row, node].masked_fill(~alive, 0)
+            edge_score = (p["score"][row, node] + self.edge_bias).masked_fill(~alive, 0)
             edge_id[:, f:end] = here[:, None] * degree + torch.arange(degree, device=q.device)
             src[:, f:end] = p["src_version"][row, node]
             mapping[:, f:end] = p["map_version"][row, node]
@@ -555,7 +576,10 @@ class HegelWormholeTree(nn.Module):
         is_edge = kinds == Kind.EDGE
         target = ids.clamp_min(0)
         keys = bank.key[row[:, None], target].masked_fill((ids < 0)[..., None], 0)
-        features = torch.cat((keys[:, :f], reference, summary[:, None, :][:, :stop]), 1)
+        # Unit directions are useful for lookup. The geometry compares
+        # them to layer-normalized donor features with norm about sqrt(d).
+        vertical = keys[:, :f] * self.key_scale
+        features = torch.cat((vertical, reference, summary[:, None, :][:, :stop]), 1)
         similarity = (F.normalize(q, dim=-1, eps=_NORM_FLOOR)[:, None] * keys).sum(-1)
         bias = similarity.clone()
         bias[:, f:end] = similarity[:, f:end] + edge_score
@@ -630,12 +654,11 @@ class HegelWormholeTree(nn.Module):
         changed = bank.ids.new_full((n, self.cfg.max_deps), -1)
         zero = event_v.new_zeros(())
         diag = dict(inspected_nodes=zero.long(), lip_truncated=zero.long(),
-                    postings_overflow=zero.long(), trunc_local_amp=zero.long(), trunc_rev_err=zero.long(),
+                    trunc_local_amp=zero.long(), trunc_rev_err=zero.long(),
                     edges_revised=zero.long(), edges_revoked=zero.long(),
                     delta_transport_norm=zero, crossed_interaction_norm=zero)
         if edges is None or self.edges_off:
             return edges, changed, diag
-        diag["postings_overflow"] = edges.params["postings_overflow"].sum()
         if not self.cfg.max_hops:
             return edges, changed, diag
 
@@ -674,10 +697,13 @@ class HegelWormholeTree(nn.Module):
         via = torch.full_like(bank.ids, -1)
         interactions = []
 
-        # A direct override at B breaks the assumption that B's local term
-        # stayed fixed. Reopen its incoming maps, but still process B -> E.
+        # A public update at B can differ continuously from its prediction.
+        # Only a contradiction withdraws A -> B. Still process B -> E below.
         current = p["anchor_b"][b, i] + cache[b, i]
-        conflict = negative[b, None] | (current != event_v[b, None]).any(-1)
+        incoming = event_v[b, None]
+        defined = (current.norm(dim=-1) > _NORM_FLOOR) & (incoming.norm(dim=-1) > _NORM_FLOOR)
+        opposite = F.cosine_similarity(current, incoming, dim=-1, eps=_NORM_FLOOR) < -0.5
+        conflict = negative[b, None] | (defined & opposite)
         if epoch is not None:
             conflict &= epoch[b, None] > p["src_version"][b, i]
         revoke[b, i] = eligible[b, i] & conflict
