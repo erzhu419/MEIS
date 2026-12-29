@@ -4,6 +4,9 @@ The readers below receive no Targets, metadata, future prompts or route hints.
 They deliberately implement the record grammar independently of the sampler.
 """
 from dataclasses import fields
+from pathlib import Path
+import runpy
+import subprocess
 
 import pytest
 import torch
@@ -392,3 +395,300 @@ def test_deterministic_and_no_shared_storage(regime):
     for key, value in vars(first.public).items():
         if isinstance(value, torch.Tensor):
             assert torch.equal(value, getattr(second.public, key))
+
+
+def _wave25_ops():
+    # The read-only attachment can live in the main checkout of a linked worktree.
+    root = Path(__file__).resolve().parents[2]
+    ops = Path("workflow/01_v3_hegel_kv/attachments_turn2/MEIS_v3_Wave25_ops.py")
+    if not (root / ops).is_file() and (root / ".git").is_file():
+        common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"],
+                                         cwd=root, text=True).strip()
+        root = (root / common).parent
+    return runpy.run_path(str(root / ops)) if (root / ops).is_file() else None
+
+
+def _compact_observations(t):
+    """Read a crossed episode in order, saving the current state at each prompt."""
+    def decode(values):
+        return [v - bench.VALUE - 30 for v in values]
+
+    first = next(i for i, v in enumerate(t) if v in (bench.LIVE_REF, bench.COPY_SNAP))
+    mb, b, a, me, e, donor = t[first:first + 6]
+    assert donor == b and me in (bench.LIVE_REF, bench.COPY_SNAP)
+    records = {r[0]: r[1:] for r in _records(t[:first])}
+    (f,) = [k for k, v in records.items() if v[0] == a]
+    (d,) = records.keys() - {a, f}
+    assert records[a][4] == bench.CALIBRATE
+    x, steps = decode(records[a][:4]), decode(records[a][5:])
+    assert max(map(abs, x)) <= 2 and sorted(steps) == [1, 3, 5, 7]
+    controls = [decode(records[k][-4:]) for k in (d, f)]
+    edges, witnesses = {}, {}
+    for i in range(0, first, 16):
+        page = t[i:i + 16]
+        if page[0] == bench.BIND_OPEN:
+            assert page[-1] == bench.BIND_CLOSE
+            edges[tuple(page[1:3])] = decode(page[3:15])
+        elif page[0] == bench.CALIBRATE:
+            for j in (1, 7):
+                witnesses[tuple(page[j:j + 2])] = decode(page[j + 2:j + 6])
+
+    links = [(a, b), (b, e), (e, f), (f, a)]
+    source, residual = x.copy(), edges[a, b][:4]
+    states, prompts = {}, []
+    for i in range(first + 6, len(t)):
+        if t[i] == bench.LOCAL:
+            assert t[i + 1] == b
+            residual[t[i + 2] - bench.REL] = t[i + 3] - bench.VALUE - 30
+        elif t[i] == bench.BIND_OPEN:
+            assert t[i + 2] == a
+            source[t[i + 3] - bench.REL] = t[i + 4] - bench.VALUE - 30
+        elif t[i] == bench.QUERY_OPEN:
+            world = 2 * (source != x) + (residual != edges[a, b][:4])
+            state = source + residual
+            assert states.setdefault(world, state) == state
+            prompts.append((world, (b, e, d, f).index(t[i + 1]), t[i + 2] - bench.REL))
+    assert list(states) == [0, 1, 2, 3]
+    assert sorted((w, k) for w, k, _ in prompts) == [
+        (w, k) for w in range(4) for k in range(2 if w % 2 else 4)]
+    return (x, steps, [edges[k] for k in links], [witnesses[k] for k in links],
+            (mb, me), controls, list(states.values()), prompts)
+
+
+def test_compact_r3_identifiable_from_tokens_in_all_four_worlds():
+    batch = bench.sample_batch("r3", variant="compact", split="ood", batch_pairs=256,
+                               seq_len=512, cfg=Config(page=16), seed=101)
+    observations = map(_compact_observations, batch.public.tokens.tolist())
+    x, d, records, witness, modes, controls, states, prompts = map(torch.tensor, zip(*observations))
+    residual, y0, y1 = records.chunk(3, -1)
+    assert y0.abs().max() <= 15 and y1.abs().max() <= 29
+    # Independent exact fit also exercises standalone checkouts without attachments.
+    diff = y1 - y0
+    scale = diff.sign() * (2 - diff.abs() % 2)
+    matches = diff[..., None] == scale[..., None] * d[:, None, None, :]
+    assert (matches.sum(-1) == 1).all() and (matches.sum(-2) == 1).all()
+    matrix = (matches * scale[..., None]).float()
+    bias = (y0 - 7 * scale).float()
+    assert bias.abs().max() <= 1 and residual.abs().max() <= 1
+    valid = (bias - 7 * matrix.sum(-1) == witness).all(-1)
+    assert valid[:, :2].all() and not valid[:, 2:].any()
+    ops = _wave25_ops()
+    if ops:
+        fit, offset, _ = ops["fit_compact"](d.repeat_interleave(records.size(1), 0), y0.flatten(0, 1),
+                                           y1.flatten(0, 1))
+        torch.testing.assert_close(fit.round(), matrix.flatten(0, 1))
+        torch.testing.assert_close(offset.round(), bias.flatten(0, 1))
+        matrix, bias = fit.reshape_as(matrix), offset.reshape_as(bias)
+
+    def apply(link, vector):
+        return (matrix[:, link] @ vector.float().unsqueeze(-1)).squeeze(-1) + bias[:, link]
+
+    b0 = apply(0, x) + residual[:, 0]
+    e0 = apply(1, b0) + residual[:, 1]
+    live_b, live_e = (modes == bench.LIVE_REF).unbind(-1)
+    worlds = []
+    for state in states.unbind(1):
+        source, local = state.chunk(2, -1)
+        if ops:
+            b, e = ops["revise_chain"](x.float(), source.float(), b0, e0, matrix[:, 0],
+                                       matrix[:, 1], local - residual[:, 0], live_b, live_e)
+        else:
+            b = apply(0, torch.where(live_b[:, None], source, x)) + local
+            e = apply(1, torch.where(live_e[:, None], b, b0)) + residual[:, 1]
+        worlds.append(torch.stack((b, e, *controls.unbind(1)), dim=1))
+    world, name, role = prompts.unbind(-1)
+    values = torch.stack(worlds, dim=1)[torch.arange(len(x))[:, None], world, name, role]
+    assert values.shape == (512, 12)
+    assert torch.equal(values.round().long() + 30, batch.targets.answers[..., 0])
+
+
+@pytest.mark.parametrize("regime,variant,width", [("r3", "compact", 4), ("r5", "packed", 3)])
+def test_public_evidence_and_target_isolation(regime, variant, width):
+    batch = bench.sample_batch(regime, variant=variant, batch_pairs=4, seq_len=256,
+                               cfg=Config(), seed=51)
+    p, t = batch.public, batch.targets
+    p.check_shapes()
+    scalar = p.goal_id != 0 if regime == "r5" else torch.ones_like(p.valid)
+    assert torch.equal(t.is_public, scalar)
+    assert torch.equal(t.slot_mask.sum(-1), torch.where(scalar, 1, 4))
+    assert (t.gold_pages[scalar] == -1).all() and (t.gold_pages[~scalar] >= 0).all()
+    spans, required = t.meta["role_spans"], t.meta["role_required"]
+    assert spans.shape == t.accept_spans.shape == (*p.cut.shape, width, 2)
+    assert required.shape == (*p.cut.shape, width) and required.dtype == torch.bool
+    assert (spans[~required] == -1).all() and required.any(-1).all()
+    start, end = spans.unbind(-1)
+    assert ((start[required] >= 0) & (end[required] > start[required])).all()
+    assert (end <= p.archive_end[:, None, None]).all()
+    assert (p.archive_end[:, None] <= p.cut).all()
+    accepted = t.accept_spans[scalar]
+    present = accepted[..., 0] >= 0
+    assert present[:, 0].all() and torch.equal(present.sum(-1), required[scalar].sum(-1))
+    assert torch.equal(accepted[present], spans[scalar][required[scalar]])
+    assert (accepted[~present] == -1).all()
+
+    assert type(p) is PublicBatch and p.frozen is None
+    assert set(vars(p)) == {f.name for f in fields(PublicBatch)}
+    assert set(vars(p)).isdisjoint(set(vars(t)) | set(t.meta))
+    public_storage = {v.untyped_storage().data_ptr() for v in vars(p).values() if torch.is_tensor(v)}
+    for value in (*vars(t).values(), *t.meta.values()):
+        if torch.is_tensor(value):
+            assert value.untyped_storage().data_ptr() not in public_storage
+
+
+@pytest.mark.parametrize("regime", bench.REGIMES)
+def test_dev_scene_namespace(regime):
+    args = dict(batch_pairs=7, seq_len=256, cfg=Config(), seed=101)
+    dev = bench.sample_batch(regime, split="dev", **args)
+    ids = set(dev.targets.meta["scene_ids"].tolist())
+    assert len(ids) == 7
+    for split in ("train", "test", "ood"):
+        other = bench.sample_batch(regime, split=split, **args)
+        assert ids.isdisjoint(other.targets.meta["scene_ids"].tolist())
+    if regime == "r5":
+        assert len(dev.public.preference[:, 0].unique(dim=0)) == 7
+
+
+def test_compact_combinations_partition_by_physical_rank_across_seeds():
+    combos = {}
+    for seed, split in enumerate(("train", "dev", "test", "ood")):
+        batch = bench.sample_batch("r3", variant="compact", split=split, seed=seed,
+                                   batch_pairs=256, seq_len=256, cfg=Config())
+        meta = batch.targets.meta
+        ranks = meta["branch_pos"][:, :5].argsort().argsort()
+        assert torch.equal(ranks[:, 1:3], meta["pos"])
+        combos[split] = set(meta["ood_combos"])
+        for perm, scale, rank in combos[split]:
+            bucket = rank + sum((i + 1) * (p + 2 * s) for i, (p, s) in enumerate(zip(perm, scale)))
+            assert (bucket % 5 == 0) == (split != "train")
+    evaluation = combos["test"] | combos["ood"]
+    assert combos["train"].isdisjoint(combos["dev"] | evaluation)
+    assert combos["dev"].isdisjoint(evaluation)
+
+
+@pytest.mark.parametrize("phase,names,q", [
+    ("direct", {"A", "D", "F"}, 6),
+    ("one_hop", {"B", "D", "F"}, 8),
+    ("crossed", {"B", "E", "D", "F"}, 12),
+])
+def test_compact_curriculum_causality_and_roles(phase, names, q):
+    args = dict(batch_pairs=12, seq_len=257, cfg=Config(n_slots=1, n_classes=61), seed=13)
+    batch = bench.sample_batch("r3", variant="compact", curriculum_phase=phase, **args)
+    p, t = batch.public, batch.targets
+    p.check_shapes()
+    assert p.cut.shape == (24, q) and t.answers.shape == (24, q, 1)
+    assert (p.cut.diff(dim=1) > 0).all() and (p.tokens.gather(1, p.cut - 1) == bench.QUERY_CLOSE).all()
+    assert torch.isfinite(t.answers).all() and 0 <= t.answers.min() <= t.answers.max() < 61
+    assert t.meta["crossed_sl"].shape == (24, q, 2)
+    assert t.meta["live_vs_copy"].shape == p.cut.shape
+    assert t.meta["edge_live"].shape == (24, 2)
+    assert t.meta["branch_pos"].shape == (24, 6)
+    if phase == "crossed":
+        default = bench.sample_batch("r3", variant="compact", **args)
+        assert torch.equal(default.public.tokens, p.tokens)
+        assert torch.equal(default.targets.answers, t.answers)
+        assert len(t.meta["edge_live"].unique(dim=0)) == 4
+    masks = torch.tensor([[1, 1, 0, 1], [1, 1, 1, 1], [0, 0, 0, 1],
+                          [0, 0, 0, 1], [1, 0, 0, 0]], dtype=torch.bool)
+    assert torch.equal(t.meta["role_required"], masks[t.slice_id])
+    lo, hi = t.meta["role_spans"][t.meta["role_required"]].unbind(-1)
+    assert (lo % 16 == 0).all() and (hi == lo + 16).all()
+    for i, tokens in enumerate(p.tokens):
+        fork = int(t.meta["fork_pos"][i])
+        assert torch.equal(tokens[:fork], p.tokens[i ^ 1, :fork])
+        assert torch.equal(t.answers[i, p.cut[i] <= fork], t.answers[i ^ 1, p.cut[i] <= fork])
+        assert {t.meta["slice_names"][sid] for sid in t.slice_id[i].tolist()} == names
+        a, b, e = t.meta["branch_ids"][i, :3].tolist()
+        for role in range(3):
+            needed = t.meta["role_required"][i, :, role]
+            assert (t.meta["role_spans"][i, needed, role, 0] == t.meta["branch_pos"][i, role]).all()
+        for sid in t.slice_id[i].unique().tolist():
+            mask = t.slice_id[i] == sid
+            values = t.answers[i, mask, 0].tolist()
+            worlds = t.meta["crossed_sl"][i, mask].tolist()
+            if sid in (2, 3):
+                assert values[0] == values[1]
+                assert (t.meta["role_spans"][i, mask, 3, 0] == t.meta["branch_pos"][i, sid + 1]).all()
+            elif sid == 4:
+                assert worlds == [[0, 0], [0, 1]]
+                (edit,) = (tokens == bench.LOCAL).nonzero().flatten().tolist()
+                assert p.cut[i, mask][0] <= edit < p.cut[i, mask][1]
+                assert values[0] != values[1] == int(tokens[edit + 3]) - bench.VALUE
+            else:
+                (witness,) = t.meta["role_spans"][i, mask, 3, 0].unique().tolist()
+                assert tokens[witness:witness + 3].tolist() == [bench.CALIBRATE, a, b]
+                assert tokens[witness + 7:witness + 9].tolist() == [b, e]
+                assert worlds == [[0, 0], [0, 1], [1, 0], [1, 1]]
+                v00, v01, v10, v11 = values
+                assert v11 - v10 == v01 - v00
+                assert (v01 != v00) == (sid == 0 or bool(t.meta["edge_live"][i, 1]))
+                assert (t.meta["live_vs_copy"][i, mask] == (v10 != v00)).all()
+                pos = int(t.meta["branch_pos"][i, -1])
+                assert p.cut[i, mask][1] <= pos < p.cut[i, mask][2]
+                assert tokens[pos] == bench.BIND_OPEN and t.event_labels[i, pos + 5] == 1
+
+
+@pytest.mark.parametrize("vocab", [256, 512])
+def test_packed_r5_three_pages_override_and_warm_edits(vocab):
+    cfg = Config(vocab_size=vocab, page=16, top_pages=2)
+    batch = bench.sample_batch("r5", variant="packed", batch_pairs=8, seq_len=256, cfg=cfg, seed=7)
+    p, t = batch.public, batch.targets
+    assert (p.goal_id == torch.tensor([0, 1, 2] * 2)).all()
+    assert (p.budget == torch.tensor([2, 32])).all() and (p.group_id == 0).all()
+    assert set(t.slice_id[:, 0].tolist()) == set(range(4))
+    pages = t.meta["r5_page_roles"]
+    assert pages.shape == (16, 3) and (pages.sort(-1).values.diff(dim=-1) > 0).all()
+    required = torch.tensor([[1, 0, 0], [0, 1, 0], [0, 1, 1]], dtype=torch.bool)[p.goal_id]
+    assert torch.equal(t.meta["role_required"], required)
+    spans = torch.stack((16 * pages, 16 * (pages + 1)), dim=-1)
+    assert torch.equal(t.meta["role_spans"], spans[:, None].masked_fill(~required[..., None], -1))
+    assert torch.equal(t.gold_pages[:, ::3], pages[:, :1].expand(-1, 2))
+
+    for i, tokens in enumerate(p.tokens):
+        sid = int(t.slice_id[i, 0])
+        cold, warm = p.cut[i, ::3].tolist()
+        key = tokens[cold - 3:cold - 1].tolist()
+        assert key == tokens[warm - 3:warm - 1].tolist()
+        archive = tokens[:p.archive_end[i]].view(-1, 16)
+        detail, base, override = archive[pages[i]].tolist()
+        assert detail[:4] == [bench.REC_OPEN, *key, bench.DETAIL]
+        assert base[:8] == [bench.REC_OPEN, *key, bench.BASE, base[4],
+                            bench.SHARED, base[6], bench.REC_CLOSE]
+        assert override[:5] == [bench.EXCEP_OPEN, *key, override[3], bench.EXCEP_CLOSE]
+        assert (override[3] == bench.REVOKED) == (sid == 2)
+        assert ((archive[:, 1] == key[0]) & (archive[:, 2] != key[1])).any()
+        start, end = t.accept_spans[i, 0, 0].tolist()
+        assert start == 16 * pages[i, 0] + 4 and (end - 1) // 16 == pages[i, 0]
+        assert _decode(tokens[start:end].tolist()) == t.answers[i, 0].tolist() == t.answers[i, 3].tolist()
+
+        facts = {bench.BASE: base[4] - bench.VALUE, bench.SHARED: base[6] - bench.VALUE}
+        delta = 0 if override[3] == bench.REVOKED else override[3] - bench.VALUE
+        edit = tokens[cold:warm - 4].tolist()
+        active = bench.MOD_A in edit
+        assert active == bool(i % 2)
+        for j in (0, 3):
+            if j and active:
+                pos = edit.index(bench.MOD_A) + 1
+                assert edit[pos + 1:pos + 3] == key
+                if sid == 1:
+                    assert edit[pos] == bench.BIND_OPEN
+                    facts[edit[pos + 3]] = edit[pos + 4] - bench.VALUE
+                else:
+                    assert edit[pos] == bench.EXCEP_OPEN
+                    value = edit[pos + 3]
+                    assert (value == bench.REVOKED) == (sid == 3)
+                    delta = 0 if value == bench.REVOKED else value - bench.VALUE
+            total = sum(facts.values())
+            assert t.answers[i, j + 1, 0] == total % 64
+            assert t.answers[i, j + 2, 0] == 32 * bool(delta) + (total + delta) % 32
+        assert (t.answers[i, 1, 0] != t.answers[i, 4, 0]) == (active and sid == 1)
+        assert (t.answers[i, 2, 0] != t.answers[i, 5, 0]) == active
+
+
+@pytest.mark.parametrize("regime,variant,phase", [
+    ("r1", "compact", None), ("r3", "packed", None), ("r5", "compact", None),
+    ("r3", "compact", "unknown"), ("r5", "packed", "direct"),
+])
+def test_reject_invalid_variant_or_phase(regime, variant, phase):
+    with pytest.raises(ValueError, match="variant|curriculum_phase"):
+        bench.sample_batch(regime, variant=variant, curriculum_phase=phase,
+                           batch_pairs=1, seq_len=256, cfg=Config(), seed=1)

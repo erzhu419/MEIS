@@ -8,6 +8,7 @@ All random draws are local to a scene, on the host, independent of torch RNG.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import blake2s
 from random import Random
 from typing import Any
 
@@ -39,6 +40,7 @@ BYTE = 256      # 256 direct byte tokens at the default vocabulary size
 
 _PREFERENCES = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.), (1/3, 1/3, 1/3))
 _HELD_OUT = ((.6, .3, .1), (.1, .6, .3), (.3, .1, .6))
+_MISSING = (-1, -1)
 
 
 @dataclass(frozen=True)
@@ -47,8 +49,8 @@ class Targets:
     answers: Tensor        # [N,Q,A], -100 outside slot_mask
     slot_mask: Tensor      # [N,Q,A]
     is_public: Tensor      # [N,Q]
-    gold_pages: Tensor     # [N,Q], -1 when no leaf is required
-    accept_spans: Tensor   # [N,Q,M,2], half-open private evidence, -1 padding
+    gold_pages: Tensor     # [N,Q], private payload page or -1 for scalars
+    accept_spans: Tensor   # [N,Q,M,2], half-open evidence spans, -1 padding
     event_labels: Tensor   # [N,T], committed revisions only
     slice_id: Tensor       # [N,Q]
     meta: dict[str, Any]
@@ -109,8 +111,21 @@ class _Query:
     cut: int
     slice_id: int
     answer: tuple[int, ...]
-    span: tuple[int, int] = (-1, -1)
+    span: tuple[int, int] = _MISSING
     goal: int = 0
+    roles: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def is_public(self) -> bool:
+        return len(self.answer) == 1
+
+    @property
+    def accept_spans(self) -> tuple[tuple[int, int], ...]:
+        if not self.roles:
+            return (self.span,)
+        # Left-pack public evidence. Private supervision stays byte-exact.
+        spans = tuple(s for s in self.roles if s != _MISSING) if self.is_public else (self.span,)
+        return spans + (_MISSING,) * (len(self.roles) - len(spans))
 
 
 @dataclass
@@ -137,17 +152,17 @@ class _Row:
             self.events.append(end - 1)
 
     def ask(self, key: tuple[int, ...], sid: int, answer: int | tuple[int, ...],
-            span: tuple[int, int] = (-1, -1)) -> None:
+            span: tuple[int, int] = _MISSING, *, roles: tuple[tuple[int, int], ...] = ()) -> None:
         self.put(QUERY_OPEN, *key, QUERY_CLOSE)
         values = (answer,) if isinstance(answer, int) else answer
-        self.queries.append(_Query(self.pos, sid, values, span))
+        self.queries.append(_Query(self.pos, sid, values, span, roles=roles))
 
 
 @dataclass(frozen=True)
 class _Fact:
     key: tuple[int, ...]
     value: int | tuple[int, ...]
-    span: tuple[int, int] = (-1, -1)
+    span: tuple[int, int] = _MISSING
 
 
 def _fact(row: _Row, cfg: Config, rng: Random, key: tuple[int, ...], private: bool) -> _Fact:
@@ -326,15 +341,22 @@ class _Affine:
                 for i, j in enumerate(self.perm)]
 
 
-def _map(rng: Random, rank: int, ood: bool) -> _Affine:
+def _map(rng: Random, rank: int, ood: bool, dev: bool | None = None) -> _Affine:
     # Partition *combinations*, allowing every individual factor in training.
     # rank is the physical order of the recipient among the five archive blocks.
     while True:
         perm = rng.sample(range(4), 4)
         scale = rng.choices((-2, -1, 1, 2), k=4)
         bucket = rank + sum((i + 1) * (p + 2 * s) for i, (p, s) in enumerate(zip(perm, scale)))
-        if (bucket % 5 == 0) == ood:
-            return _Affine(perm, scale, rng.choices((-1, 0, 1), k=4))
+        if (bucket % 5 == 0) != ood:
+            continue
+        if dev is not None:
+            # Split the held-out bucket by tuple, independent of scene, length
+            # and seed. Native test/ood retain the full original bucket.
+            key = bytes([*perm, *(s + 2 for s in scale), rank])
+            if (blake2s(key, digest_size=1).digest()[0] < 128) != dev:
+                continue
+        return _Affine(perm, scale, rng.choices((-1, 0, 1), k=4))
 
 
 def _edge_records(rng: Random, src: int, dst: int, link: _Affine, residual: list[int],
@@ -366,11 +388,25 @@ def _edge_records(rng: Random, src: int, dst: int, link: _Affine, residual: list
     return [*tokens, BIND_CLOSE]
 
 
-def _r3(row: _Row, rng: Random, cfg: Config, ood: bool) -> list[_Row]:
+def _compact_link(src: int, dst: int, link: _Affine, residual: list[int],
+                  steps: list[int], *, contradictory: bool = False) -> tuple[list[int], list[int]]:
+    """Two outputs identify a signed permutation. Reserve a third for validation."""
+    y0 = link.apply([7] * 4, [0] * 4)
+    y1 = link.apply([7 + step for step in steps], [0] * 4)
+    y2 = link.apply([-7] * 4, [0] * 4)
+    assert max(map(abs, y1)) <= 29  # 2 * (7 + 7) + 1, excluding the residual
+    if contradictory:
+        y2[0] = -y2[0]  # nonzero for every allowed scale and offset
+    edge = [BIND_OPEN, src, dst, *_vector(residual), *_vector(y0), *_vector(y1), BIND_CLOSE]
+    return edge, [src, dst, *_vector(y2)]
+
+
+def _r3(row: _Row, rng: Random, cfg: Config, ood: bool, *, compact: bool = False,
+        dev: bool | None = None, phase: str | None = None) -> list[_Row]:
     a, b, e, d, f, c = _names(rng, 6)
     order = rng.sample([a, b, e, d, f], 5)
     ranks = [order.index(b), order.index(e)]
-    ab, be = (_map(rng, rank, ood) for rank in ranks)
+    ab, be = (_map(rng, rank, ood, dev) for rank in ranks)
     x, unrelated, fallback = (rng.choices(range(-2, 3), k=4) for _ in range(3))
     rb, re = (rng.choices((-1, 0, 1), k=4) for _ in range(2))
     # Follow one randomly requested E role back through both permutations.
@@ -379,38 +415,102 @@ def _r3(row: _Row, rng: Random, cfg: Config, ood: bool) -> list[_Row]:
     ia = ab.perm[ib]
     roles = [ib, ie, rng.randrange(4), rng.randrange(4)]
     b0 = ab.apply(x, rb)
-    # F borrows A's name and proposes another hop from E. Contradictory
-    # measurements at the same input require its independent local default.
-    witness = rng.randint(-2, 2)
-    y = rng.randint(-4, 4)
-    blocks = {
-        a: [REC_OPEN, a, *_vector(x), REC_CLOSE],
-        b: _edge_records(rng, a, b, ab, rb, x, ia),
-        e: _edge_records(rng, b, e, be, re, b0, ib),
-        d: [REC_OPEN, d, *_vector(unrelated), REC_CLOSE],
-        f: [REC_OPEN, f, a, *_vector(fallback), REC_CLOSE,
-            BIND_OPEN, e, f, REL + roles[3], *_vector([witness]), SEP, *_vector([y]),
-            *_vector([witness]), CALIBRATE, *_vector([y + rng.choice((-3, 3))]), BIND_CLOSE],
-    }
-    # Reserve all prompts and edit records first. Spend the remaining *whole*
-    # pages on gaps, leaving only sub-page jitter for tiny fixtures.
+    # Reserve the full crossed tail so all phases can use identical archives.
     tail = 6 + 12 * 4 + 3 * 4 + 6 + 2
-    spare = len(row.tokens) - sum(map(len, blocks.values())) - tail
-    pages, jitter = divmod(spare, cfg.page)
-    gaps = [0] * 6
-    for j in rng.choices(range(6), weights=[1, 4, 4, 4, 4, 4], k=pages):
-        gaps[j] += cfg.page
-    gaps[rng.randrange(6)] += jitter
-    starts = {}
-    for j, name in enumerate(order):
-        row.pos += gaps[j]
-        starts[name] = row.pos
-        row.put(*blocks[name])
-    row.pos += gaps[-1]
+    evidence = {}
+    if compact:
+        # Rank the same five branches as native. Scatter the two witness
+        # packets and two competing proposals independently of those ranks.
+        pages = (len(row.tokens) - tail) // cfg.page
+        if pages < 9:
+            raise ValueError("compact R3 needs nine archive pages and room for the crossed edits")
+        slots = rng.sample(range(pages), 9)
+        starts = dict(zip(order, sorted(i * cfg.page for i in slots[:5])))
+        witness, ef_pos, fa_pos, decoy = (i * cfg.page for i in slots[5:])
+        steps = rng.sample([1, 3, 5, 7], 4)
+
+        def put_page(start: int, tokens: list[int]) -> tuple[int, int]:
+            assert len(tokens) <= 16
+            row.pos = start
+            row.put(*tokens, *([PAD] * (16 - len(tokens))))
+            return start, start + 16
+
+        edge_b, wb = _compact_link(a, b, ab, rb, steps)
+        edge_e, we = _compact_link(b, e, be, re, steps)
+        source = put_page(starts[a], [REC_OPEN, a, *_vector(x), CALIBRATE, *_vector(steps), REC_CLOSE])
+        link_b = put_page(starts[b], edge_b)
+        link_e = put_page(starts[e], edge_e)
+        check = put_page(witness, [CALIBRATE, *wb, *we, BIND_CLOSE])
+        control = put_page(starts[d], [REC_OPEN, d, *_vector(unrelated), REC_CLOSE])
+        default = put_page(starts[f], [REC_OPEN, f, a, *_vector(fallback), REC_CLOSE])
+
+        # Mirror the true packet with E -> F -> A. Both maps fit their two
+        # calibration outputs but fail at the held-out input, even before revoke.
+        fake = []
+        for src, dst, start in ((e, f, ef_pos), (f, a, fa_pos)):
+            link = _map(rng, order.index(dst), ood, dev)
+            edge, invalid = _compact_link(src, dst, link, rng.choices((-1, 0, 1), k=4),
+                                          steps, contradictory=True)
+            put_page(start, edge)
+            fake.extend(invalid)
+        put_page(decoy, [CALIBRATE, *fake, BIND_CLOSE])
+        row.pos = pages * cfg.page
+        # Fixed role order: A, AB, BE, then validation or the control's own page.
+        evidence = {
+            b: (source, link_b, _MISSING, check),
+            e: (source, link_b, link_e, check),
+            d: (_MISSING, _MISSING, _MISSING, control),
+            f: (_MISSING, _MISSING, _MISSING, default),
+            a: (source, _MISSING, _MISSING, _MISSING),
+        }
+    else:
+        # F borrows A's name and proposes another hop from E. Contradictory
+        # measurements at the same input require its independent local default.
+        witness = rng.randint(-2, 2)
+        y = rng.randint(-4, 4)
+        blocks = {
+            a: [REC_OPEN, a, *_vector(x), REC_CLOSE],
+            b: _edge_records(rng, a, b, ab, rb, x, ia),
+            e: _edge_records(rng, b, e, be, re, b0, ib),
+            d: [REC_OPEN, d, *_vector(unrelated), REC_CLOSE],
+            f: [REC_OPEN, f, a, *_vector(fallback), REC_CLOSE,
+                BIND_OPEN, e, f, REL + roles[3], *_vector([witness]), SEP, *_vector([y]),
+                *_vector([witness]), CALIBRATE, *_vector([y + rng.choice((-3, 3))]), BIND_CLOSE],
+        }
+        spare = len(row.tokens) - sum(map(len, blocks.values())) - tail
+        pages, jitter = divmod(spare, cfg.page)
+        gaps = [0] * 6
+        for j in rng.choices(range(6), weights=[1, 4, 4, 4, 4, 4], k=pages):
+            gaps[j] += cfg.page
+        gaps[rng.randrange(6)] += jitter
+        starts = {}
+        for j, name in enumerate(order):
+            row.pos += gaps[j]
+            starts[name] = row.pos
+            row.put(*blocks[name])
+        row.pos += gaps[-1]
     row.archive_end = row.pos
     row.meta.update(branch_ids=[a, b, e, d, f, c], pos=ranks,
                     perm=[ab.perm, be.perm], scale=[ab.scale, be.scale],
                     offset=[ab.offset, be.offset], residual=[rb, re])
+
+    if phase == "direct":
+        # Paired alternatives differ only in a single direct assignment to A.
+        probes = rng.sample([(a, 4, ia, x[ia]), (d, 2, roles[2], unrelated[roles[2]]),
+                             (f, 3, roles[3], fallback[roles[3]])], 3)
+        pair = []
+        for new in rng.sample([v for v in range(-2, 3) if v != x[ia]], 2):
+            out = row.fork()
+            for local_edit in (False, True):
+                if local_edit:
+                    out.put(LOCAL, a, REL + ia, VALUE + _coord(new), edit=True)
+                for name, sid, role, old in probes:
+                    value = new if local_edit and name == a else old
+                    out.ask((name, REL + role), sid, _coord(value), roles=evidence[name])
+            out.meta.update(crossed_sl=[(0, 0)] * 3 + [(0, 1)] * 3, live_vs_copy=[False] * 6,
+                            edge_live=[False, False], branch_pos=[starts[k] for k in (a, b, e, d, f)] + [-1])
+            pair.append(out)
+        return pair
 
     revised = x.copy()
     revised[ia] = rng.choice([v for v in range(-2, 3) if v != x[ia]])
@@ -420,12 +520,15 @@ def _r3(row: _Row, rng: Random, cfg: Config, ood: bool) -> list[_Row]:
     # Mixed pairs also test a live downstream edge fed by a frozen upstream one.
     same_mode = rng.random() < .75
     probes = rng.sample(range(4), 4)
+    if phase == "one_hop":
+        probes.remove(1)
     pair = []
     for live_b in rng.sample([True, False], 2):
-        live_e = live_b if same_mode else not live_b
+        live_e = phase != "one_hop" and (live_b if same_mode else not live_b)
         out = row.fork()
-        out.put(LIVE_REF if live_b else COPY_SNAP, b, a,
-                LIVE_REF if live_e else COPY_SNAP, e, b)
+        out.put(LIVE_REF if live_b else COPY_SNAP, b, a)
+        if phase != "one_hop":
+            out.put(LIVE_REF if live_e else COPY_SNAP, e, b)
         crossed, live = [], []
         # Visit all four worlds chronologically. Undo the local change before
         # C's source-only intervention. No inferred B/E values are restated.
@@ -440,13 +543,13 @@ def _r3(row: _Row, rng: Random, cfg: Config, ood: bool) -> list[_Row]:
                 starts[c] = out.pos
                 out.put(BIND_OPEN, c, a, REL + ia, VALUE + _coord(revised[ia]), BIND_CLOSE, edit=True)
             bv = ab.apply(revised if s and live_b else x, local if l else rb)
-            ev = be.apply(bv if live_e else b0, re)
+            ev = be.apply(bv if live_e else b0, re) if phase != "one_hop" else None
             for sid in probes:
                 if l and sid >= 2:
                     continue
                 name = (b, e, d, f)[sid]
                 value = (bv, ev, unrelated, fallback)[sid][roles[sid]]
-                out.ask((name, REL + roles[sid]), sid, _coord(value))
+                out.ask((name, REL + roles[sid]), sid, _coord(value), roles=evidence.get(name, ()))
                 crossed.append((s, l))
                 live.append((live_b, live_b and live_e, False, False)[sid])
         out.meta.update(crossed_sl=crossed, live_vs_copy=live, edge_live=[live_b, live_e],
@@ -484,16 +587,25 @@ def _r4(row: _Row, rng: Random, cfg: Config, order: list[int] | None = None) -> 
     return _alias_pair(row, rng, probes, 2, sibling, order)
 
 
-def _r5(row: _Row, rng: Random, cfg: Config, sid: int) -> list[_Row]:
+def _r5(row: _Row, rng: Random, cfg: Config, sid: int, *, packed: bool = False) -> list[_Row]:
     """G1 sums base facts mod 64. G2 reports presence in bit 5 and the
     effective value (base plus the live delta) in bits 0..4.
     """
-    cell = _cell(cfg, len(row.tokens))
+    cell = cfg.page if packed else _cell(cfg, len(row.tokens))
     row.archive_end = _archive_limit(len(row.tokens), cfg.page)
     cells = row.archive_end // cell
+    if packed and cells < 6:
+        raise ValueError("packed R5 needs room for a target and a near-miss scope")
     key = (rng.randrange(ENTITY, REL), rng.randrange(REL, VALUE))
-    positions = rng.sample(range(cells), 4)
-    detail, base_a, base_b, exception = positions
+    kinds = (DETAIL, BASE, EXCEP_OPEN) if packed else (DETAIL, BASE, SHARED, EXCEP_OPEN)
+    positions = rng.sample(range(cells), len(kinds))
+    layout = dict(zip(positions, kinds))
+    roles = ((), (), ())
+    if packed:
+        row.meta["r5_page_roles"] = positions
+        detail, base, override = ((i * cell, (i + 1) * cell) for i in positions)
+        roles = ((detail, _MISSING, _MISSING), (_MISSING, base, _MISSING),
+                 (_MISSING, base, override))
     x, y = rng.randrange(64), rng.randrange(64)
     delta = 0 if sid == 2 else rng.randrange(1, 32)
     # Distractor scopes have their own independent facts and overrides.
@@ -501,39 +613,42 @@ def _r5(row: _Row, rng: Random, cfg: Config, sid: int) -> list[_Row]:
     target = (key[0] - ENTITY) * 16 + key[1] - REL
     near = target ^ rng.randrange(1, 16)
     others = [near] + rng.sample([i for i in range(64 * 16) if i not in (target, near)],
-                                (cells - 5) // 4)
+                                (cells - len(kinds) - 1) // len(kinds))
     rng.shuffle(others)
     distractor = 0
     for index in range(cells):
         row.pos = index * cell
-        if index == detail:
-            original = _fact(row, cfg, rng, key, True)
-        elif index in (base_a, base_b):
-            kind, value = (BASE, x) if index == base_a else (SHARED, y)
-            row.put(REC_OPEN, *key, kind, VALUE + value, REC_CLOSE)
-        elif index == exception:
-            if delta:
-                row.put(EXCEP_OPEN, *key, VALUE + delta, EXCEP_CLOSE)
+        if index in layout:
+            scope = key
+            kind = layout[index]
         else:
-            address = others[distractor // 4]
-            other = (ENTITY + address // 16, REL + address % 16)
-            kind = (DETAIL, BASE, SHARED, EXCEP_OPEN)[distractor % 4]
-            if kind == DETAIL:
-                _fact(row, cfg, rng, other, True)
-            elif kind == EXCEP_OPEN:
-                row.put(EXCEP_OPEN, *other, VALUE + rng.randrange(1, 32), EXCEP_CLOSE)
-            else:
-                row.put(REC_OPEN, *other, kind, VALUE + rng.randrange(64), REC_CLOSE)
+            address = others[distractor // len(kinds)]
+            scope = (ENTITY + address // 16, REL + address % 16)
+            kind = kinds[distractor % len(kinds)]
             distractor += 1
+        if kind == DETAIL:
+            fact = _fact(row, cfg, rng, scope, True)
+            if scope == key:
+                original = fact
+        elif kind == EXCEP_OPEN:
+            value = delta if scope == key else rng.randrange(1, 32)
+            if value or packed:
+                row.put(EXCEP_OPEN, *scope, VALUE + value if value else REVOKED, EXCEP_CLOSE)
+        elif packed:
+            left, right = (x, y) if scope == key else (rng.randrange(64), rng.randrange(64))
+            row.put(REC_OPEN, *scope, BASE, VALUE + left, SHARED, VALUE + right, REC_CLOSE)
+        else:
+            value = (x if kind == BASE else y) if scope == key else rng.randrange(64)
+            row.put(REC_OPEN, *scope, kind, VALUE + value, REC_CLOSE)
     row.pos = row.archive_end
 
     def request(out: _Row, total: int, override: int) -> None:
         out.put(QUERY_OPEN, *key, QUERY_CLOSE)
         invariant = total % 64
         status = 32 * bool(override) + (invariant + override) % 32
-        out.queries.extend((_Query(out.pos, sid, original.value, original.span, goal=0),
-                            _Query(out.pos, sid, (invariant,), goal=1),
-                            _Query(out.pos, sid, (status,), goal=2)))
+        out.queries.extend((_Query(out.pos, sid, original.value, original.span, goal=0, roles=roles[0]),
+                            _Query(out.pos, sid, (invariant,), goal=1, roles=roles[1]),
+                            _Query(out.pos, sid, (status,), goal=2, roles=roles[2])))
 
     request(row, x + y, delta)
     new_total, new_delta = x + y, delta
@@ -555,7 +670,8 @@ def _r5(row: _Row, rng: Random, cfg: Config, sid: int) -> list[_Row]:
     return pair
 
 
-def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str) -> BenchmarkBatch:
+def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str,
+          phase: str | None = None) -> BenchmarkBatch:
     n, length, q = len(rows), len(rows[0].tokens), len(rows[0].queries)
 
     def tensor(data: Any, dtype: torch.dtype | None = None) -> Tensor:
@@ -579,7 +695,8 @@ def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str
     )
     answers = tensor([[query.answer + (-100,) * (cfg.n_slots - len(query.answer))
                        for query in row.queries] for row in rows])
-    spans = column("span")
+    is_public = column("is_public")
+    spans = column("accept_spans")
     events = torch.zeros((n, length), device=device, dtype=torch.float32)
     indices = [(i, pos) for i, row in enumerate(rows) for pos in row.events]
     if indices:
@@ -587,7 +704,12 @@ def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str
         events[tensor(batch), tensor(positions)] = 1.
     meta = {key: tensor([row.meta[key] for row in rows]) for key in rows[0].meta}
     meta["slice_names"] = _SLICES[regime]
+    if rows[0].queries[0].roles:
+        meta["role_spans"] = column("roles")
+        meta["role_required"] = meta["role_spans"][..., 0] >= 0
     if regime == "r3":
+        if phase == "direct":
+            meta["slice_names"] += ("A",)
         meta["ood_combos"] = tuple(
             (tuple(perm), tuple(scale), rank)
             for row in rows[::2]
@@ -595,15 +717,16 @@ def _pack(regime: str, rows: list[_Row], cfg: Config, device: torch.device | str
         )
     targets = Targets(
         regime=regime, answers=answers, slot_mask=answers != -100,
-        is_public=spans[..., 0] == -1, gold_pages=spans[..., 0] // cfg.page,
-        accept_spans=spans.unsqueeze(2), event_labels=events, slice_id=column("slice_id"), meta=meta,
+        is_public=is_public, gold_pages=(spans[..., 0, 0] // cfg.page).masked_fill(is_public, -1),
+        accept_spans=spans, event_labels=events, slice_id=column("slice_id"), meta=meta,
     )
     return BenchmarkBatch(public, targets)
 
 
 def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, seed: int,
                  split: str = "train", device: torch.device | str = "cpu",
-                 align_to: PublicBatch | None = None) -> BenchmarkBatch:
+                 align_to: PublicBatch | None = None, variant: str = "native",
+                 curriculum_phase: str | None = None) -> BenchmarkBatch:
     """Sample adjacent matched worlds. Metadata is row-aligned unless noted.
 
     fork_pos is the first different token. R3 crossed_sl indexes (source,
@@ -613,9 +736,21 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
     including when using a small input vocabulary.
     For interchange, align_to matches an independent draw to the public
     request schedule and preferences of a batch of the same regime.
+
+    Compact R3 (direct, one_hop or default crossed) and packed R5 expose
+    required evidence roles in Targets only. Compact dev and test/ood split
+    the held-out tuples. Native test/ood retain their original full bucket.
     """
     if regime not in REGIMES:
         raise ValueError(f"unknown regime {regime!r}")
+    if variant != "native" and (regime, variant) not in (("r3", "compact"), ("r5", "packed")):
+        raise ValueError(f"unsupported variant {variant!r} for {regime}")
+    if curriculum_phase is not None and (
+        variant != "compact" or curriculum_phase not in ("direct", "one_hop", "crossed")
+    ):
+        raise ValueError("curriculum_phase must be direct, one_hop or crossed for compact R3")
+    if variant != "native" and cfg.page < 16:
+        raise ValueError("compact and packed records require at least 16 tokens per page")
     if batch_pairs < 1 or seq_len < 256 or cfg.vocab_size < 256:
         raise ValueError("need positive batch_pairs, seq_len >= 256 and vocab_size >= 256")
     if regime != "r3" and cfg.n_slots < 4:
@@ -625,7 +760,10 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
     if align_to is not None and (align_to.tokens is None or align_to.tokens.shape != (2 * batch_pairs, seq_len)):
         raise ValueError("interchange requires a matching native host batch")
 
-    ood = split in ("test", "ood")
+    ood = split in ("dev", "test", "ood")
+    dev = None
+    if split == "dev" or (ood and variant == "compact"):
+        dev = split == "dev"
     scenes = Random(f"{regime}/{split}/{seed}")
     preferences = _PREFERENCES + (_HELD_OUT if ood else ())
     rows = []
@@ -635,7 +773,11 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
         if index % len(preferences) == 0:
             weights = scenes.sample(preferences, len(preferences))
         scene_id = scenes.getrandbits(63)
-        rng = Random(scene_id)
+        if split == "dev":
+            scene_id -= 1 << 63
+        # Store signed int64 IDs, seed with their unsigned representation.
+        # Random itself treats opposite signs identically.
+        rng = Random(scene_id % (1 << 64))
         pattern = rng.choices(range(CALM, ENTITY), k=4)
         row = _Row((pattern * ((seq_len + 3) // 4))[:seq_len])
         if regime == "r1":
@@ -644,7 +786,8 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
             first_cut = int(align_to.cut[2 * index, 0]) if align_to is not None else None
             pair = _r2(row, rng, cfg, first_cut)
         elif regime == "r3":
-            pair = _r3(row, rng, cfg, ood)
+            pair = _r3(row, rng, cfg, ood, compact=variant == "compact", dev=dev,
+                       phase=curriculum_phase)
         elif regime == "r4":
             order = None
             if align_to is not None:
@@ -657,9 +800,9 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
             row.preference = weights[index % len(weights)]
             if align_to is not None:
                 row.preference = tuple(align_to.preference[2 * index, 0].tolist())
-            pair = _r5(row, rng, cfg, slices[index % 4])
+            pair = _r5(row, rng, cfg, slices[index % 4], packed=variant == "packed")
         fork = next(i for i, (a, b) in enumerate(zip(pair[0].tokens, pair[1].tokens)) if a != b)
         for out in pair:
             out.meta.update(scene_ids=scene_id, fork_pos=fork)
         rows.extend(pair)
-    return _pack(regime, rows, cfg, device)
+    return _pack(regime, rows, cfg, device, curriculum_phase)
