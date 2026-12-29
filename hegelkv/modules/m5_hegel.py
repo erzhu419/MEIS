@@ -79,6 +79,11 @@ class TypedViewContractRouter(nn.Module):
         n, d = cfg.n_goals, cfg.state_dim
         self.W_cond = nn.ModuleList(nn.Linear(d + 3, d, bias=False) for _ in range(n))
         self.W_adapt = nn.ModuleList(nn.Linear(d + 3, d, bias=False) for _ in range(n))
+        # For joint pairs, start the views in a common address space. The
+        # residual doubles the initial query signal against pooled CHILD keys.
+        if cfg.top_pages > 1:
+            for layer in self.W_cond:
+                nn.init.eye_(layer.weight)
         self.benefit_weight = nn.Parameter(torch.empty(n, d))
         nn.init.normal_(self.benefit_weight, std=0.02 / d**0.5)
 
@@ -93,10 +98,9 @@ class TypedViewContractRouter(nn.Module):
         with torch.random.fork_rng(devices=[]), torch.no_grad():
             self.preference_conditioner = nn.Linear(3, d)
             self.set_payoff = nn.Linear(3 * d + n, n, bias=False)
-            # Start near additive bids, with a small common benefit for
-            # other views. Pair interactions are learned from public keys.
+            # A small zero-centered residual leaves the initial ranking to
+            # the bids while passing gradients through the public keys.
             nn.init.normal_(self.set_payoff.weight, std=0.001 / d**0.5)
-            self.set_payoff.weight[:, -n:] = torch.eye(n) + 0.01
 
         # Kind carries the depth decision in V3 (descend, stop or read a leaf).
         # Every view can traverse lateral edges. G2 has the strongest prior.
@@ -203,7 +207,8 @@ class TypedViewContractRouter(nn.Module):
         physical = physical.view(count, _ITEMS + 1, -1)
         cost = physical[:, self.sets].sum(2)
         feasible &= (cost <= cap[:, None]).all(-1)
-        feasible[:, 0] = True  # A depleted or overdrawn budget can always abstain.
+        # Abstain only when no executable purchase fits the remaining budget.
+        feasible[:, 0] = ~feasible[:, 1:].any(1)
 
         # Average the proposing views' projected public keys per item. Sums
         # and products are invariant to the order of a pair. Products vanish
@@ -219,21 +224,37 @@ class TypedViewContractRouter(nn.Module):
         pooled = left + right
         pref = _group_sum(preferences.float(), group, count) / sizes[:, None]
         context = self.preference_conditioner(pref.to(keys.dtype)).tanh()
-        # Sum only the bids this plan can actually deliver to each goal.
-        gain = (take * offers.bids[:, None]).sum(-1)
+        # In a joint plan one DETAIL or BASE can serve its view. Only the
+        # exception view needs both the base and the override to be useful.
+        delivered = take * offers.bids[:, None]
+        gain = delivered.sum(-1)
+        if not self.no_typing and self.cfg.top_pages > 1:
+            bidders = _group_sum(present.any(1).long(), group, count)
+            single = (goals < 2) & (bidders[group] > 1)
+            gain = torch.where(single[:, None], delivered.amax(-1), gain)
         gain = _group_sum(gain, group * self.cfg.n_goals + goals, count * self.cfg.n_goals)
         gain = gain.view(count, self.cfg.n_goals, -1).transpose(1, 2)
         inputs = torch.cat((pooled, left * right, pooled * context[:, None], gain.to(keys.dtype)), -1)
         payoff = self.set_payoff(inputs).float()  # [groups, 22, goals]
         extra = pref.mean(-1, keepdim=True).expand(-1, max(0, self.cfg.n_goals - 3))
         weights = torch.cat((pref, extra), 1)[:, :self.cfg.n_goals]
-        score = (payoff * weights[:, None]).sum(-1).masked_fill(~feasible, -torch.inf)
+        # Use the R5 goal loss's preference floor to value a second
+        # purchase even under a one-hot preference.
+        weights = 0.9 * weights + 0.1 / 3
+        utility = (gain * weights[:, None]).sum(-1)
+        score = utility + (payoff * weights[:, None]).sum(-1)
+        score = score.masked_fill(~feasible, -torch.inf)
+        if not self.no_typing and self.cfg.top_pages > 1:
+            # Keep the leading DETAIL leaf in a joint plan whenever it fits,
+            # even if a prior STOP has already used one purchase.
+            detail = _group_sum((take[..., 0] & (goals == 0)[:, None]).long(), group, count) > 0
+            required = (pref[:, 0] > 0) & (detail & feasible).any(1)
+            score = score.masked_fill(required[:, None] & ~detail, -torch.inf)
         winner = score.argmax(1)
         selected = take[torch.arange(len(group), device=group.device), winner[group]]
         self.last_unique_phys_cost = cost[torch.arange(count, device=group.device), winner].detach()
         # Width includes padded sets. Feasible width is the maximum across
         # groups after masking padding, attachment conflicts and every cap.
-        # The empty set counts as one feasible set.
         self.last_alloc_cols = score.size(1)
         buyers = _group_sum(selected.long().flatten(), item, width)
         duplicates = ((buyers - 1).clamp_min(0) * physical.flatten(0, 1).any(-1)).sum()
@@ -243,12 +264,10 @@ class TypedViewContractRouter(nn.Module):
 
         if not self.training:
             return selected, score.new_zeros(())
-        # Soft preference-weighted proxy over feasible public plans. A group
-        # with no alternative to abstaining has no training signal.
-        safe = score.masked_fill(~feasible, 0)
-        loss = F.softplus(-safe / (1 + cost.sum(-1)))
-        expected = (score.softmax(-1) * loss).sum(-1)
-        return selected, expected.masked_fill(~feasible[:, 1:].any(1), 0).sum()
+        # Train the hard selector through its soft distribution. Prices
+        # affect feasibility only, and the residual cannot inflate utility.
+        expected = (score.softmax(-1) * F.softplus(-utility)).sum(-1)
+        return selected, 1e-3 * expected.masked_fill(feasible[:, 0], 0).sum()
 
     def allocate(
         self,
@@ -266,7 +285,9 @@ class TypedViewContractRouter(nn.Module):
         valid &= torch.isfinite(slate.features).all(-1)
         valid &= (torch.isfinite(slate.resource_cost) & (slate.resource_cost >= 0)).all(-1)
         features = slate.features.masked_fill(~valid[..., None], 0)
-        logits = (features * self.benefit_weight[goals, None]).sum(-1)
+        # Match the geometry's dot-product scale so a view's learned bias
+        # does not swamp the query-specific match.
+        logits = (features * self.benefit_weight[goals, None]).sum(-1) / self.cfg.state_dim**0.5
         logits = logits + scores.masked_fill(~valid, 0) + self.kind_bonus[goals[:, None], kinds]
         # Adaptation is a learned utility penalty, never a physical debit.
         logits = logits - self.adapter_penalty[goals, None] * terminal

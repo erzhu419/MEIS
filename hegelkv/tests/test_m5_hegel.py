@@ -138,8 +138,25 @@ def test_r5_complementary_pairs_follow_preference_and_fit_exactly():
         idx, mask, _, _ = _allocate(router, slate, scores=scores, prefs=pref, budget=(2, 32))
         assert slate.ids.gather(1, idx)[mask].tolist() == expected
         assert router.last_unique_phys_cost.tolist() == [[2, 32]]
-        # Three singles, three pairs and the empty set. All padding is masked.
-        assert router.last_feasible_cols == 7
+        # Three singles and three pairs. Abstention and padding are masked.
+        assert router.last_feasible_cols == 6
+
+
+@pytest.mark.parametrize("detail_weight", [0., 0.001, 0.1, 1.])
+@pytest.mark.parametrize("remaining", [1, 2])
+def test_positive_detail_weight_keeps_top_leaf_in_joint_plan(detail_weight, remaining):
+    cfg = make_tiny_config(beam=4, page=16, top_pages=2)
+    router = build(cfg).eval()
+    slate = _slate(cfg, [[10, 11], [20, 21], [20, 30]], resources=2)
+    slate.kinds.fill_(Kind.LEAF)
+    scores = torch.tensor([[1., 2.], [10., 3.], [10., 9.]])
+    prefs = (detail_weight, 0., 1. - detail_weight)
+    budget = [remaining, remaining * cfg.page]
+    idx, mask, _, _ = _allocate(router, slate, scores=scores, prefs=prefs, budget=budget)
+    pages = slate.ids.gather(1, idx)[mask].unique().tolist()
+    expected = [11, 20] if detail_weight else [20, 30]
+    assert pages == expected[:remaining]
+    assert router.last_unique_phys_cost.tolist() == [budget]
 
 
 @pytest.mark.parametrize("sharing", [True, False])
@@ -157,9 +174,9 @@ def test_r5_set_width_and_feasible_count(sharing):
     assert shapes == [(1, 22, 3)]
     assert mask.sum() == 2 and set(idx[mask].tolist()) <= {1, 3}
     assert type(router.last_alloc_cols) is int and router.last_alloc_cols == 22
-    assert type(router.last_feasible_cols) is int and router.last_feasible_cols == 22
-    # Feasible width includes the empty set, even with no money left.
-    for budget, expected in [((2, 31), 7), ((1, 32), 7), ((0, 0), 1)]:
+    assert type(router.last_feasible_cols) is int and router.last_feasible_cols == 21
+    # Six affordable singles, or only the empty set after exhaustion.
+    for budget, expected in [((2, 31), 6), ((1, 32), 6), ((0, 0), 1)]:
         _allocate(router, slate, scores=scores, budget=budget)
         assert router.last_feasible_cols == expected
 
@@ -167,13 +184,14 @@ def test_r5_set_width_and_feasible_count(sharing):
     assert router.last_alloc_cols == router.last_feasible_cols == 0
 
 
+@pytest.mark.parametrize("variant", ["native", "packed"])
 @torch.no_grad()
-def test_native_r5_joint_route_peak():
+def test_r5_child_descent_and_joint_route_peak(variant):
     from hegelkv.bench_suite import sample_batch
     from hegelkv.train_eval import build_arm
 
     cfg = make_tiny_config(beam=4, top_pages=2, vocab_size=512, n_classes=256)
-    batch = sample_batch("r5", batch_pairs=1, seq_len=512, cfg=cfg, seed=101).public
+    batch = sample_batch("r5", batch_pairs=1, seq_len=512, cfg=cfg, seed=101, variant=variant).public
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(1)
         model = build_arm("m5_hegel", cfg).eval()
@@ -185,6 +203,9 @@ def test_native_r5_joint_route_peak():
     trace = result.route
     picked = trace.chosen[0, :3]
     leaves = picked & (trace.kind[0, :3] == Kind.LEAF)
+    detail = trace.kind[0, 0]
+    assert (picked[0, :2] & (detail[:2] == Kind.CHILD)).any(-1).all()
+    assert leaves[0, 2].any()
     assert trace.ids[0, :3][leaves].unique().numel() == 2
     assert trace.cost[0, :3][picked].sum(0).tolist() == [2, 32]
 
@@ -202,7 +223,7 @@ def test_large_group_is_capped_by_utility_after_deduplication():
     )
     # ID 100 has the best aggregate bid. Keep the last row's high bid too.
     assert slate.ids.gather(1, idx)[mask].unique().tolist() == [31, 100]
-    assert router.last_alloc_cols == router.last_feasible_cols == 22
+    assert router.last_alloc_cols == 22 and router.last_feasible_cols == 21
     assert router.last_shared_dedup_count == rows - 1
     assert router.last_unique_phys_cost.tolist() == [[2, 32]]
 
@@ -234,6 +255,37 @@ def test_unaffordable_terminal_group_can_abstain_without_training_loss():
     assert torch.equal(scores.grad, torch.zeros_like(scores))
 
 
+def test_negative_payoff_cannot_make_a_feasible_group_abstain():
+    cfg = make_tiny_config(page=16)
+    router = build(cfg).eval()
+    slate = _slate(cfg, [[5], [6]], resources=2)
+    slate.kinds.fill_(Kind.LEAF)
+    with torch.no_grad():
+        router.set_payoff.weight.zero_()
+        router.set_payoff.weight[:, -cfg.n_goals:] = -2
+    _, mask, _, _ = _allocate(router, slate, groups=[0, 1], budget=[[1, 16], [0, 0]])
+    assert mask.any(1).tolist() == [True, False]
+    assert router.last_unique_phys_cost.tolist() == [[1, 16], [0, 0]]
+
+
+def test_zero_residual_buys_highest_bids_and_proxy_ignores_price_units():
+    cfg = make_tiny_config(beam=4, page=16, top_pages=2)
+    router = build(cfg).train()
+    with torch.no_grad():
+        router.set_payoff.weight.zero_()
+    slate = _slate(cfg, [[10, 11, 12]], resources=2)
+    slate.kinds.fill_(Kind.LEAF)
+    scores = torch.tensor([[1., 3., 2.]], requires_grad=True)
+    results = []
+    for price in (8, 16):
+        slate.resource_cost[..., 1] = price
+        idx, mask, _, loss = _allocate(router, slate, scores=scores, budget=(2, 32))
+        assert idx[mask].tolist() == [1, 2]
+        assert router.last_unique_phys_cost.tolist() == [[2, 2 * price]]
+        results.append((loss, *torch.autograd.grad(loss, (scores, router.set_payoff.weight))))
+    torch.testing.assert_close(*results, atol=0, rtol=0)
+
+
 def test_set_proxy_reaches_payoff_preferences_and_both_view_projections():
     cfg = make_tiny_config(beam=2, top_pages=2)
     router = build(cfg).train()
@@ -247,11 +299,13 @@ def test_set_proxy_reaches_payoff_preferences_and_both_view_projections():
         torch.tensor([2., 32.]).expand(3, 2),
     )
     aux.backward()
-    for param in (prefs, scores, *router.set_payoff.parameters(),
+    for param in (prefs, scores, router.benefit_weight, *router.set_payoff.parameters(),
                   *router.preference_conditioner.parameters(),
                   *router.W_cond.parameters(), *router.W_adapt.parameters()):
         assert param.grad is not None and torch.isfinite(param.grad).all()
         assert param.grad.abs().sum() > 0
+    interaction = router.set_payoff.weight.grad[:, cfg.state_dim:2 * cfg.state_dim]
+    assert interaction.abs().sum() > 0
 
 
 def test_single_view_prices_match_joint_solver_with_inactive_peer():
@@ -344,7 +398,7 @@ def test_stop_and_leaf_with_same_id_pay_separately_and_stop_is_exclusive():
     assert idx[1, mask[1]].tolist() == [0]
     assert router.last_unique_phys_cost.tolist() == [[2, 32]]
     assert router.last_shared_dedup_count == 0
-    assert router.last_feasible_cols == 4
+    assert router.last_feasible_cols == 3
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -545,9 +599,9 @@ def test_bad_proposals_are_excluded_before_differentiable_scoring(sharing):
     idx, mask, _, aux = _allocate(router, slate, scores=scores)
     assert mask.any(1).all() and (idx[mask] < 2).all() and torch.isfinite(aux)
     aux.backward()
-    for t in (slate.resource_cost, slate.features, scores):
+    for t in (slate.features, scores):
         assert torch.isfinite(t.grad).all() and not t.grad[:, 2:].any()
-    assert slate.resource_cost.grad[:, :2].abs().sum() > 0
+    assert slate.resource_cost.grad is None
 
 
 def test_training_proxy_backpropagates_through_feasible_bids_only():
