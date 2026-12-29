@@ -178,6 +178,8 @@ def build_arm(
             raise ValueError(f"multiple components for role {role}")
         kwargs = flags.get(slug, {}) if arm == "m6_unified" else flags
         hooks[role] = build_plugin(slug, cfg, **kwargs)
+    if "geometry" in hooks and "topology" not in hooks:
+        hooks["enable_lateral_scaffold"] = True
     if use_reopen:
         hooks["use_reopen"] = True
     return HegelKVExecutor(cfg, **hooks)
@@ -446,22 +448,36 @@ class _Evaluation:
             self.record(goal=public.goal_id[valid], preference=public.preference[valid])
         return pred, labels
 
-    def interchange(self, model, public, pred, labels, pairs) -> None:
-        # Both directions in a single forward per mode. Do not transplant
-        # across different cutoffs or requests.
+    def interchange(self, model, public, pred, labels, pairs, seed=-1, *, cfg=None) -> None:
+        from .bench_suite import sample_batch
+
+        # Adjacent worlds in a native pair share the entire archive. Draw
+        # independent scenes with the same request schedule, then cross the
+        # two edit directions while keeping each scene's rows adjacent.
+        host = _rows(public, slice(2 * pairs))
+        batch = sample_batch(
+            self.regime, batch_pairs=pairs, seq_len=host.tokens.size(1), cfg=cfg or model.cfg,
+            seed=seed, split="test", device=pred.device, align_to=host,
+        )
         index = torch.arange(2 * pairs, device=pred.device)
         partner = index ^ 1
+        donor = _rows(batch.public, partner)
+        pos = torch.arange(host.tokens.size(1), device=pred.device)
+        distinct = ((host.tokens != donor.tokens) & (pos < host.archive_end[:, None])).any(1)
         aligned = (
-            (public.cut[index] == public.cut[partner])
-            & (public.goal_id[index] == public.goal_id[partner])
-            & (public.valid[index] == public.valid[partner])
-            & (public.preference[index] == public.preference[partner]).all(-1)
-        ).all(-1)
-        index = index[aligned].view(-1, 2).T.flatten()
+            (host.cut == donor.cut)
+            & (host.goal_id == donor.goal_id)
+            & (host.valid == donor.valid)
+            & (host.preference == donor.preference).all(-1)
+        ).all(-1) & (host.archive_end == donor.archive_end) & distinct
+        index = index[aligned.view(-1, 2).all(1).repeat_interleave(2)]
         self.unaligned_pairs += pairs - len(index) // 2
         if not len(index):
             return
-        host, donor = _rows(public, index), _rows(public, index ^ 1)
+        host, donor = _rows(host, index), _rows(donor, index)
+        targets = batch.targets
+        answers = targets.answers.masked_fill(~targets.slot_mask, -100)
+        donor_labels = answers[partner[index]].masked_fill(~donor.valid[..., None], -100)
         # A factorial executor returns several conditions in the same call.
         # Reuse those logits and request only the remaining controls.
         predictions = {}
@@ -482,7 +498,7 @@ class _Evaluation:
         self.swap_pairs += len(index) // 2
         self.record(
             original=pred[index].flatten(0, 1), host=labels[index].flatten(0, 1),
-            donor=labels[index ^ 1].flatten(0, 1), **predictions,
+            donor=donor_labels.flatten(0, 1), **predictions,
         )
 
     def summary(self) -> dict:
@@ -564,11 +580,12 @@ def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
                 remaining = args.interchange_pairs - cell.pairs
                 pred, labels = cell.update(public, batch.targets, result, 2 * skip)
                 if remaining > 0:
-                    pending_swaps[cell].append((public, pred, labels, min(size, remaining)))
+                    donor_seed = (args.seed << 32) + 2_000_000 + cell.pairs
+                    pending_swaps[cell].append((public, pred, labels, min(size, remaining), donor_seed))
             if not provisional:
                 with _autocast(device, amp):
                     for request in pending_swaps.pop(cell, []):
-                        cell.interchange(model, *request)
+                        cell.interchange(model, *request, cfg=cfg)
             results.setdefault(str(length), {})[regime] = cell.summary()
             if provisional:
                 publish(diagnostic, results, count, True)

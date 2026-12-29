@@ -1,4 +1,4 @@
-"""CPU tests for the runner independent of the benchmark and executor worktrees."""
+"""CPU tests for training, evaluation and native arm construction."""
 from __future__ import annotations
 
 import json
@@ -144,6 +144,50 @@ def test_interchange_distinguishes_redirects_and_collateral_flips() -> None:
     assert metrics["exact_match"] == pytest.approx(3 / 5)
 
 
+@torch.no_grad()
+def test_interchange_crosses_archives_and_sham_rotates_scenes(monkeypatch) -> None:
+    from hegelkv.bench_suite import sample_batch
+
+    torch.manual_seed(1)
+    cfg = make_tiny_config(vocab_size=512, n_classes=256)
+    batch = sample_batch("r1", batch_pairs=2, seq_len=256, cfg=cfg, seed=7, split="test")
+    model = train_eval.build_arm("b0_flat", cfg).eval()
+    cell = train_eval._Evaluation("r1")
+    pred, labels = cell.update(batch.public, batch.targets, model(batch.public))
+    compute = model.compute_interchange
+
+    def check(host, donor, *, mode):
+        assert torch.equal(host.cut, donor.cut)
+        assert torch.equal(host.tokens, batch.public.tokens)
+        result = compute(host, donor, mode=mode)
+        if mode == "sham":
+            order = torch.arange(4).roll(2)
+            unrelated = train_eval._rows(donor, order)
+            expected = compute(host, unrelated, mode="state")
+            torch.testing.assert_close(result["sham"], expected["state"])
+            for changed, original in (("kv", "identity"), ("state+kv", "state"), ("sham", "identity")):
+                assert (result[changed] != result[original]).flatten(1).any(1).all()
+        return result
+
+    monkeypatch.setattr(model, "compute_interchange", check)
+    cell.interchange(model, batch.public, pred, labels, 2, seed=19)
+    assert cell.swap_pairs == 2 and cell.unaligned_pairs == 0
+    donors = sample_batch(
+        "r1", batch_pairs=2, seq_len=256, cfg=cfg, seed=19, split="test", align_to=batch.public,
+    )
+    expected = donors.targets.answers[torch.tensor([1, 0, 3, 2])].flatten(0, 1)
+    assert torch.equal(cell.columns["donor"][0], expected)
+
+    # The original split-halves layout makes a two-row roll reconstruct
+    # the host exactly. The sham must find the other aligned scene.
+    order = torch.tensor([0, 2, 1, 3])
+    host = train_eval._rows(batch.public, order)
+    donor = train_eval._rows(batch.public, order ^ 1)
+    assert torch.equal(donor.tokens.roll(2, 0), host.tokens)
+    result = compute(host, donor, mode="sham")
+    assert (result["sham"] != result["identity"]).flatten(1).any(1).all()
+
+
 def _trace(ids: torch.Tensor) -> Trace:
     valid = ids >= 0
     return Trace(
@@ -251,13 +295,39 @@ def test_build_arm_plugins(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "hegelkv.executor", executor)
     single = train_eval.build_arm("m2_vanilla", cfg, {"disable_edges": True})
     assert single["topology"] == ("m2_vanilla", {"disable_edges": True})
+    assert "enable_lateral_scaffold" not in single
+    for slug in ("m4_vanilla", "m4_hegel"):
+        geometry = train_eval.build_arm(slug, cfg)
+        assert geometry == {"geometry": (slug, {}), "enable_lateral_scaffold": True}
     unified = train_eval.build_arm("m6_unified", cfg)
+    assert "enable_lateral_scaffold" not in unified
     for i, role in enumerate(interface.ROLES, start=1):
         assert unified[role] == (f"m{i}_hegel", {})
     custom = train_eval.build_arm("m6_unified", cfg, {"components": ["m1_vanilla", "m4_hegel"]})
     assert custom["memory"] == ("m1_vanilla", {})
     assert custom["geometry"] == ("m4_hegel", {})
+    assert custom["enable_lateral_scaffold"] is True
     assert "trigger" not in custom
+
+
+def test_m4_arms_propose_the_same_bounded_causal_edges() -> None:
+    cfg = make_tiny_config(degree=2)
+    pages = torch.randn(1, 16, cfg.state_dim)
+    proposals = []
+    for arm in ("m4_vanilla", "m4_hegel"):
+        directory = train_eval.build_arm(arm, cfg).topology
+        bank, edges, _ = directory.index(pages, torch.ones(1, 16, dtype=torch.bool))
+        frontier = (bank.children >= 0).any(-1).nonzero()
+        slate = directory.propose(bank, edges, frontier, torch.zeros(len(frontier), cfg.state_dim))
+        edge = (slate.kinds == Kind.EDGE) & slate.valid
+        assert edge.sum(1).max() == cfg.degree
+        assert torch.equal(edge, slate.edge_params["is_edge"])
+        assert {"anchor_a", "anchor_b", "err", "err_eps", "lip_L", "scale", "shift"} <= slate.edge_params.keys()
+        recipient = frontier[edge.nonzero()[:, 0], 1]
+        donor = slate.ids[edge]
+        assert (bank.span[0, donor, 1] <= bank.span[0, recipient, 0]).all()
+        proposals.append(torch.stack((recipient, donor)))
+    assert torch.equal(*proposals)
 
 
 def test_auto_amp(monkeypatch) -> None:
@@ -273,7 +343,7 @@ def test_cli_diagnostic_prefix_and_resume(tmp_path, monkeypatch, capsys) -> None
     diagnostic = tmp_path / "metrics.diag_64.json"
     eval_pairs = 0
 
-    def sample_batch(regime, *, batch_pairs, seq_len, cfg, seed, split, device):
+    def sample_batch(regime, *, batch_pairs, seq_len, cfg, seed, split, device, align_to=None):
         public = make_dummy_public_batch(cfg, 2 * batch_pairs, seq_len, 1, seed=seed, device=device)
         answers = torch.zeros(2 * batch_pairs, 1, cfg.n_slots, dtype=torch.long)
         targets = SimpleNamespace(
@@ -307,7 +377,8 @@ def test_cli_diagnostic_prefix_and_resume(tmp_path, monkeypatch, capsys) -> None
 
         def compute_interchange(self, host, donor, *, mode):
             assert diagnostic.is_file()
-            assert torch.equal(host.tokens.flip(0), donor.tokens)
+            assert torch.equal(host.cut, donor.cut)
+            assert not torch.equal(host.tokens.flip(0), donor.tokens)
             return {"logits": self.bias.expand(*host.valid.shape, -1, -1)}
 
     bench = SimpleNamespace(sample_batch=sample_batch, REGIMES=("r1", "r2", "r3", "r4", "r5"))
