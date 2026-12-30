@@ -30,7 +30,7 @@ from .bench_suite import Targets
 from .interface import Config, FrozenStreams, Kind, PublicBatch
 from .metrics import TelemetryAccumulator, compute_summary_metrics
 from .train_eval import (
-    ARMS, _autocast, _candidate_spans, _clock, _resolve_amp, _write_json,
+    ARMS, _atomic_output, _autocast, _candidate_spans, _clock, _resolve_amp, _write_json,
     build_arm, compute_total_loss,
 )
 
@@ -617,7 +617,7 @@ def _evaluate(model, batch, length, args, device, amp, frontend=None):
     for offset in range(0, args.eval_pairs, args.batch_pairs):
         size = min(args.batch_pairs, args.eval_pairs - offset)
         start = _clock(device)
-        public, meta = batch("dev", length, offset, size)
+        public, meta = batch(args.eval_split, length, offset, size)
         extract_sec += _clock(device) - start
         if not offset:
             # Sample the first batch before either stream is normalized.
@@ -701,6 +701,60 @@ def _evaluate(model, batch, length, args, device, amp, frontend=None):
     return metrics
 
 
+def _checkpoint_dims(cfg: Config) -> dict:
+    return dict(width=cfg.width, state_dim=cfg.state_dim, page=cfg.page,
+                local_window=cfg.local_window, top_pages=cfg.top_pages)
+
+
+def _r6_arm(arm, cfg, flags, device):
+    if arm == "m4_hegel_eucl":
+        flags.setdefault("euclidean_bridge", True)
+        arm = "m4_hegel"
+    return build_arm(arm, cfg, flags).to(device)
+
+
+def _r6_frontend(model, name, input_dim, seed, device, grad_checkpoint=True):
+    cfg = model.cfg
+    if name == "legacy":
+        return None
+    if name == "kvbind16":
+        return KVBind16Frontend(input_dim, cfg, seed).to(device)
+    if name == "kvbind_hier":
+        from .r6_kvbind_hier import KVBindHierEngine
+
+        frontend = KVBindHierEngine(
+            input_dim, d_state=cfg.state_dim, page=cfg.page, seed=seed,
+            grad_checkpoint=grad_checkpoint,
+        ).to(device)
+        # Also sets non-parameter routing options that state_dict cannot restore.
+        model.prepare_direct_frozen_space()
+        return frontend
+    raise ValueError(f"unknown R6 frozen_frontend {name!r}")
+
+
+def load_r6_checkpoint(path: Path, device: torch.device | str):
+    """Restore the evaluation modules and return their tensor-free metadata."""
+    meta = torch.load(path, map_location="cpu", weights_only=True)
+    try:
+        cfg = Config(**meta["cfg"])
+        if _checkpoint_dims(cfg) != meta["cfg"] or cfg.top_pages != 1:
+            raise ValueError("invalid R6 checkpoint cfg")
+        model = _r6_arm(meta["arm"], cfg, meta["ablation_flags"], device)
+        frontend = _r6_frontend(model, meta["frozen_frontend"], meta["input_dim"],
+                                meta["seed"], device)
+        model.load_state_dict(meta.pop("model_state"))
+        model.eval()
+        state = meta.pop("frontend_state")
+        if (frontend is None) != (state is None):
+            raise ValueError("R6 checkpoint frontend_state does not match frozen_frontend")
+        if frontend is not None:
+            frontend.load_state_dict(state)
+            frontend.eval()
+    except (KeyError, RuntimeError, TypeError) as error:
+        raise ValueError(f"invalid R6 checkpoint {path}: {error}") from error
+    return model, frontend, cfg, meta
+
+
 def _run(args):
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu")
                           if args.device == "auto" else args.device)
@@ -715,26 +769,25 @@ def _run(args):
                  local_window=args.local_window, top_pages=1)
     amp = _resolve_amp(device, args.amp)
     flags = dict(args.ablation_flags)
-    if args.arm == "m4_hegel_eucl":
-        flags.setdefault("euclidean_bridge", True)
-        model = build_arm("m4_hegel", cfg, flags).to(device)
+    if args.load_ckpt is not None:
+        model, frontend, _, meta = load_r6_checkpoint(args.load_ckpt, device)
+        expected = dict(arm=args.arm, frozen_frontend=args.frozen_frontend, cfg=_checkpoint_dims(cfg))
+        for key, value in expected.items():
+            if meta[key] != value:
+                raise ValueError(f"R6 checkpoint {key} mismatch: got {meta[key]!r}, expected {value!r}")
+        flags = meta["ablation_flags"]
     else:
-        model = build_arm(args.arm, cfg, flags).to(device)
+        model = _r6_arm(args.arm, cfg, flags, device)
     if not args.synthetic:
         tokenizer, backbone = _load_qwen(args.model_path, device)
-    frontend = None
-    if args.frozen_frontend == "kvbind16":
+    input_dim = None
+    if args.frozen_frontend != "legacy":
         input_dim = _SYNTHETIC_DIM if args.synthetic else backbone.get_input_embeddings().embedding_dim
-        frontend = KVBind16Frontend(input_dim, cfg, args.seed).to(device)
-    elif args.frozen_frontend == "kvbind_hier":
-        from .r6_kvbind_hier import KVBindHierEngine
-
-        input_dim = _SYNTHETIC_DIM if args.synthetic else backbone.get_input_embeddings().embedding_dim
-        frontend = KVBindHierEngine(
-            input_dim, d_state=cfg.state_dim, page=cfg.page, seed=args.seed,
-            grad_checkpoint=args.grad_checkpoint,
-        ).to(device)
-        model.prepare_direct_frozen_space()
+    if args.load_ckpt is None:
+        frontend = _r6_frontend(model, args.frozen_frontend, input_dim, args.seed, device,
+                                args.grad_checkpoint)
+    elif frontend is not None and meta["input_dim"] != input_dim:
+        raise ValueError(f"R6 checkpoint input_dim mismatch: got {meta['input_dim']}, expected {input_dim}")
 
     def batch(split, length, offset, count):
         seed = random.Random(f"v3/r6/{split}/{args.seed}/{length}").getrandbits(63)
@@ -745,7 +798,21 @@ def _run(args):
                  for i in range(offset, offset + count)]
         return build_r6_public_batch(pairs, cfg, device=device, backbone=backbone)
 
-    training = _train(model, batch, args, device, amp, frontend)
+    if args.load_ckpt is None:
+        training = _train(model, batch, args, device, amp, frontend)
+    else:
+        training = dict(train_sec=0., last_loss=None, grad_norm=None)
+    if args.save_ckpt is not None:
+        def cpu_state(module):
+            return {key: value.detach().cpu() for key, value in module.state_dict().items()}
+
+        checkpoint = dict(
+            arm=args.arm, seed=args.seed, ablation_flags=flags, cfg=_checkpoint_dims(cfg),
+            frozen_frontend=args.frozen_frontend, input_dim=input_dim, model_state=cpu_state(model),
+            frontend_state=None if frontend is None else cpu_state(frontend),
+        )
+        with _atomic_output(args.save_ckpt) as tmp:
+            torch.save(checkpoint, tmp)
     if args.frozen_frontend == "kvbind_hier":
         training.update(lambda_sparse=args.lambda_sparse, grad_checkpoint=args.grad_checkpoint)
     start = _clock(device)
@@ -756,10 +823,11 @@ def _run(args):
         params += sum(p.numel() for p in frontend.parameters())
     return dict(
         arm=args.arm, mode="synthetic" if args.synthetic else "qwen", seed=args.seed,
-        steps=args.steps, train_len=args.train_len, eval_lens=args.eval_lens,
+        steps=args.steps, train_len=args.train_len, eval_lens=args.eval_lens, eval_split=args.eval_split,
         frozen_frontend=args.frozen_frontend, curriculum=args.curriculum,
         warmup_steps=args.warmup_steps, route_warmup_steps=args.route_warmup_steps,
-        ablation_flags=args.ablation_flags, grad_clip=args.grad_clip, weight_decay=args.weight_decay,
+        ablation_flags=flags if args.load_ckpt is not None else args.ablation_flags,
+        grad_clip=args.grad_clip, weight_decay=args.weight_decay,
         lambda_final_ce=args.lambda_final_ce, lambda_pair=args.lambda_pair, lambda_qdiv=args.lambda_qdiv,
         **training, eval_sec=_clock(device) - start, eval_results=results,
         peak_vram_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
@@ -812,6 +880,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--train-len", type=int, default=4096)
     parser.add_argument("--eval-lens", type=int, nargs="+", default=[4096, 16384])
     parser.add_argument("--eval-pairs", type=int, default=2)
+    parser.add_argument("--eval-split", choices=("dev", "test"), default="dev")
+    parser.add_argument("--save-ckpt", type=Path, help="Atomically save CPU weights before evaluation")
+    parser.add_argument("--load-ckpt", type=Path, help="Evaluate saved weights (requires --steps 0)")
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--state-dim", type=int, default=32)
     parser.add_argument("--page", type=int, default=64)
@@ -823,6 +894,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.steps is None:
         args.steps = sum(count for count, _ in args.curriculum) if args.curriculum else 2
+    if args.load_ckpt is not None and args.steps != 0:
+        parser.error("--load-ckpt requires --steps 0 for evaluation only")
     if args.curriculum is None:
         args.curriculum = [(args.steps, args.train_len)]
     elif sum(count for count, _ in args.curriculum) != args.steps:
