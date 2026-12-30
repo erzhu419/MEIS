@@ -515,6 +515,7 @@ def _step_lr(step: int, steps: int, warmup: int, lr: float) -> float:
 
 def _train(model, batch, args, device, amp, frontend=None):
     params = list(model.parameters())
+    hierarchical = args.frozen_frontend == "kvbind_hier"
     if frontend is not None:
         frontend.train()
         params.extend(frontend.parameters())
@@ -524,21 +525,37 @@ def _train(model, batch, args, device, amp, frontend=None):
     model.train()
     start = _clock(device)
     last_loss = grad_norm = None
+    aux_diag = {}
     lengths = (length for count, length in args.curriculum for _ in range(count))
     for step, length in enumerate(lengths, start=1):
         public, meta = batch("train", length, (step - 1) * args.batch_pairs, args.batch_pairs)
         optimizer.param_groups[0]["lr"] = _step_lr(step, args.steps, args.warmup_steps, args.lr)
         optimizer.zero_grad(set_to_none=True)
         with _autocast(device, amp):
-            if frontend is not None:
-                public = replace(public, frozen=frontend(public.frozen))
-            with _capture_live_memory(model, public, args) as captured:
-                result = model(public, return_trace=True)
+            if hierarchical:
+                r_query, pages, stats = frontend(public)
+                result = model.forward_preencoded(public, r_query, pages, return_trace=True)
+            else:
+                if frontend is not None:
+                    public = replace(public, frozen=frontend(public.frozen))
+                with _capture_live_memory(model, public, args) as captured:
+                    result = model(public, return_trace=True)
             spans = _candidate_spans(result.route, model.cfg, public, topology)
             loss = compute_total_loss(result, meta["targets"], model.cfg, lambda_route=1.,
                                       candidate_spans=spans)
-        if frontend is not None:
-            loss = loss + _frontend_loss(public, meta["gold_pages"], args, captured)
+        if hierarchical:
+            aux, aux_diag = frontend.compute_aux_loss(
+                r_query, pages, stats, public, meta["gold_pages"], page=model.cfg.page,
+                lambda_final_ce=args.lambda_final_ce, lambda_pair=args.lambda_pair,
+                lambda_qdiv=args.lambda_qdiv, lambda_sparse=args.lambda_sparse,
+                step=step, warmup_steps=args.warmup_steps,
+            )
+            loss = loss + aux
+            del r_query, pages, stats, aux
+        else:
+            if frontend is not None:
+                loss = loss + _frontend_loss(public, meta["gold_pages"], args, captured)
+            del captured
         if not torch.isfinite(loss):
             raise ValueError(f"non-finite R6 loss at step {step}")
         scaler.scale(loss).backward()
@@ -552,8 +569,14 @@ def _train(model, batch, args, device, amp, frontend=None):
                 last_loss, grad_norm = loss.item(), norm.item()
         scaler.step(optimizer)
         scaler.update()
-        del public, result, loss, captured
-    return dict(train_sec=_clock(device) - start, last_loss=last_loss, grad_norm=grad_norm)
+        del public, result, loss
+    training = dict(train_sec=_clock(device) - start, last_loss=last_loss, grad_norm=grad_norm)
+    if hierarchical:
+        for key in ("aux_ce", "aux_pair", "aux_qdiv", "aux_sparse"):
+            training[f"last_{key}"] = aux_diag.get(key)
+        for key in ("mean_alpha_live", "mean_alpha_init"):
+            training[key] = aux_diag.get(key)
+    return training
 
 
 def _trace_margins(trace, gold: Tensor) -> Tensor:
@@ -576,6 +599,8 @@ def _trace_margins(trace, gold: Tensor) -> Tensor:
 @torch.no_grad()
 def _evaluate(model, batch, length, args, device, amp, frontend=None):
     model.eval()
+    hierarchical = args.frozen_frontend == "kvbind_hier"
+    alpha_sums = dict(mean_alpha_live=0., mean_alpha_init=0.)
     if frontend is not None:
         frontend.eval()
     telemetry = TelemetryAccumulator()
@@ -596,13 +621,21 @@ def _evaluate(model, batch, length, args, device, amp, frontend=None):
         with _autocast(device, amp):
             if frontend is not None:
                 start = _clock(device)
-                public = replace(public, frozen=frontend(public.frozen))
+                if hierarchical:
+                    r_query, pages, stats = frontend(public)
+                else:
+                    public = replace(public, frozen=frontend(public.frozen))
                 frontend_sec += _clock(device) - start
+            if hierarchical:
+                route, inputs = model.forward_preencoded, (public, r_query, pages)
+            else:
+                route, inputs = model, (public,)
             if not offset:
-                model(public, return_trace=True)  # warm up this length
+                route(*inputs, return_trace=True)  # warm up this length
             start = _clock(device)
-            result = model(public, return_trace=True)
+            result = route(*inputs, return_trace=True)
             latencies.append(1000 * (_clock(device) - start))
+            del inputs
         telemetry.update(result.telemetry)
         trace = result.route
         leaf = trace.valid & trace.chosen & (trace.kind == Kind.LEAF)
@@ -611,8 +644,15 @@ def _evaluate(model, batch, length, args, device, amp, frontend=None):
         live = selected[:, _LIVE].cpu().view(size, 2)
         switches.append((live >= 0).all(1) & (live[:, 0] != live[:, 1]))
         margins.append(_trace_margins(trace, meta["gold_pages"]).cpu())
-        questions = model._frozen_features(public.frozen.questions)
-        cosines.append(_question_cosine(questions, public.frozen.question_valid).cpu())
+        if hierarchical:
+            q_hat = stats["q_hat"]
+            cosines.append(F.cosine_similarity(q_hat[:, _LIVE], q_hat[:, _CONTROL], dim=-1).cpu())
+            for key in alpha_sums:
+                alpha_sums[key] += size * stats[key].item()
+            del stats, r_query, q_hat
+        else:
+            questions = model._frozen_features(public.frozen.questions)
+            cosines.append(_question_cosine(questions, public.frozen.question_valid).cpu())
         # Redaction makes the public cache identical after a private rebind.
         # Check the routed page against the fresh codebook outside the model.
         pages = meta["payload_positions"] // model.cfg.page
@@ -631,6 +671,8 @@ def _evaluate(model, batch, length, args, device, amp, frontend=None):
         "joint_route_peak", "joint_remote_peak", "joint_local_peak", "max_width_envelope",
         "hop_rate", "early_stop_rate",
     )}
+    if hierarchical:
+        metrics.update({key: value / args.eval_pairs for key, value in alpha_sums.items()})
     metrics.update(
         h12_rms_pre=h12_rms, h0_rms_pre=h0_rms,
         live_vs_unrel_q_cos=torch.cat(cosines).mean().item(),
@@ -665,13 +707,25 @@ def _run(args):
     cfg = Config(width=args.width, state_dim=args.state_dim, page=args.page,
                  local_window=args.local_window, top_pages=1)
     amp = _resolve_amp(device, args.amp)
-    model = build_arm(args.arm, cfg).to(device)
+    if args.arm == "m4_hegel_eucl":
+        model = build_arm("m4_hegel", cfg, {"euclidean_bridge": True}).to(device)
+    else:
+        model = build_arm(args.arm, cfg).to(device)
     if not args.synthetic:
         tokenizer, backbone = _load_qwen(args.model_path, device)
     frontend = None
     if args.frozen_frontend == "kvbind16":
         input_dim = _SYNTHETIC_DIM if args.synthetic else backbone.get_input_embeddings().embedding_dim
         frontend = KVBind16Frontend(input_dim, cfg, args.seed).to(device)
+    elif args.frozen_frontend == "kvbind_hier":
+        from .r6_kvbind_hier import KVBindHierEngine
+
+        input_dim = _SYNTHETIC_DIM if args.synthetic else backbone.get_input_embeddings().embedding_dim
+        frontend = KVBindHierEngine(
+            input_dim, d_state=cfg.state_dim, page=cfg.page, seed=args.seed,
+            grad_checkpoint=args.grad_checkpoint,
+        ).to(device)
+        model.prepare_direct_frozen_space()
 
     def batch(split, length, offset, count):
         seed = random.Random(f"v3/r6/{split}/{args.seed}/{length}").getrandbits(63)
@@ -683,6 +737,8 @@ def _run(args):
         return build_r6_public_batch(pairs, cfg, device=device, backbone=backbone)
 
     training = _train(model, batch, args, device, amp, frontend)
+    if args.frozen_frontend == "kvbind_hier":
+        training.update(lambda_sparse=args.lambda_sparse, grad_checkpoint=args.grad_checkpoint)
     start = _clock(device)
     results = {str(length): _evaluate(model, batch, length, args, device, amp, frontend)
                for length in args.eval_lens}
@@ -719,14 +775,16 @@ def _curriculum(value: str) -> list[tuple[int, int]]:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arm", choices=ARMS, default="b0_flat")
+    parser.add_argument("--arm", choices=(*ARMS, "m4_hegel_eucl"), default="b0_flat")
     parser.add_argument("--model-path", type=Path, help="Local Qwen2.5-1.5B-Instruct directory")
     parser.add_argument("--synthetic", action="store_true", help="Use deterministic mock caches")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--steps", type=int, help="Updates (default 2 or sum of curriculum steps)")
     parser.add_argument("--batch-pairs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--frozen-frontend", choices=("legacy", "kvbind16"), default="legacy")
+    parser.add_argument("--frozen-frontend", choices=("legacy", "kvbind16", "kvbind_hier"), default="legacy")
+    parser.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=True,
+                        help="Checkpoint kvbind_hier memory writes during training (default enabled)")
     parser.add_argument("--curriculum", type=_curriculum, help="Comma-separated steps:seq_len stages")
     parser.add_argument("--warmup-steps", type=int, default=0,
                         help="Linear warmup then cosine decay to 10%% of peak LR (0 disables both)")
@@ -735,6 +793,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--lambda-final-ce", type=float, default=0.)
     parser.add_argument("--lambda-pair", type=float, default=0.)
     parser.add_argument("--lambda-qdiv", type=float, default=0.)
+    parser.add_argument("--lambda-sparse", type=float, default=0.,
+                        help="Ramp the kvbind_hier write gate penalty to this weight (e.g. 0.05)")
     parser.add_argument("--train-len", type=int, default=4096)
     parser.add_argument("--eval-lens", type=int, nargs="+", default=[4096, 16384])
     parser.add_argument("--eval-pairs", type=int, default=2)
@@ -753,12 +813,16 @@ def main(argv: list[str] | None = None) -> None:
         args.curriculum = [(args.steps, args.train_len)]
     elif sum(count for count, _ in args.curriculum) != args.steps:
         parser.error("--curriculum step counts must sum to --steps")
-    weights = (args.lambda_final_ce, args.lambda_pair, args.lambda_qdiv)
+    weights = (args.lambda_final_ce, args.lambda_pair, args.lambda_qdiv, args.lambda_sparse)
     if args.warmup_steps < 0 or any(not math.isfinite(x) or x < 0
                                     for x in (args.grad_clip, args.weight_decay, *weights)):
         parser.error("warmup, clipping, weight decay and loss weights must be finite and nonnegative")
-    if any(weights) and args.frozen_frontend != "kvbind16":
-        parser.error("frontend losses require --frozen-frontend kvbind16")
+    if args.lambda_sparse and args.frozen_frontend != "kvbind_hier":
+        parser.error("--lambda-sparse requires --frozen-frontend kvbind_hier")
+    if args.arm == "m4_hegel_eucl" and args.frozen_frontend != "kvbind_hier":
+        parser.error("--arm m4_hegel_eucl requires --frozen-frontend kvbind_hier")
+    if any(weights) and args.frozen_frontend not in ("kvbind16", "kvbind_hier"):
+        parser.error("frontend losses require --frozen-frontend kvbind16 or kvbind_hier")
     if not args.synthetic:
         if args.model_path is None or not args.model_path.is_dir():
             parser.error(f"--model-path must be an existing local Qwen directory (got {args.model_path}). "
