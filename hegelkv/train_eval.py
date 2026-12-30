@@ -238,7 +238,7 @@ def compute_total_loss(
 
 def build_arm(
     arm: str, cfg: Config, ablation_flags: dict | None = None, *, use_reopen: bool = False,
-    use_address_sketch: bool = False, stop_cost: float = 0.0,
+    use_address_sketch: bool = False, stop_cost: float = 0.0, uniform_page_pool: bool = False,
 ) -> nn.Module:
     """Import just the requested arm's dependencies, including on partial checkouts."""
     if arm not in ARMS:
@@ -254,6 +254,10 @@ def build_arm(
             model.use_reopen = True
         if use_address_sketch:
             model.use_address_sketch = True
+        if uniform_page_pool:
+            model.uniform_page_pool = True
+            with torch.no_grad():
+                model.page_pool.zero_()
         return model
 
     from .executor import HegelKVExecutor
@@ -283,6 +287,8 @@ def build_arm(
         hooks["use_address_sketch"] = True
     if stop_cost:
         hooks["stop_cost"] = stop_cost
+    if uniform_page_pool:
+        hooks["uniform_page_pool"] = True
     return HegelKVExecutor(cfg, **hooks)
 
 
@@ -378,6 +384,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--variant", choices=("native", "compact", "packed", "early_stop"), default="native")
     parser.add_argument("--stop-cost", type=float, default=0.0,
                         help="penalty for continuing when a summary stop is feasible")
+    parser.add_argument("--uniform-page-pool", action="store_true",
+                        help="initialize page_pool uniformly instead of peaked at token offset 2")
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--phases", type=_parse_phases,
                         help="comma-separated steps:length[:phase], named phases apply to compact R3")
@@ -915,7 +923,8 @@ def main(argv: list[str] | None = None) -> None:
         torch.cuda.reset_peak_memory_stats(device)
     cfg = Config(width=args.width, state_dim=args.state_dim, page=args.page, top_pages=args.top_pages)
     model = build_arm(args.arm, cfg, args.ablation_flags, use_reopen=args.use_reopen,
-                      use_address_sketch=args.public_address_sketch, stop_cost=args.stop_cost).to(device)
+                      use_address_sketch=args.public_address_sketch, stop_cost=args.stop_cost,
+                      uniform_page_pool=args.uniform_page_pool).to(device)
     regimes = REGIMES if args.regime == "all" else (args.regime,)
     step, train_sec = _train(model, cfg, args, regimes, device, amp)
     params = inspect.signature(sample_batch).parameters
@@ -927,6 +936,7 @@ def main(argv: list[str] | None = None) -> None:
         "phases": args.phases, "variant": args.variant, "eval_split": args.eval_split,
         "sampler_support": {name: name in params for name in ("variant", "curriculum_phase")},
         "grad_clip": args.grad_clip, "lambda_route": args.lambda_route, "stop_cost": args.stop_cost,
+        "uniform_page_pool": args.uniform_page_pool,
         "lambda_event": args.lambda_event, "r5_goal_loss": args.r5_goal_loss,
         "r5_eval_all_prefs": args.r5_eval_all_prefs,
         "eval_lens": args.eval_lens, "diag_prefix_pairs": min(args.diag_prefix_pairs, args.eval_pairs),

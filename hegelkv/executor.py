@@ -819,6 +819,7 @@ class HegelKVExecutor(nn.Module):
         allow_early_stop: bool = True,
         enable_lateral_scaffold: bool = False,
         stop_cost: float = 0.0,
+        uniform_page_pool: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -827,6 +828,7 @@ class HegelKVExecutor(nn.Module):
         self.use_address_sketch = use_address_sketch
         self.allow_early_stop = allow_early_stop
         self.stop_cost = float(stop_cost)
+        self.uniform_page_pool = bool(uniform_page_pool)
         d, w = cfg.state_dim, cfg.width
         self.embedding = nn.Embedding(cfg.vocab_size, w)
         self.conv = nn.Sequential(*(_CausalBlock(w, rate) for rate in (1, 2, 4)), nn.LayerNorm(w))
@@ -841,7 +843,10 @@ class HegelKVExecutor(nn.Module):
         self.local_bias = nn.Parameter(-torch.stack(((lag - 2.5).square(),
                                                     ((lag - 4) / 2).square())).log1p())
         self.query_norm = nn.LayerNorm(d)
-        self.page_pool = nn.Parameter(-(torch.arange(cfg.page, dtype=torch.float) - 2).square().log1p())
+        if uniform_page_pool:
+            self.page_pool = nn.Parameter(torch.zeros(cfg.page, dtype=torch.float))
+        else:
+            self.page_pool = nn.Parameter(-(torch.arange(cfg.page, dtype=torch.float) - 2).square().log1p())
         self.page_gate = nn.Linear(w, 1, bias=False)
         self.address = nn.Linear(w, d, bias=False)
         self.page_norm = nn.LayerNorm(d)
@@ -1533,9 +1538,8 @@ class HegelKVExecutor(nn.Module):
                     other_ok = feasible & (kinds != Kind.STOP)
                     both = stop_ok.any(-1) & other_ok.any(-1)
                     if both.any():
-                        s_stop = scores.float().masked_fill(~stop_ok, -torch.inf).amax(-1)[both]
-                        s_other = scores.float().masked_fill(~other_ok, -torch.inf).amax(-1)[both]
-                        aux = aux + self.stop_cost * F.softplus(s_other - s_stop).mean()
+                        non_stop_prob = (soft * (kinds != Kind.STOP).to(soft.dtype)).sum(-1)
+                        aux = aux + self.stop_cost * non_stop_prob[both].mean()
                 hard = hard + (soft - soft.detach())
             features = slate.features.masked_fill(~valid[..., None], 0)
             params = {key: slate.edge_params[key] for key in
