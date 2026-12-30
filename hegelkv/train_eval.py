@@ -41,7 +41,8 @@ if TYPE_CHECKING:
 
 
 REGIMES = ("r1", "r2", "r3", "r4", "r5")
-ARMS = ("b0_flat", "b1_symtree", *SLUGS, "m6_unified")
+_QUOTIENT_ARMS = ("m4_quotient_glued", "m4_quotient_portal")
+ARMS = ("b0_flat", "b1_symtree", *SLUGS, "m6_unified", *_QUOTIENT_ARMS)
 _R5_EVAL_PREFERENCES = (
     (1., 0., 0.), (0., 1., 0.), (0., 0., 1.),
     (.5, .5, 0.), (.5, 0., .5), (0., .5, .5), (1 / 3, 1 / 3, 1 / 3),
@@ -264,6 +265,13 @@ def build_arm(
     from .interface import build_plugin
 
     flags = dict(ablation_flags or {})
+    if arm in _QUOTIENT_ARMS:
+        from .quotient.m4_quotient import build_quotient_arm
+
+        return build_quotient_arm(
+            arm, cfg, flags, use_reopen=use_reopen, use_address_sketch=use_address_sketch,
+            stop_cost=stop_cost, uniform_page_pool=uniform_page_pool,
+        )
     components = [arm]
     if arm == "m6_unified":
         components = flags.pop("components", [slug for slug in SLUGS if slug.endswith("_hegel")])
@@ -858,6 +866,9 @@ def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
     pending_swaps = defaultdict(list)
     prefix = min(args.diag_prefix_pairs, args.eval_pairs)
     diagnostic = args.output_json.with_suffix(".diag_64.json")
+    topology = getattr(model, "topology", None)
+    track_quotient = hasattr(topology, "reset_quotient_stats")
+    prefix_counts = {}
 
     def publish(path, results, count, provisional):
         _write_json(path, {
@@ -866,13 +877,8 @@ def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
             "peak_vram_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
         })
 
-    # Finish the same prefix in every cell before spending time on the tail.
-    # Each partial write is independently readable by the scheduler.
-    for provisional, count in ((True, prefix), (False, args.eval_pairs)):
-        if count == 0:
-            continue
-        results = {}
-        for (length, regime), cell in cells.items():
+    def run_batches(length, regime, cell, boundaries, *, off=False):
+        for count in boundaries:
             while cell.pairs < count:
                 # Keep the held-out sample stream fixed even if the prefix
                 # boundary falls inside a batch.
@@ -894,17 +900,47 @@ def _evaluate(model, cfg, args, regimes, device, amp, metadata) -> None:
                     with _autocast(device, amp):
                         result = model(public, return_trace=regime != "r3")
                     pred, labels = cell.update(public, batch.targets, result, 2 * skip)
-                    if remaining > 0:
+                    if not off and remaining > 0:
                         pending_swaps[cell].append((public, pred, labels, min(size, remaining), donor_seed,
                                                     batch.targets if regime == "r3" else None, 2 * skip))
+
+    # Finish the same prefix in every cell before spending time on the tail.
+    # Each partial write is independently readable by the scheduler.
+    for provisional, count in ((True, prefix), (False, args.eval_pairs)):
+        if count == 0:
+            continue
+        results = {}
+        for (length, regime), cell in cells.items():
+            # Resume only this cell's prefix. Snapshot before interchange
+            # forwards can add unrelated index and scoring calls.
+            if track_quotient:
+                topology.reset_quotient_stats(prefix_counts.get(cell))
+            run_batches(length, regime, cell, (count,))
+            stats = topology.quotient_override_stats() if track_quotient else {}
+            if provisional and track_quotient:
+                prefix_counts[cell] = replace(topology.rates)
             if not provisional:
                 with _autocast(device, amp):
                     for *request, targets, first_row in pending_swaps.pop(cell, []):
                         cell.interchange(model, *request, cfg=cfg, targets=targets, first_row=first_row,
                                          variant=args.variant, split=args.eval_split)
-            results.setdefault(str(length), {})[regime] = cell.summary()
+            results.setdefault(str(length), {})[regime] = {**cell.summary(), **stats}
             if provisional:
                 publish(diagnostic, results, count, True)
+    if track_quotient and not args.ablation_flags.get("quotient_off"):
+        try:
+            topology.set_quotient_off(True)
+            for length, regime in cells:
+                replay = _Evaluation(regime, r5_eval_all_prefs=args.r5_eval_all_prefs)
+                topology.reset_quotient_stats()
+                # Reproduce even a split batch at the diagnostic boundary.
+                run_batches(length, regime, replay, (prefix, args.eval_pairs), off=True)
+                accuracy = _accuracy(torch.cat(replay.columns["hit"]))
+                metrics = results[str(length)][regime]
+                metrics.update(quotient_off_accuracy=accuracy,
+                               quotient_drop=metrics["accuracy"] - accuracy)
+        finally:
+            topology.set_quotient_off(False)
     publish(args.output_json, results, args.eval_pairs, False)
 
 

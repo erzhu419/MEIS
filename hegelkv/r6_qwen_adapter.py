@@ -650,6 +650,7 @@ def _trace_margins(trace, gold: Tensor) -> Tensor:
 @torch.no_grad()
 def _evaluate(model, batch, length, args, device, amp, frontend=None):
     model.eval()
+    track_quotient = hasattr(model.topology, "reset_quotient_stats")
     hierarchical = args.frozen_frontend == "kvbind_hier"
     alpha_sums = dict(mean_alpha_live=0., mean_alpha_init=0.)
     if frontend is not None:
@@ -683,6 +684,8 @@ def _evaluate(model, batch, length, args, device, amp, frontend=None):
                 route, inputs = model, (public,)
             if not offset:
                 route(*inputs, return_trace=True)  # warm up this length
+                if track_quotient:
+                    model.topology.reset_quotient_stats()
             start = _clock(device)
             result = route(*inputs, return_trace=True)
             latencies.append(1000 * (_clock(device) - start))
@@ -724,6 +727,8 @@ def _evaluate(model, batch, length, args, device, amp, frontend=None):
     )}
     if hierarchical:
         metrics.update({key: value / args.eval_pairs for key, value in alpha_sums.items()})
+    if track_quotient:
+        metrics.update(model.topology.quotient_override_stats())
     metrics.update(
         h12_rms_pre=h12_rms, h0_rms_pre=h0_rms,
         live_vs_unrel_q_cos=torch.cat(cosines).mean().item(),
@@ -862,6 +867,17 @@ def _run(args):
     start = _clock(device)
     results = {str(length): _evaluate(model, batch, length, args, device, amp, frontend)
                for length in args.eval_lens}
+    if hasattr(model.topology, "set_quotient_off") and not flags.get("quotient_off"):
+        try:
+            model.topology.set_quotient_off(True)
+            for length in args.eval_lens:
+                replay = _evaluate(model, batch, length, args, device, amp, frontend)
+                metrics = results[str(length)]
+                accuracy = replay["paired_route_acc"]
+                metrics.update(quotient_off_paired_route_acc=accuracy,
+                               quotient_drop=metrics["paired_route_acc"] - accuracy)
+        finally:
+            model.topology.set_quotient_off(False)
     params = sum(p.numel() for p in model.parameters())
     if frontend is not None:
         params += sum(p.numel() for p in frontend.parameters())
