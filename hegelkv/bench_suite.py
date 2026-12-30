@@ -238,6 +238,73 @@ def _r1(row: _Row, rng: Random, cfg: Config) -> list[_Row]:
     return _alias_pair(row, rng, [g[0] for g in facts], changed, facts[changed][1])
 
 
+def _r1_early_stop(row: _Row, rng: Random, cfg: Config) -> list[_Row]:
+    """Only the repeated public records admit a multi-page summary as evidence."""
+    page = cfg.page
+    if page < 8:
+        raise ValueError("r1 early_stop requires at least 8 tokens per page")
+    row.archive_end = _archive_limit(len(row.tokens), page)
+    total_pages = row.archive_end // page
+    # Keep the same scale at 4K and 16K. Short fixtures need eight regions
+    # with at least one binary merge apiece.
+    region_pages = 16 if total_pages >= 64 else 1 << max(1, (total_pages // 8).bit_length() - 1)
+    num_regions = total_pages // region_pages
+    if num_regions < 8:
+        raise ValueError("r1 early_stop requires at least 8 aligned multi-page regions")
+
+    # Restart the same boilerplate on each page, including odd page sizes.
+    row.tokens[:row.archive_end] = row.tokens[:page] * total_pages
+    regions = rng.sample(range(num_regions), 8)
+    addresses = rng.sample(range(64 * 16), 8)
+    values = iter(rng.sample(range(64), 6))  # four answers and two distinct defaults
+    private_values = set()
+    dense = []
+    facts: list[list[_Fact]] = [[], [], [], []]
+    for i, (region, address) in enumerate(zip(regions, addresses)):
+        sid = i // 2
+        key = (ENTITY + address // 16, REL + address % 16)
+        start = region * region_pages
+        end = start + region_pages
+        if sid >= 2:
+            dense.extend((p * page, (p + 1) * page) for p in range(start, end))
+            row.tokens[start * page:end * page] = rng.choices(range(ENTITY, NIBBLE), k=region_pages * page)
+        if sid in (0, 2):
+            value = next(values)
+            default = value if sid == 0 else next(values)
+            # On a two-page fixture the exception has no majority contrast.
+            # Do not leak its position through an extra marker or the prompt.
+            target = rng.randrange(start, end) if sid == 2 else start
+            for p in range(start, end):
+                row.pos = p * page
+                row.put(REC_OPEN, *key, MACRO, VALUE + (value if p == target else default), REC_CLOSE)
+            span = (start * page, end * page) if sid == 0 else (target * page, (target + 1) * page)
+            fact = _Fact(key, value, span)
+        else:
+            data = _bytes(rng)
+            while data in private_values:
+                data = _bytes(rng)
+            private_values.add(data)
+            encoded = _encode(data, cfg)
+            # On tiny pages the header or terminator may straddle a boundary.
+            # Keep the payload on one page and the whole record in its region.
+            width = len(encoded)
+            first = start + (page < width + 4)
+            limit = end - (page == width)
+            if first >= limit:
+                raise ValueError("r1 early_stop needs room around the encoded payload page")
+            p = rng.randrange(first, limit)
+            lo = min(p * page + 4, (p + 1) * page - width, end * page - width - 1)
+            row.pos = lo - 4
+            row.put(REC_OPEN, *key, DETAIL, *encoded, REC_CLOSE)
+            fact = _Fact(key, data, (lo, lo + width))
+        facts[sid].append(fact)
+
+    row.meta["dense_spans"] = sorted(dense)
+    row.pos = row.archive_end
+    changed = rng.randrange(4)
+    return _alias_pair(row, rng, [g[0] for g in facts], changed, facts[changed][1])
+
+
 def _r2(row: _Row, rng: Random, cfg: Config, first_cut: int | None = None) -> list[_Row]:
     length = len(row.tokens)
     cell = _cell(cfg, length)
@@ -737,19 +804,23 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
     For interchange, align_to matches an independent draw to the public
     request schedule and preferences of a batch of the same regime.
 
+    R1 early_stop uses aligned regions with repeated public records, single
+    exceptions and private details, all addressed by the same prompt grammar.
     Compact R3 (direct, one_hop or default crossed) and packed R5 expose
     required evidence roles in Targets only. Compact dev and test/ood split
     the held-out tuples. Native test/ood retain their original full bucket.
     """
     if regime not in REGIMES:
         raise ValueError(f"unknown regime {regime!r}")
-    if variant != "native" and (regime, variant) not in (("r3", "compact"), ("r5", "packed")):
+    if variant != "native" and (regime, variant) not in (
+        ("r1", "early_stop"), ("r3", "compact"), ("r5", "packed")
+    ):
         raise ValueError(f"unsupported variant {variant!r} for {regime}")
     if curriculum_phase is not None and (
         variant != "compact" or curriculum_phase not in ("direct", "one_hop", "crossed")
     ):
         raise ValueError("curriculum_phase must be direct, one_hop or crossed for compact R3")
-    if variant != "native" and cfg.page < 16:
+    if variant in ("compact", "packed") and cfg.page < 16:
         raise ValueError("compact and packed records require at least 16 tokens per page")
     if batch_pairs < 1 or seq_len < 256 or cfg.vocab_size < 256:
         raise ValueError("need positive batch_pairs, seq_len >= 256 and vocab_size >= 256")
@@ -781,7 +852,7 @@ def sample_batch(regime: str, *, batch_pairs: int, seq_len: int, cfg: Config, se
         pattern = rng.choices(range(CALM, ENTITY), k=4)
         row = _Row((pattern * ((seq_len + 3) // 4))[:seq_len])
         if regime == "r1":
-            pair = _r1(row, rng, cfg)
+            pair = _r1_early_stop(row, rng, cfg) if variant == "early_stop" else _r1(row, rng, cfg)
         elif regime == "r2":
             first_cut = int(align_to.cut[2 * index, 0]) if align_to is not None else None
             pair = _r2(row, rng, cfg, first_cut)

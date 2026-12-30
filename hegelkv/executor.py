@@ -812,6 +812,7 @@ class HegelKVExecutor(nn.Module):
         use_address_sketch: bool = False,
         allow_early_stop: bool = True,
         enable_lateral_scaffold: bool = False,
+        stop_cost: float = 0.0,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -819,6 +820,7 @@ class HegelKVExecutor(nn.Module):
         self.use_reopen = use_reopen
         self.use_address_sketch = use_address_sketch
         self.allow_early_stop = allow_early_stop
+        self.stop_cost = float(stop_cost)
         d, w = cfg.state_dim, cfg.width
         self.embedding = nn.Embedding(cfg.vocab_size, w)
         self.conv = nn.Sequential(*(_CausalBlock(w, rate) for rate in (1, 2, 4)), nn.LayerNorm(w))
@@ -1518,6 +1520,11 @@ class HegelKVExecutor(nn.Module):
             if self.training:
                 feasible = valid & (slate.resource_cost <= remaining[:, None]).all(-1)
                 soft = _masked_softmax(scores, feasible)
+                if self.stop_cost > 0:
+                    has_stop = (feasible & (kinds == Kind.STOP)).any(-1)
+                    if has_stop.any():
+                        non_stop_prob = (soft * (kinds != Kind.STOP).to(soft.dtype)).sum(-1)
+                        aux = aux + self.stop_cost * non_stop_prob[has_stop].mean()
                 hard = hard + (soft - soft.detach())
             features = slate.features.masked_fill(~valid[..., None], 0)
             params = {key: slate.edge_params[key] for key in
