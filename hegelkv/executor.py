@@ -498,14 +498,16 @@ class _Trigger(nn.Module):
 class _Directory(nn.Module):
     """Leaves first, followed by contiguous levels of pooled, visible children."""
 
-    def __init__(self, cfg, flat, stops, lateral=False):
+    def __init__(self, cfg, flat=False, allow_stop=False, lateral=False,
+                 normalize_interior_keys: bool = False):
         super().__init__()
         self.cfg, self.flat = cfg, flat
+        self.normalize_interior_keys = normalize_interior_keys
         self.lateral = lateral and not flat and cfg.degree > 0
         if self.lateral:
             self.edge_bias = nn.Parameter(torch.tensor(-0.75))
         self.key = nn.Linear(cfg.state_dim, cfg.state_dim, bias=False)
-        self.stop = nn.Linear(cfg.state_dim, 1) if stops and not flat else None
+        self.stop = nn.Linear(cfg.state_dim, 1) if allow_stop and not flat else None
         if self.stop is not None:
             # A pooled summary is naturally closer than its children in
             # distance geometry. Give descent room before learning to stop.
@@ -540,6 +542,10 @@ class _Directory(nn.Module):
             vectors = vectors.view(n, -1, f, 2, d)
             mean = vectors.sum(2) / live.sum(2).clamp_min(1)[..., None, None]
             key, summary = mean.unbind(2)
+            if self.normalize_interior_keys:
+                key_norm = key.norm(dim=-1, keepdim=True)
+                key = torch.where(key_norm > 1e-3, key / key_norm.clamp_min(1e-3) * math.sqrt(d), key)
+                mean = torch.stack((key, summary), 2)  # Radii use the stored parent key.
             distances = (vectors - mean.unsqueeze(2)).norm(dim=-1)
             radius = (distances + F.pad(radius, (0, 0, 0, pad)).view(n, -1, f, 2))
             radius = radius.masked_fill(~live[..., None], 0).amax(2)
@@ -2155,3 +2161,99 @@ class HegelKVExecutor(nn.Module):
             return result
         finally:
             self.train(training)
+
+    @torch.no_grad()
+    def prepare_direct_frozen_space(self) -> None:
+        """Initialize the built-in routing projections in the frozen address frame."""
+        if isinstance(self.topology, _Directory):
+            if not self.topology.flat:
+                self.topology.normalize_interior_keys = True
+            nn.init.eye_(self.topology.key.weight)
+        if isinstance(self.geometry, _Geometry):
+            nn.init.eye_(self.geometry.q_proj.weight)
+        if isinstance(self.views, _Views):
+            nn.init.eye_(self.views.conditioner.weight)  # Trailing preference columns are zero.
+            self.views.conditioner.bias.zero_()
+            self.views.goals.weight.zero_()
+
+    def forward_preencoded(
+        self, batch: PublicBatch, query: Tensor, pages: Tensor, *, return_trace: bool = False,
+    ) -> ForwardResult:
+        """Route already-remapped queries over public page descriptors, without a payload read."""
+        from types import SimpleNamespace
+
+        batch.check_shapes()
+        n, q = batch.cut.shape
+        cfg, device = self.cfg, batch.cut.device
+        if query.shape != (n, q, cfg.state_dim):
+            raise ValueError("expected query [N, Q, state_dim]")
+        if pages.ndim != 3 or pages.size(0) != n or pages.size(-1) != cfg.state_dim:
+            raise ValueError("expected pages [N, P, state_dim]")
+
+        # Mask before indexing so no parent can include a future or excluded sibling.
+        page = cfg.page
+        capacity = max(0, min(pages.size(1), int(batch.archive_end.max()) // page))
+        p = max(1, capacity)
+        length = batch.frozen.writer.size(1) if batch.frozen is not None else batch.tokens.size(1)
+        cut = batch.cut.clamp(0, length).masked_fill(~batch.valid, 0)
+        valid_end = torch.minimum(cut, batch.archive_end[:, None])
+        complete = (torch.arange(p, device=device) + 1) * page <= valid_end[..., None]
+        if batch.frozen is not None:
+            barred = batch.frozen.excluded[:, :p]
+            complete = complete & ~F.pad(barred, (0, p - barred.size(1)), value=True)[:, None]
+        if not capacity:
+            pages = pages.new_zeros(n, 1, cfg.state_dim)
+            complete = torch.zeros_like(complete)
+        complete = complete.flatten(0, 1)
+        expanded = pages[:, None, :p].expand(-1, q, -1, -1).flatten(0, 1)
+        bank, edges, topo_aux = self.topology.index(expanded.masked_fill(~complete[..., None], 0), complete)
+
+        # As in _prefill, enforce physical visibility for both page and token span plugins.
+        start, end = bank.span.unbind(-1)
+        leaf = (bank.children < 0).all(-1)
+        unit_pages = (leaf & (bank.ids >= 0) & (end - start == 1)).any(1, keepdim=True)
+        ordinal = torch.where(unit_pages, start, start // page)
+        visible = (bank.ids >= 0) & (start >= 0) & (end > start)
+        visible &= torch.where(unit_pages, end * page, end) <= valid_end.reshape(-1, 1)
+        visible &= complete.any(-1, keepdim=True)
+        visible &= ~leaf | ((ordinal < p) & complete.gather(1, ordinal.clamp(0, p - 1)))
+        empty = pages.new_empty(n, 0, cfg.width)
+        archive = _Archive(bank, complete, empty, empty, None, visible, leaf, ordinal)
+        state = Snapshot("direct-frozen", batch.cut, bank.ids, {}, edges, torch.zeros_like(cut))
+
+        totals = {k: cut.new_zeros(()) for k in REQUIRED_TOTAL_KEYS}
+        peaks = {k: cut.new_zeros(()) for k in REQUIRED_PEAK_KEYS}
+        extra = {k: cut.new_zeros(()) for k in (
+            "trunc_cycle", "trunc_hops", "trunc_err", "trunc_depth_fuse",
+            "leaf_attachments", "distinct_group_pages", "fetched_pages",
+        )}
+        totals["queries"] = batch.valid.sum()
+        size = _nbytes(*vars(bank).values(), complete, visible, leaf, ordinal, state.versions)
+        if edges is not None:
+            size += _nbytes(edges.endpoints, edges.live, edges.version, *edges.params.values())
+            if "postings_overflow" in edges.params:
+                extra["postings_overflow"] = edges.params["postings_overflow"].sum() / totals["queries"].clamp_min(1)
+        totals["build_bytes"] = peaks["persistent_bytes"] = cut.new_tensor(size)
+        telemetry = Telemetry(totals, peaks, extra)
+
+        # _route owns beam pruning, resource charges and telemetry. Give it call-local
+        # no-op read hooks so the executor and its registered modules never change.
+        def no_read(archive, selected, feature, *args, **kwargs):
+            zero = feature.new_zeros(len(feature), 1)
+            return zero, zero[:, None], zero.bool(), None, None
+
+        router = SimpleNamespace(
+            cfg=cfg, training=self.training, views=self.views, _candidates=self._candidates,
+            use_reopen=self.use_reopen, _reopen=self._reopen,
+            memory=SimpleNamespace(remap=lambda state, conditioned, context: (conditioned, {})),
+            _gather=no_read, public=nn.Identity(), mode_gate=nn.Identity(),
+        )
+        requests = batch.valid.flatten().nonzero().flatten()
+        rounds, corrections = [] if return_trace else None, []
+        pricing = self._pricing(batch)
+        _, route_aux = HegelKVExecutor._route(
+            router, batch, archive, state, requests, query.flatten(0, 1), None,
+            telemetry, rounds, corrections, None, pricing)
+        trace = self._trace(rounds, batch, corrections, pricing) if return_trace else None
+        logits = query.new_zeros(n, q, cfg.n_slots, cfg.n_classes)
+        return ForwardResult(logits, trace, None, None, topo_aux + route_aux, telemetry)
