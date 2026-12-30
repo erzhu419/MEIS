@@ -463,7 +463,9 @@ def _run(args):
     device = torch.device(args.device)
     device_id, device_name = str(device), "CPU"
     if device.type == "cuda":
-        torch.cuda.set_device(device.index if device.index is not None else 0)
+        idx = device.index if device.index is not None else 0
+        torch.cuda.set_device(idx)
+        device = torch.device("cuda", idx)
         props = torch.cuda.get_device_properties(device)
         visible = os.getenv("CUDA_VISIBLE_DEVICES")
         ordinal = torch.cuda.current_device()
