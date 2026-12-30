@@ -1,0 +1,96 @@
+% MEIS, Table 3 Panel A and accompanying prose. No extra packages.
+% Source https://github.com/erzhu419/MEIS/blob/062b1dc4ff53449449ec293e5fce18f616eab31f/workflow/02_quotient_wormhole/07_turn7_closure_scoreboard.md
+% Use a full-width table in a two-column format. Move the labelled
+% appendix paragraphs to the supplement. Percentage changes are in pp.
+\subsection{When Do Lateral Connections Help?}
+
+\begin{center}
+\small
+\textbf{Table 3, Panel A. Compact R3, out-of-distribution evaluation}\par
+\medskip
+\begingroup
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{@{}lrrrr@{}}
+\hline
+Method & 4K (\%) & 16K (\%) & E at 16K (\%) & $j_{\rm rt}$ at 16K\\
+\hline
+Aligned vertical $V_{AK}$ & $95.35\pm1.31$ & $93.46\pm0.34$ & $82.83\pm1.86$ & 20\\
+Portal $P$ & $96.45\pm0.58$ & $92.86\pm1.20$ & $82.77\pm2.81$ & $22\pm1$\\
+Trained OFF & $95.10\pm1.18$ & $92.38\pm1.09$ & $80.00\pm3.02$ & 20\\
+Sham & $95.20\pm1.08$ & $91.40\pm0.68$ & $77.73\pm2.42$ & $27\pm1$\\
+\hline
+M4 vanilla $V$ & $91.04\pm2.26$ & $87.88\pm1.90$ & $68.50\pm5.19$ & 20\\
+M4 Hegel & $77.86\pm1.54$ & $76.91\pm3.37$ & $39.34\pm7.95$ & 28\\
+Flat B0 & $93.93\pm1.12$ & $93.96\pm1.13$ & $82.54\pm3.30$ & 1019\\
+Symmetric B1 & $72.32\pm4.52$ & $72.36\pm4.24$ & $29.16\pm9.59$ & 16\\
+\hline
+\end{tabular}
+\endgroup
+\end{center}
+\noindent{\footnotesize Values are means and sample standard deviations across five fits.
+Each length has 128 scene pairs per fit, with 3,072 query responses including
+1,024 on branch E. Width is the reported peak number of simultaneous
+routing candidates. Constant widths omit zero dispersion.}\par
+
+\paragraph{Vertical alignment.}
+Copying the context projection into the address projection and initializing
+the directory key matrix to identity improved vertical M4 accuracy by
+$5.58\pm1.65$ percentage points at 16K and $14.34\pm4.30$ points on E.
+The aligned model came within 0.50 points of flat search at a
+$50.95\times$ smaller reported peak routing width. The two matrices
+were initialized jointly and remained trainable.
+
+\paragraph{Retrained comparison.}
+The principal contrast, fixed after the pilot and before the closing batch,
+compared the weighted quotient-inspired portal with the same architecture
+trained with both enhancements disabled (OFF). The 16K difference was
+$+0.482\pm1.274$ points, positive in three of five fits.
+The secondary contrasts favored the portal at 4K ($+1.35$ points)
+and on E at 16K ($+2.77$ points), each in five of five fits.
+At 16K the portal trailed aligned vertical M4 by 0.60 points overall
+and 0.06 points on E.
+
+\paragraph{Dependence on physical traversal.}
+On the original 32-pair prefix, removing the first selected directed edge
+reduced portal accuracy by 1.20 and 3.36 points at 4K and 16K.
+The corresponding effects for legacy M4 Hegel were $-1.22$ and $-0.44$
+points. Across all 128 pairs the portal effects were $+1.57\pm0.39$
+and $+3.24\pm0.97$ points. Disabling all physical edges while retaining
+peer scoring reduced 16K accuracy by $3.53\pm1.00$ points.
+Branch E accounted for 489 of the 542 net correct responses attributable
+to physical access in that replay. This concentration helps explain how
+strong dependence within a trained model can coexist with a small advantage
+over a retrained control.
+
+% Move the following to the appendix.
+\paragraph{Appendix. Ordered replay contrasts.}
+Let $A$ denote the trained portal with all physical edges disabled and
+peer scoring retained, and $Q$ the same checkpoint with both disabled.
+At 16K, in percentage points,
+\[
+ P-{\rm OFF}=(P-A)+(A-Q)+(Q-{\rm OFF})
+             =3.53-1.83-1.22=0.48 .
+\]
+The middle term measures peer scoring conditional on physical edges being
+disabled. The experiment lacks the physical-on, peer-off cell needed
+to estimate the interaction. With edges disabled, peer scoring cost
+62 net correct responses on D/F (5,120 observations) and 219 on B/E
+(10,240 observations). On D/F the combined intervention $P-Q$ cost
+60 net correct responses. Physical access $P-A$ helped twice and hurt
+zero times on D/F. At 4K, $A-Q$ was positive overall ($+0.31$ points).
+
+\paragraph{Appendix. Control probes and statistical units.}
+First-edge removal changed six of 10,240 D/F predictions across both
+lengths. All came from branch F in two 16K scenes for seed 303.
+In scene 28 four answers changed between incorrect values.
+In scene 77 two correct answers became incorrect after removal.
+The counts describe repeated probes within scenes. We report paired
+differences across seeds, each with its own evaluation scenes. The
+first three paired fits informed the pilot. On the two newly completed
+OFF comparisons the pooled 16K difference was $-4/6144$ ($-0.065$ points).
+Sham changes realized width and traversal as well as peer identity.
+The OFF versus aligned-vertical contrast combines remaining implementation
+and initialization differences. The decomposition is consistent with
+co-adaptation and does not identify a unique training mechanism.
+
