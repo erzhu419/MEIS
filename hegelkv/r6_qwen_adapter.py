@@ -166,6 +166,34 @@ class _EarlyExit(Exception):
     """The frozen decoder has produced the last feature R6 needs."""
 
 
+def _encode_sm75_h12(context: Tensor, backbone) -> Tensor:
+    """Run layers 0..12 with chunked causal SDPA to avoid SM75 12 GiB GQA fallback."""
+    from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
+    from .sota_bench.sparse_qwen import _causal_prefill
+
+    batch, seq_len = context.shape
+    hidden = backbone.embed_tokens(context)
+    position_ids = torch.arange(seq_len, device=context.device).unsqueeze(0)
+    cos, sin = backbone.rotary_emb(hidden, position_ids)
+    for layer in backbone.layers[:13]:
+        residual = hidden
+        normed = layer.input_layernorm(hidden)
+        attn = layer.self_attn
+        head_dim = attn.head_dim
+        q = attn.q_proj(normed).view(batch, seq_len, -1, head_dim).transpose(1, 2)
+        k = attn.k_proj(normed).view(batch, seq_len, -1, head_dim).transpose(1, 2)
+        v = attn.v_proj(normed).view(batch, seq_len, -1, head_dim).transpose(1, 2)
+        if getattr(attn, "q_norm", None) is not None:
+            q = attn.q_norm(q.transpose(1, 2)).transpose(1, 2)
+        if getattr(attn, "k_norm", None) is not None:
+            k = attn.k_norm(k.transpose(1, 2)).transpose(1, 2)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        out = _causal_prefill(q, k, v).transpose(1, 2).reshape(batch, seq_len, -1)
+        hidden = residual + attn.o_proj(out)
+        hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
+    return hidden
+
+
 def _encode(context: Tensor, lexical: Tensor, backbone, table: Tensor | None) -> Tensor:
     """Capture zero-based decoder block 12 and the separate lexical embedding."""
     if table is not None:
@@ -175,6 +203,10 @@ def _encode(context: Tensor, lexical: Tensor, backbone, table: Tensor | None) ->
         length = torch.arange(1, x.size(1) + 1, device=x.device)
         h12 = x + x.cumsum(1) / length[:, None]
         h0 = table[lexical]
+    elif (context.is_cuda and context.size(1) > 4096
+          and torch.cuda.get_device_capability(context.device)[0] < 8):
+        h12 = _encode_sm75_h12(context, backbone)
+        h0 = backbone.get_input_embeddings()(lexical)
     else:
         captured = []
 
