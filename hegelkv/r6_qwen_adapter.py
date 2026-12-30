@@ -534,15 +534,22 @@ def _train(model, batch, args, device, amp, frontend=None):
         with _autocast(device, amp):
             if hierarchical:
                 r_query, pages, stats = frontend(public)
-                result = model.forward_preencoded(public, r_query, pages, return_trace=True)
+                if step > args.route_warmup_steps:
+                    result = model.forward_preencoded(public, r_query, pages, return_trace=True)
+                    spans = _candidate_spans(result.route, model.cfg, public, topology)
+                    loss = compute_total_loss(result, meta["targets"], model.cfg, lambda_route=1.,
+                                              candidate_spans=spans)
+                else:
+                    result = None
+                    loss = r_query.new_zeros(())
             else:
                 if frontend is not None:
                     public = replace(public, frozen=frontend(public.frozen))
                 with _capture_live_memory(model, public, args) as captured:
                     result = model(public, return_trace=True)
-            spans = _candidate_spans(result.route, model.cfg, public, topology)
-            loss = compute_total_loss(result, meta["targets"], model.cfg, lambda_route=1.,
-                                      candidate_spans=spans)
+                spans = _candidate_spans(result.route, model.cfg, public, topology)
+                loss = compute_total_loss(result, meta["targets"], model.cfg, lambda_route=1.,
+                                          candidate_spans=spans)
         if hierarchical:
             aux, aux_diag = frontend.compute_aux_loss(
                 r_query, pages, stats, public, meta["gold_pages"], page=model.cfg.page,
@@ -707,10 +714,12 @@ def _run(args):
     cfg = Config(width=args.width, state_dim=args.state_dim, page=args.page,
                  local_window=args.local_window, top_pages=1)
     amp = _resolve_amp(device, args.amp)
+    flags = dict(args.ablation_flags)
     if args.arm == "m4_hegel_eucl":
-        model = build_arm("m4_hegel", cfg, {"euclidean_bridge": True}).to(device)
+        flags.setdefault("euclidean_bridge", True)
+        model = build_arm("m4_hegel", cfg, flags).to(device)
     else:
-        model = build_arm(args.arm, cfg).to(device)
+        model = build_arm(args.arm, cfg, flags).to(device)
     if not args.synthetic:
         tokenizer, backbone = _load_qwen(args.model_path, device)
     frontend = None
@@ -749,7 +758,8 @@ def _run(args):
         arm=args.arm, mode="synthetic" if args.synthetic else "qwen", seed=args.seed,
         steps=args.steps, train_len=args.train_len, eval_lens=args.eval_lens,
         frozen_frontend=args.frozen_frontend, curriculum=args.curriculum,
-        warmup_steps=args.warmup_steps, grad_clip=args.grad_clip, weight_decay=args.weight_decay,
+        warmup_steps=args.warmup_steps, route_warmup_steps=args.route_warmup_steps,
+        ablation_flags=args.ablation_flags, grad_clip=args.grad_clip, weight_decay=args.weight_decay,
         lambda_final_ce=args.lambda_final_ce, lambda_pair=args.lambda_pair, lambda_qdiv=args.lambda_qdiv,
         **training, eval_sec=_clock(device) - start, eval_results=results,
         peak_vram_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
@@ -788,6 +798,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--curriculum", type=_curriculum, help="Comma-separated steps:seq_len stages")
     parser.add_argument("--warmup-steps", type=int, default=0,
                         help="Linear warmup then cosine decay to 10%% of peak LR (0 disables both)")
+    parser.add_argument("--route-warmup-steps", type=int, default=0,
+                        help="For kvbind_hier, train frontend aux loss alone before enabling route loss")
+    parser.add_argument("--ablation-flags", type=json.loads, default="{}",
+                        help="JSON object of plugin ablation kwargs passed to build_arm")
     parser.add_argument("--grad-clip", type=float, default=0., help="Max gradient norm (0 disables)")
     parser.add_argument("--weight-decay", type=float, default=0.)
     parser.add_argument("--lambda-final-ce", type=float, default=0.)
@@ -817,6 +831,14 @@ def main(argv: list[str] | None = None) -> None:
     if args.warmup_steps < 0 or any(not math.isfinite(x) or x < 0
                                     for x in (args.grad_clip, args.weight_decay, *weights)):
         parser.error("warmup, clipping, weight decay and loss weights must be finite and nonnegative")
+    if not isinstance(args.ablation_flags, dict):
+        parser.error("--ablation-flags must be a JSON object")
+    if args.route_warmup_steps < 0:
+        parser.error("--route-warmup-steps must be nonnegative")
+    if args.route_warmup_steps and args.frozen_frontend != "kvbind_hier":
+        parser.error("--route-warmup-steps requires --frozen-frontend kvbind_hier")
+    if args.route_warmup_steps and not (args.lambda_final_ce or args.lambda_pair):
+        parser.error("--route-warmup-steps requires --lambda-final-ce or --lambda-pair")
     if args.lambda_sparse and args.frozen_frontend != "kvbind_hier":
         parser.error("--lambda-sparse requires --frozen-frontend kvbind_hier")
     if args.arm == "m4_hegel_eucl" and args.frozen_frontend != "kvbind_hier":
