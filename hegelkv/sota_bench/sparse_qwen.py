@@ -174,18 +174,44 @@ def _select_tokens(kv: Tensor, tokens: Tensor | None) -> Tensor:
 
 
 def _causal_prefill(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-    if q.size(1) == k.size(1):
+    ampere_plus = (
+        q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
+    )
+    if q.size(1) == k.size(1) and (ampere_plus or not q.is_cuda or q.size(2) <= 512):
         return F.scaled_dot_product_attention(q, k, v, is_causal=True)
-    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+    if ampere_plus:
         return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
-    # CPU SDPA can fall back to a quadratic math kernel with enable_gqa.
-    # Use equal-head SDPA on one group at a time, with stride-zero KV views.
+    # CPU and pre-Ampere GPUs (e.g. Turing SM75 RTX 2080 / 2080 Ti) can fall back
+    # to a quadratic 12 GiB math score tensor on 16K GQA/causal SDPA. Chunk queries
+    # per KV group with stride-zero views and bounded causal masks.
     group = q.size(1) // k.size(1)
+    q_len = q.size(2)
+    q_chunk = 512
     outputs = []
     for g, block in enumerate(q.split(group, dim=1)):
-        outputs.append(F.scaled_dot_product_attention(
-            block, k[:, g:g+1].expand_as(block), v[:, g:g+1].expand_as(block), is_causal=True,
-        ))
+        kg = k[:, g:g+1]
+        vg = v[:, g:g+1]
+        if q_len <= q_chunk:
+            outputs.append(F.scaled_dot_product_attention(
+                block, kg.expand_as(block), vg.expand_as(block), is_causal=True,
+            ))
+            continue
+        chunks = []
+        for start in range(0, q_len, q_chunk):
+            end = min(start + q_chunk, q_len)
+            qb = block[:, :, start:end]
+            kb = kg[:, :, :end].expand(qb.size(0), qb.size(1), end, qb.size(3))
+            vb = vg[:, :, :end].expand(qb.size(0), qb.size(1), end, vb_dim := vg.size(3))
+            if start == 0:
+                chunks.append(F.scaled_dot_product_attention(qb, kb, vb, is_causal=True))
+            else:
+                row = torch.arange(start, end, device=q.device)[:, None]
+                col = torch.arange(end, device=q.device)[None, :]
+                mask = col <= row
+                chunks.append(F.scaled_dot_product_attention(qb, kb, vb, attn_mask=mask))
+        outputs.append(torch.cat(chunks, dim=2))
     return torch.cat(outputs, dim=1)
 
 
