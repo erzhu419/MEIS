@@ -48,7 +48,10 @@ _R5_EVAL_PREFERENCES = (
 )
 
 
-def _candidate_spans(trace: Trace, cfg: Config, public: PublicBatch, topology: str) -> Tensor:
+def _candidate_spans(
+    trace: Trace, cfg: Config, public: PublicBatch, topology: str, *,
+    allow_public_stop: bool = False, targets: Targets | None = None,
+) -> Tensor:
     """Decode the native directories' stable IDs outside the forward pass.
 
     The executor reports physical page ordinals for leaves. Interior IDs
@@ -81,10 +84,20 @@ def _candidate_spans(trace: Trace, cfg: Config, public: PublicBatch, topology: s
         end = (start + width).clamp_max(pages)
     leaf = trace.kind == Kind.LEAF
     bounds = torch.stack((torch.where(leaf, ids, start), torch.where(leaf, ids + 1, end)), -1)
-    # Native accept_spans mark private evidence. A summary-only stop cannot
-    # supply those bytes, even when its subtree covers their page.
+    bounds = bounds * cfg.page
     reads = leaf | (trace.kind == Kind.CHILD) | (trace.kind == Kind.EDGE)
-    return (bounds * cfg.page).masked_fill(~reads[..., None], -1)
+    if allow_public_stop and targets is not None:
+        # A continuation needs only overlap. A summary must be wholly inside
+        # a single public evidence span and can never supply private bytes.
+        cand_lo, cand_hi = bounds.unbind(-1)
+        sp_lo, sp_hi = targets.accept_spans[:, :, None, None].unbind(-1)
+        contained = (
+            targets.is_public[:, :, None, None, None]
+            & (sp_lo >= 0) & (sp_hi > sp_lo)
+            & (cand_lo[..., None] >= sp_lo) & (cand_hi[..., None] <= sp_hi)
+        ).any(-1)
+        reads = reads | ((trace.kind == Kind.STOP) & contained)
+    return bounds.masked_fill(~reads[..., None], -1)
 
 
 def _route_loss(trace: Trace, spans: Tensor, page: int, candidate_spans: Tensor | None) -> Tensor:
@@ -225,7 +238,7 @@ def compute_total_loss(
 
 def build_arm(
     arm: str, cfg: Config, ablation_flags: dict | None = None, *, use_reopen: bool = False,
-    use_address_sketch: bool = False,
+    use_address_sketch: bool = False, stop_cost: float = 0.0,
 ) -> nn.Module:
     """Import just the requested arm's dependencies, including on partial checkouts."""
     if arm not in ARMS:
@@ -268,6 +281,8 @@ def build_arm(
         hooks["use_reopen"] = True
     if use_address_sketch:
         hooks["use_address_sketch"] = True
+    if stop_cost:
+        hooks["stop_cost"] = stop_cost
     return HegelKVExecutor(cfg, **hooks)
 
 
@@ -342,7 +357,7 @@ def _sample(regime: str, *, variant: str, phase: str | None = None, **kwargs):
 
     # In a mixed run only the corresponding regime changes format. The
     # length schedule is universal, the named relation phases are R3-only.
-    if (regime, variant) not in (("r3", "compact"), ("r5", "packed")):
+    if (regime, variant) not in (("r1", "early_stop"), ("r3", "compact"), ("r5", "packed")):
         variant = "native"
     params = inspect.signature(sample_batch).parameters
     if "variant" in params:
@@ -360,7 +375,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--train-len", type=int, default=4096)
     parser.add_argument("--eval-lens", type=int, nargs="+", default=[4096, 16384])
     parser.add_argument("--eval-split", choices=("dev", "test", "ood"), default="test")
-    parser.add_argument("--variant", choices=("native", "compact", "packed"), default="native")
+    parser.add_argument("--variant", choices=("native", "compact", "packed", "early_stop"), default="native")
+    parser.add_argument("--stop-cost", type=float, default=0.0,
+                        help="penalty for continuing when a summary stop is feasible")
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--phases", type=_parse_phases,
                         help="comma-separated steps:length[:phase], named phases apply to compact R3")
@@ -395,6 +412,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         args.train_len = args.phases[-1][1]
     if args.top_pages < 1 or not math.isfinite(args.grad_clip) or args.grad_clip <= 0:
         parser.error("--top-pages and --grad-clip must be positive")
+    if not math.isfinite(args.stop_cost) or args.stop_cost < 0:
+        parser.error("--stop-cost must be finite and nonnegative")
     if not isinstance(args.ablation_flags, dict):
         parser.error("--ablation-flags must be a JSON object")
     if min(args.train_len, *args.eval_lens, args.batch_pairs, args.eval_pairs) < 1:
@@ -467,7 +486,11 @@ def _train(model, cfg, args, regimes, device, amp) -> tuple[int, float]:
             result = model(batch.public, return_trace=True)
             spans = None
             if result.route is not None and args.arm != "b0_flat":
-                spans = _candidate_spans(result.route, cfg, batch.public, topology)
+                spans = _candidate_spans(
+                    result.route, cfg, batch.public, topology,
+                    allow_public_stop=args.stop_cost > 0 or args.variant == "early_stop",
+                    targets=batch.targets,
+                )
             loss = compute_total_loss(
                 result, batch.targets, cfg, candidate_spans=spans, public=batch.public,
                 lambda_route=args.lambda_route, lambda_event=args.lambda_event,
@@ -622,6 +645,13 @@ class _Evaluation:
             public=targets.is_public[first_row:][valid], slice_id=branch[valid],
             joint=hit.reshape(pairs, -1).all(-1)[scene_valid],
         )
+        if result.route is not None:
+            trace = result.route
+            chosen = trace.valid & trace.chosen
+            stopped = (chosen & (trace.kind == Kind.STOP)).any((-1, -2))
+            leaf_reads = (chosen & (trace.kind == Kind.LEAF)).sum((-1, -2)).float()
+            query_depth = trace.valid.any(-1).sum(-1).float()
+            self.record(stopped=stopped[valid], leaf_reads=leaf_reads[valid], query_depth=query_depth[valid])
         diagnostics = result.telemetry.extra
         if "type_private" in diagnostics:
             private = ~targets.is_public[first_row:]
@@ -729,6 +759,11 @@ class _Evaluation:
     def summary(self) -> dict:
         data = {key: torch.cat(values) for key, values in self.columns.items()}
         hit, public, slices = data["hit"], data["public"], data["slice_id"]
+        slice_ids = slices.unique().tolist()
+
+        def by_slice(values: Tensor) -> dict[str, float]:
+            return {str(i): _accuracy(values[slices == i]) for i in slice_ids}
+
         tel = self.telemetry
         metrics = {
             **compute_summary_metrics(tel),
@@ -739,9 +774,17 @@ class _Evaluation:
             "slot_accuracy": _accuracy(data["slot_hit"]),
             "public_accuracy": _accuracy(hit[public]),
             "private_accuracy": _accuracy(hit[~public]),
-            "slice_accuracy": {str(i): _accuracy(hit[slices == i]) for i in slices.unique().tolist()},
+            "slice_accuracy": by_slice(hit),
             "joint_exact_rate": _accuracy(data["joint"]),
         }
+        if "stopped" in data:
+            stop = by_slice(data["stopped"])
+            metrics.update(
+                early_stop_by_slice=stop, early_stop_rate_mean=_accuracy(data["stopped"]),
+                leaf_reads_by_slice=by_slice(data["leaf_reads"]), depth_by_slice=by_slice(data["query_depth"]),
+            )
+            if self.regime == "r1" and {"0", "1", "2", "3"} <= stop.keys():
+                metrics["early_stop_selectivity"] = stop["0"] - max(stop["1"], stop["2"], stop["3"])
         if "pg_hit" in data and (~public).any():
             page = data["pg_hit"] & ~public
             record = data["record_hit"] & page
@@ -872,7 +915,7 @@ def main(argv: list[str] | None = None) -> None:
         torch.cuda.reset_peak_memory_stats(device)
     cfg = Config(width=args.width, state_dim=args.state_dim, page=args.page, top_pages=args.top_pages)
     model = build_arm(args.arm, cfg, args.ablation_flags, use_reopen=args.use_reopen,
-                      use_address_sketch=args.public_address_sketch).to(device)
+                      use_address_sketch=args.public_address_sketch, stop_cost=args.stop_cost).to(device)
     regimes = REGIMES if args.regime == "all" else (args.regime,)
     step, train_sec = _train(model, cfg, args, regimes, device, amp)
     params = inspect.signature(sample_batch).parameters
@@ -883,7 +926,7 @@ def main(argv: list[str] | None = None) -> None:
         "train_len": args.train_len, "steps": step, "batch_pairs": args.batch_pairs, "lr": args.lr,
         "phases": args.phases, "variant": args.variant, "eval_split": args.eval_split,
         "sampler_support": {name: name in params for name in ("variant", "curriculum_phase")},
-        "grad_clip": args.grad_clip, "lambda_route": args.lambda_route,
+        "grad_clip": args.grad_clip, "lambda_route": args.lambda_route, "stop_cost": args.stop_cost,
         "lambda_event": args.lambda_event, "r5_goal_loss": args.r5_goal_loss,
         "r5_eval_all_prefs": args.r5_eval_all_prefs,
         "eval_lens": args.eval_lens, "diag_prefix_pairs": min(args.diag_prefix_pairs, args.eval_pairs),
