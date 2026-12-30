@@ -109,21 +109,15 @@ def get_arm_docs() -> dict[str, dict[int, dict]]:
 
 
 def t_cyc(cell: dict) -> float:
-    return float(cell.get("telemetry", {}).get("totals", {}).get("trunc_cycles", 0))
+    return float(cell["trunc_cycle"])
 
 
 def hops_per_q(cell: dict) -> float:
-    if "hops_per_query" in cell:
-        return float(cell["hops_per_query"])
-    t = cell.get("telemetry", {}).get("totals", {})
-    return float(t.get("edge_hops", 0)) / max(1, int(cell["queries"]))
+    return float(cell["hop_rate"])
 
 
 def j_rt(cell: dict) -> float:
-    if "j_rt" in cell:
-        return float(cell["j_rt"])
-    p = cell.get("telemetry", {}).get("peaks", {})
-    return float(p.get("j_rt", p.get("max_frontier_width", 0)))
+    return float(cell["telemetry"]["peaks"]["joint_route"])
 
 
 def outcome_class(before: int, after: int, truth: int) -> str:
