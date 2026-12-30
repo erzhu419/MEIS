@@ -99,9 +99,11 @@ def _items(args, tokenizer, skipped):
         return load_longmemeval_ku_items(
             args.data_path, tokenizer, args.seq_len, max_items=args.n_items or None,
             page_size=args.page_size, local_window=args.local_window, skipped=skipped,
+            prompt_mode=args.external_prompt_mode,
         )
     return load_nolima_items(args.data_path, tokenizer, args.seq_len, n_items=args.n_items,
-                             seed=args.seed, page_size=args.page_size)
+                             seed=args.seed, page_size=args.page_size,
+                             prompt_mode=args.external_prompt_mode)
 
 
 def _meis_routes(checkpoint, pair, backbone, device, amp):
@@ -229,7 +231,7 @@ def _summary(benchmark, rows):
     if benchmark in _R6:
         return aggregate_r6(rows)
     if benchmark == "longmemeval_ku":
-        keys = ("ans_substr", "token_f1", "token_recall", "latest_evidence_recall",
+        keys = ("ans_substr", "ans_substr_num", "token_f1", "token_recall", "latest_evidence_recall",
                 "all_evidence_recall", "stale_only_hit", "evidence_in_local_window")
     else:
         keys = ("contains_ci", "contains_cs", "em_ci", "gold_needle_page_recall")
@@ -332,6 +334,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--split", choices=("dev", "test"), default="test")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--r6-prompt-mode", choices=("raw", "chat"), default="raw")
+    parser.add_argument("--external-prompt-mode", choices=("raw", "chat"), default="chat")
     parser.add_argument("--meis-ckpt", type=Path)
     parser.add_argument("--output-json", type=Path)
     parser.add_argument("--preds-jsonl", type=Path)

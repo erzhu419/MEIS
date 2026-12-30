@@ -183,6 +183,11 @@ _HISTORY = (
     "You are a helpful assistant with long-term conversation memory. Answer concisely using "
     "ONLY the most up-to-date fact from the history.\n\nConversation History:\n\n"
 )
+_HISTORY_CHAT = (
+    "<|im_start|>system\nYou are a helpful assistant with long-term memory. "
+    "Answer concisely using ONLY the most up-to-date information.<|im_end|>\n"
+    "<|im_start|>user\nConversation History:\n\n"
+)
 
 
 def _session(tokenizer, date, messages):
@@ -196,7 +201,7 @@ def _session(tokenizer, date, messages):
     return _encode_spans(tokenizer, text + "\n", marked)
 
 
-def _pack_history(tokenizer, row, header, seq_len, page_size, local_window):
+def _pack_history(tokenizer, row, header, seq_len, page_size, local_window, prompt_mode="raw"):
     dates = row["haystack_dates"]
     sids = row["haystack_session_ids"]
     answers = set(row.get("answer_session_ids") or ())
@@ -248,23 +253,29 @@ def _pack_history(tokenizer, row, header, seq_len, page_size, local_window):
     earlier = _pages(earlier_spans, page_size) - latest_pages
     remote_end = max(0, len(prefix) - local_window)
     in_window = local_window > 0 and any((p + 1) * page_size > remote_end for p in latest_pages)
-    question = (f"\nQuestion (as of {row['question_date']}): {row['question']}\n"
-                "Provide only the concise, most up-to-date answer.\nAnswer:")
+    if prompt_mode == "chat":
+        question = (f"\nQuestion (as of {row['question_date']}): {row['question']}\n"
+                    "Provide only the concise, most up-to-date answer.<|im_end|>\n<|im_start|>assistant\n")
+    else:
+        question = (f"\nQuestion (as of {row['question_date']}): {row['question']}\n"
+                    "Provide only the concise, most up-to-date answer.\nAnswer:")
     return LongMemEvalItem(str(row["question_id"]), prefix, _encode(tokenizer, question),
                            str(row["answer"]), spans, latest_pages, earlier, in_window)
 
 
 def load_longmemeval_ku_items(data_path, tokenizer, seq_len, max_items=None, page_size=64,
-                              local_window=512, *, skipped: list[str] | None = None
-                              ) -> list[LongMemEvalItem]:
+                              local_window=512, *, skipped: list[str] | None = None,
+                              prompt_mode: str = "raw") -> list[LongMemEvalItem]:
     """Pack each history independently. Report records whose evidence alone cannot fit."""
+    if prompt_mode not in ("raw", "chat"):
+        raise ValueError("Expected prompt_mode raw/chat")
     rows = json.loads(Path(data_path).read_text(encoding="utf-8"))
-    header = _encode(tokenizer, _HISTORY)
+    header = _encode(tokenizer, _HISTORY_CHAT if prompt_mode == "chat" else _HISTORY)
     items = []
     for row in rows:
         if row["question_type"] != "knowledge-update":
             continue
-        item = _pack_history(tokenizer, row, header, seq_len, page_size, local_window)
+        item = _pack_history(tokenizer, row, header, seq_len, page_size, local_window, prompt_mode)
         if item is None:
             qid = str(row["question_id"])
             warnings.warn(f"Skipping {qid}: full evidence and header exceed {seq_len} tokens",
@@ -366,11 +377,13 @@ def _book_slice(tokenizer, book, length, depth):
 
 
 def load_nolima_items(nolima_dir, tokenizer, seq_len, n_items=100,
-                      depths=(0.10, 0.30, 0.50, 0.70, 0.90), seed=42, page_size=64
-                      ) -> list[NoLiMaItem]:
+                      depths=(0.10, 0.30, 0.50, 0.70, 0.90), seed=42, page_size=64,
+                      prompt_mode: str = "raw") -> list[NoLiMaItem]:
     """Sample experiments, book indices and depths without wrapping short books."""
     if seq_len <= 256 or not all(0 <= d <= 1 for d in depths):
         raise ValueError("NoLiMa requires seq_len > 256 and depths in [0, 1]")
+    if prompt_mode not in ("raw", "chat"):
+        raise ValueError("Expected prompt_mode raw/chat")
     root = Path(nolima_dir)
     if not (root / "haystack").is_dir() and (root / "data" / "haystack").is_dir():
         root = root / "data"
@@ -399,10 +412,15 @@ def load_nolima_items(nolima_dir, tokenizer, seq_len, n_items=100,
             raise ValueError(f"Missing needle or gold_answers for {exp_id}/{test_id}")
         before, after = _book_slice(tokenizer, books[book_idx], seq_len - 256, depth)
         header, suffix = template.split("{haystack}")
+        if prompt_mode == "chat":
+            header = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n" + header
         left = header + before + " "
         prefix, (span,) = _encode_spans(tokenizer, left + needle + "\n" + after,
                                         [(len(left), len(left) + len(needle))])
-        question = suffix.replace("{question}", query) + "\nAnswer:"
+        if prompt_mode == "chat":
+            question = suffix.replace("{question}", query) + "<|im_end|>\n<|im_start|>assistant\n"
+        else:
+            question = suffix.replace("{question}", query) + "\nAnswer:"
         items.append(NoLiMaItem(
             exp_id, kind, test_id, book_idx, depth, prefix, _encode(tokenizer, question),
             [str(answer) for answer in gold], span, _pages([span], page_size),

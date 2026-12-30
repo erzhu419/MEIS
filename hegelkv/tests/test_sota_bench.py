@@ -307,8 +307,13 @@ def test_longmemeval_and_nolima_loaders_and_metrics(tmp_path):
                                   item.latest_evidence_pages, item.earlier_evidence_pages)
     assert stale["stale_only_hit"] and not stale["latest_evidence_recall"]
     hit = score_longmemeval_item("The NEW York!", item.gold_answer, {19: [1], 27: [2]}, {2}, {1})
-    assert hit["ans_substr"] and hit["token_recall"] == hit["token_f1"] == 1
+    assert hit["ans_substr"] and hit["ans_substr_num"] and hit["token_recall"] == hit["token_f1"] == 1
     assert hit["latest_evidence_recall"] and hit["all_evidence_recall"] == .5
+    assert score_longmemeval_item("Four bikes.", "4", {20: [2]}, {2}, {1})["ans_substr_num"]
+    assert score_longmemeval_item("25:50", "25 minutes and 50 seconds (or 25:50)", {20: [2]}, {2}, {1})["ans_substr"]
+    ku_chat, = load_longmemeval_ku_items(ku_path, tokenizer, 1024, page_size=16, local_window=128, prompt_mode="chat")
+    assert "<|im_start|>assistant\n" in tokenizer.decode(ku_chat.question_ids)
+    assert max(ku_chat.earlier_evidence_pages) < min(ku_chat.latest_evidence_pages)
 
     config = dict(id="0001_trip", system_prompt="", needle="{CHAR} packed {1} for {2}.",
                   character_set=["Alice", "Bob"], questions={"who": "Who packed {1} for {2}?"},
@@ -334,6 +339,11 @@ def test_longmemeval_and_nolima_loaders_and_metrics(tmp_path):
         assert scores["gold_needle_page_recall"]
     with pytest.raises(ValueError, match="too short"):
         load_nolima_items(tmp_path, tokenizer, 10000, n_items=1)
+    nl_chat = load_nolima_items(tmp_path, tokenizer, 768, n_items=2, page_size=16, prompt_mode="chat")
+    for item in nl_chat:
+        lo, hi = item.needle_span
+        assert tokenizer.decode(item.prefix_ids[lo:hi]).strip() == f"{item.gold_answers[0]} packed a hat for Rome."
+        assert "<|im_start|>assistant\n" in tokenizer.decode(item.question_ids)
 
     late = {i: [[1], [2 if i < 24 else 3]] for i in range(20, 28)}
     gold = score_r6_item("Answer: 0042 (was 9000)", [], "0042", "9000", late, 1, 2)

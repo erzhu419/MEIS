@@ -96,13 +96,32 @@ def _reference_variants(gold_answer) -> list[str]:
     return out or [""]
 
 
+_NUM_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13",
+    "fourteen": "14", "fifteen": "15", "sixteen": "16", "seventeen": "17",
+    "eighteen": "18", "nineteen": "19", "twenty": "20",
+}
+
+
+def _normalize_nums(text: str) -> str:
+    return " ".join(_NUM_WORDS.get(tok, tok) for tok in text.split())
+
+
 def score_longmemeval_item(text, gold_answer, late_layer_union_pages,
                            latest_evidence_pages, earlier_evidence_pages) -> dict:
     """Latest evidence is a hit indicator. All-evidence recall counts covered pages."""
     prediction = _normalize(text)
+    pred_num = _normalize_nums(prediction)
     predicted = prediction.split()
     variants = _reference_variants(gold_answer)
     best_substr = any(ans and ans in prediction for ans in variants)
+    best_substr_num = any(
+        ans and (_normalize_nums(ans) in pred_num.split() if len(ans.split()) == 1 and _normalize_nums(ans).isdigit()
+                 else _normalize_nums(ans) in pred_num)
+        for ans in variants
+    )
     best_f1 = best_rec = 0.0
     for ans in variants:
         gold = ans.split()
@@ -114,6 +133,7 @@ def score_longmemeval_item(text, gold_answer, late_layer_union_pages,
     evidence = latest_evidence_pages | earlier_evidence_pages
     return dict(
         ans_substr=best_substr,
+        ans_substr_num=best_substr_num,
         token_f1=best_f1,
         token_recall=best_rec,
         latest_evidence_recall=latest,
