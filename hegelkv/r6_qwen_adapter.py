@@ -156,9 +156,13 @@ def _load_qwen(path: Path, device: torch.device):
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     model = Qwen2Model.from_pretrained(
         path, local_files_only=True, dtype=dtype, attn_implementation="sdpa",
-    ).to(device).requires_grad_(False).eval()
+    )
     if len(model.layers) <= 12:
         raise ValueError("R6 needs a Qwen2 backbone with decoder layer 12")
+    # R6 exits after decoder block 12; dropping unused trailing layers avoids
+    # ~1 GiB of dead VRAM on 12 GiB GPUs without changing any activation.
+    del model.layers[13:]
+    model = model.to(device).requires_grad_(False).eval()
     return tokenizer, model
 
 
@@ -196,6 +200,14 @@ def _encode_sm75_h12(context: Tensor, backbone) -> Tensor:
 
 def _encode(context: Tensor, lexical: Tensor, backbone, table: Tensor | None) -> Tensor:
     """Capture zero-based decoder block 12 and the separate lexical embedding."""
+    if table is None and context.is_cuda and context.size(0) > 1 and context.size(1) > 4096:
+        # Encode long GPU prefixes row-by-row to avoid doubling 16K inference
+        # activation peaks while remaining bit-identical in eval mode.
+        return torch.cat(
+            [_encode(context[i:i + 1], lexical[i:i + 1], backbone, None)
+             for i in range(context.size(0))],
+            dim=0,
+        )
     if table is not None:
         # Fixed lookup + causal prefix context. A misplaced private token would
         # contaminate later features, just as with a contextual encoder.
@@ -893,8 +905,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--batch-pairs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--frozen-frontend", choices=("legacy", "kvbind16", "kvbind_hier"), default="legacy")
-    parser.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=True,
-                        help="Checkpoint kvbind_hier memory writes during training (default enabled)")
+    parser.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=False,
+                        help="Checkpoint kvbind_hier memory writes during training (default disabled)")
     parser.add_argument("--curriculum", type=_curriculum, help="Comma-separated steps:seq_len stages")
     parser.add_argument("--warmup-steps", type=int, default=0,
                         help="Linear warmup then cosine decay to 10%% of peak LR (0 disables both)")
