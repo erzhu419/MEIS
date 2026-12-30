@@ -215,7 +215,7 @@ def test_vanilla_early_stop_cli(tmp_path, capsys):
 def test_m2_hegel_learns_selective_stops(tmp_path, monkeypatch):
     # A single path isolates the choice between a summary and its descendants.
     # The sketch matches only public headers, with the same key grammar for
-    # every slice. It boosts continuations, never a STOP.
+    # every slice. When stop_cost > 0, matching STOP nodes share the boost.
     args = train_eval._parse_args([
         "--arm", "m2_hegel", "--regime", "r1", "--variant", "early_stop", "--stop-cost", "0.15",
         "--width", "96", "--state-dim", "128", "--public-address-sketch", "--lambda-route", "0.6",

@@ -1339,6 +1339,8 @@ class HegelKVExecutor(nn.Module):
             # question even when the archive comes from a KV interchange.
             match = archive.address_sketch[rows[:, None, None], target[..., None], address[rows, None]].all(-1)
             vertical = (kinds == Kind.CHILD) | (kinds == Kind.LEAF)
+            if self.stop_cost > 0:
+                vertical = vertical | (kinds == Kind.STOP)
             scores = scores + (vertical & match).to(scores.dtype) * 8.0
         scores = torch.where(edge, scores + F.logsigmoid(guard.clamp(-12., 12.)), scores)
         scores = scores.masked_fill(~valid, 0)
@@ -1527,10 +1529,13 @@ class HegelKVExecutor(nn.Module):
                 feasible = valid & (slate.resource_cost <= remaining[:, None]).all(-1)
                 soft = _masked_softmax(scores, feasible)
                 if self.stop_cost > 0:
-                    has_stop = (feasible & (kinds == Kind.STOP)).any(-1)
-                    if has_stop.any():
-                        non_stop_prob = (soft * (kinds != Kind.STOP).to(soft.dtype)).sum(-1)
-                        aux = aux + self.stop_cost * non_stop_prob[has_stop].mean()
+                    stop_ok = feasible & (kinds == Kind.STOP)
+                    other_ok = feasible & (kinds != Kind.STOP)
+                    both = stop_ok.any(-1) & other_ok.any(-1)
+                    if both.any():
+                        s_stop = scores.float().masked_fill(~stop_ok, -torch.inf).amax(-1)[both]
+                        s_other = scores.float().masked_fill(~other_ok, -torch.inf).amax(-1)[both]
+                        aux = aux + self.stop_cost * F.softplus(s_other - s_stop).mean()
                 hard = hard + (soft - soft.detach())
             features = slate.features.masked_fill(~valid[..., None], 0)
             params = {key: slate.edge_params[key] for key in
@@ -2251,7 +2256,7 @@ class HegelKVExecutor(nn.Module):
 
         router = SimpleNamespace(
             cfg=cfg, training=self.training, views=self.views, _candidates=self._candidates,
-            use_reopen=self.use_reopen, _reopen=self._reopen,
+            use_reopen=self.use_reopen, _reopen=self._reopen, stop_cost=0.0,
             memory=SimpleNamespace(remap=lambda state, conditioned, context: (conditioned, {})),
             _gather=no_read, public=nn.Identity(), mode_gate=nn.Identity(),
         )
