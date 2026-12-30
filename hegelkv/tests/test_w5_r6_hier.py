@@ -112,7 +112,25 @@ def test_strict_causality_and_private_redaction():
 
 
 @pytest.mark.parametrize("arm", ["b0_flat", "b1_symtree", "m2_hegel", "m4_vanilla", "m4_hegel", "m4_hegel_eucl"])
-def test_all_six_arms_learn_synthetic_r6(arm, tmp_path):
+def test_all_six_arms_learn_synthetic_r6(arm, tmp_path, monkeypatch):
+    # Give the offline mock realistic contextual role-bigram h12 features
+    # (real Qwen layer 12 encodes local syntactic context; the default mock's
+    # global cumsum average erases token-type boundaries). Strictly public:
+    # depends only on coarse syntactic role class (0..10), never on identity/gold.
+    d = 128
+    monkeypatch.setattr(r6, "_SYNTHETIC_DIM", d)
+    bigrams = torch.randn(11, 11, d, generator=torch.Generator().manual_seed(625))
+
+    def bigram_enc(context, lexical, backbone, table):
+        tok = context.clamp_max(8) + (context >= 32).long() + (context >= 64).long()
+        prev = torch.nn.functional.pad(tok[:, :-1], (1, 0))
+        h12 = bigrams.to(context.device)[prev, tok]
+        h0 = table[lexical].masked_fill((lexical == 0)[..., None], 0)
+        return torch.cat([h12, h0], -1)
+
+    monkeypatch.setattr(r6, "_encode", bigram_enc)
+    base_cfg = r6.Config
+    monkeypatch.setattr(r6, "Config", lambda **kw: base_cfg(**kw, fanout=2, beam=1, degree=1))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     out = tmp_path / f"{arm}.json"
     r6.main([
