@@ -8,8 +8,9 @@ constructs a second, Hugging Face cache.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from time import perf_counter
-from typing import Sequence
+from typing import Callable, Sequence
 
 import torch
 from torch import Tensor
@@ -22,6 +23,8 @@ METHOD_NAMES = (
 )
 _EARLY_DENSE = {"quest_flat", "quest_decode", "quest_hiertree", "mean_key"}
 _ONLINE_CHUNK = 32
+LeafRerank = Callable[[int, Tensor, Tensor, Tensor], Tensor]
+TokenMasks = tuple[Tensor, Tensor]
 
 
 def _routing_settings(method, top_k, dense_early_layers, beam_width):
@@ -75,7 +78,9 @@ def _kv_groups(q: Tensor, kv: Tensor) -> Tensor:
     return torch.arange(q.size(1), device=q.device) // (q.size(1) // kv.size(1))
 
 
-def _beam_search(q: Tensor, tree: QuestTree, top_k: int, beam_width: int) -> tuple[Tensor, Tensor]:
+def _beam_search(q: Tensor, tree: QuestTree, top_k: int, beam_width: int, *,
+                 layer_idx: int = 0, quest_leaf_rerank_fn: LeafRerank | None = None,
+                 ) -> tuple[Tensor, Tensor]:
     """Return pages and the sum of real node evaluations. Keep counts on device."""
     q = q.float()
     count = q.new_zeros((), dtype=torch.long)
@@ -102,6 +107,10 @@ def _beam_search(q: Tensor, tree: QuestTree, top_k: int, beam_width: int) -> tup
             query = q.unsqueeze(-2)
             scores = torch.maximum(query * lo, query * hi).sum(-1)
             scores.masked_fill_(~valid, -torch.inf)
+        if depth == 0 and n and quest_leaf_rerank_fn is not None:
+            valid = candidates < n
+            leaves = tree.page_ids[candidates.clamp_max(n - 1)].masked_fill(~valid, -1)
+            return quest_leaf_rerank_fn(layer_idx, leaves, scores, valid), count
         budget = beam_width if depth else top_k
         rank = scores.topk(min(budget, n, scores.size(-1)), dim=-1).indices
         parents = candidates.gather(-1, rank)
@@ -145,10 +154,71 @@ class PrefixState:
     fixed_tokens: Tensor  # visible sink and tail, including the partial remote page
     next_position: Tensor
     prefill_ms: float
+    unit_l12: Tensor | None = None
+    unit_l20: Tensor | None = None
+    unit_valid: Tensor | None = None
+    backend_path: str = "unknown"
 
     @property
     def n_eligible_remote(self) -> int:
         return self.eligible_page_ids.numel()
+
+
+def prefix_digest(state: PrefixState) -> str:
+    """Hash physical coordinates, KV, routing trees and pooled features byte for byte."""
+    digest = sha256(repr((state.prefix_len, state.page_size, state.n_remote,
+                          sorted(state.excluded_pages), len(state.layers))).encode())
+
+    def add(tensor):
+        if tensor is None:
+            digest.update(b"None")
+            return
+        digest.update(str((tensor.dtype, tuple(tensor.shape))).encode())
+        digest.update(tensor.detach().contiguous().cpu().view(torch.uint8).numpy().tobytes())
+
+    for data in (state.eligible_page_ids, state.visible_tokens, state.fixed_tokens,
+                 state.next_position, state.unit_l12, state.unit_l20, state.unit_valid):
+        add(data)
+    for layer in state.layers:
+        for data in (layer.k, layer.v, layer.k_min, layer.k_max, layer.mean_k):
+            add(data)
+        tree = layer.tree
+        digest.update(repr((tree.fanout, len(tree.levels))).encode())
+        add(tree.page_ids)
+        for level in tree.levels:
+            add(level.k_min)
+            add(level.k_max)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class QuestionPass:
+    base_logits: Tensor
+    prompt_kv: dict[int, tuple[Tensor, Tensor]]
+    raw_importance: dict[int, Tensor]
+    stock_static_pages: dict[int, Tensor]
+    q_l12: Tensor | None
+    q_l20: Tensor | None
+    t0_dense_mass: dict[int, dict[str, Tensor]] | None
+
+
+def _normalize_summary(v: Tensor) -> Tensor:
+    return F.normalize(F.layer_norm(v, (v.shape[-1],)), dim=-1, eps=1e-6)
+
+
+def _pool_units(hidden: Tensor, spans: Tensor, visible: Tensor | None) -> tuple[Tensor, Tensor]:
+    # Lower bounds convert both physical endpoints to compact offsets.
+    lo, hi = (spans if visible is None else torch.searchsorted(visible, spans)).unbind(1)
+    idx = hi[:, None] - torch.arange(8, 0, -1, device=hidden.device)
+    keep = idx >= lo[:, None]
+    if not hidden.size(1):
+        return hidden.new_zeros((len(spans), hidden.size(-1)), dtype=torch.float32), hi > lo
+    # Bound the transient gather, even for a document of one-token units.
+    pooled = hidden.new_empty((len(spans), hidden.size(-1)), dtype=torch.float32)
+    for out, rows, mask in zip(pooled.split(256), idx.split(256), keep.split(256)):
+        values = hidden[0, rows.clamp_min(0)].float().masked_fill_(~mask[..., None], 0)
+        out.copy_(values.sum(1) / mask.sum(1, keepdim=True).clamp_min(1))
+    return _normalize_summary(pooled), hi > lo
 
 
 @dataclass
@@ -223,9 +293,12 @@ def _group_matmul(x: Tensor, matrix: Tensor) -> Tensor:
 
 def _snap_pages(
     q: Tensor, layer: PrefixLayer, state: PrefixState, top_k: int, obs_window: int,
+    *, raw_importance: dict[int, Tensor] | None = None, layer_idx: int = 0,
 ) -> Tensor:
     """Dense observation over visible prefix keys, then pooling in physical coordinates."""
-    if not top_k:
+    if not top_k and (raw_importance is None or not state.n_remote):
+        if raw_importance is not None:
+            raw_importance[layer_idx] = q.new_zeros((1, q.size(1), 0), dtype=torch.float32)
         return state.eligible_page_ids[:0].expand(1, q.size(1), 1, 0)
     keys = _select_tokens(layer.k, state.visible_tokens).float().transpose(-1, -2)
     obs = q[:, :, -obs_window:].float()
@@ -240,6 +313,8 @@ def _snap_pages(
     pooled = F.avg_pool1d(weights, kernel_size=5, stride=1, padding=2)
     remote = pooled[..., :state.n_remote * state.page_size]
     importance = remote.unflatten(-1, (state.n_remote, state.page_size)).sum(-1)
+    if raw_importance is not None:
+        raw_importance[layer_idx] = importance
     eligible = state.eligible_page_ids
     ranks = importance.index_select(-1, eligible).topk(top_k).indices
     return eligible[ranks].unsqueeze(2)
@@ -247,8 +322,9 @@ def _snap_pages(
 
 def _online_attention(
     q: Tensor, layer: PrefixLayer, state: PrefixState, online_k: Tensor, online_v: Tensor,
-    pages: Tensor | None,
-) -> Tensor:
+    pages: Tensor | None, eval_token_masks: TokenMasks | None = None,
+    eval_span_masks: TokenMasks | None = None,
+) -> Tensor | tuple[Tensor, dict[str, Tensor]]:
     """Dense if pages is None. Otherwise gather only each head's selected remote rows.
 
     Shared and selected blocks contribute to a single FP32 softmax. The last
@@ -278,11 +354,28 @@ def _online_attention(
         selected.masked_fill_((pages < 0).repeat_interleave(state.page_size, dim=-1), -torch.inf)
         scores = torch.cat((scores, selected), dim=-1)
     weights = (scores * (q.size(-1) ** -0.5)).softmax(-1)
+    if eval_token_masks is not None:
+        offsets = torch.arange(state.page_size, device=q.device)
+        if pages is None:
+            # Gather eligible columns only. Sink, tail and online KV stay in Z.
+            physical = (state.eligible_page_ids[:, None] * state.page_size + offsets).flatten()
+            cols = physical if tokens is None else torch.searchsorted(tokens, physical)
+            remote_weights = weights[0].index_select(-1, cols)
+        else:
+            physical = (pages[0].clamp_min(0)[..., None] * state.page_size + offsets).flatten(-2)
+            remote_weights = weights[0, ..., n_shared:]
+        mass = {"m_remote": remote_weights.sum(-1)}
+        for key, mask in zip(("m_latest", "m_earlier"), eval_token_masks):
+            mass[key] = (remote_weights * mask[physical]).sum(-1)
+        if eval_span_masks is not None:
+            for key, mask in zip(("m_span_latest", "m_span_earlier"), eval_span_masks):
+                mass[key] = (remote_weights * mask[physical]).sum(-1)
     values = torch.cat((_select_tokens(layer.v, tokens), online_v), dim=2)
     result = _group_matmul(weights[..., :n_shared], values.float())
     if use_remote:
         result += (weights[..., n_shared:].unsqueeze(-2) @ gather(layer.v)).squeeze(-2)
-    return result.to(q.dtype)
+    output = result.to(q.dtype)
+    return (output, mass) if eval_token_masks is not None else output
 
 
 class _Online:
@@ -292,6 +385,10 @@ class _Online:
         self, state: PrefixState, heads: int, method: str, top_k: int,
         forced_pages: Sequence[int] | None, beam_width: int | None,
         dense_early_layers: int | None, obs_window: int,
+        *, custom_static_pages: dict[int, Tensor] | None = None,
+        quest_leaf_rerank_fn: LeafRerank | None = None, eval_token_masks: TokenMasks | None = None,
+        eval_span_masks: TokenMasks | None = None,
+        raw_importance: dict[int, Tensor] | None = None, q_content_span: tuple[int, int] | None = None,
     ):
         if method not in METHOD_NAMES:
             raise ValueError(f"unknown sparse attention method {method!r}")
@@ -305,6 +402,14 @@ class _Online:
         self.obs_window = obs_window
         self.kv: dict[int, tuple[Tensor, Tensor]] = {}
         self.static: dict[int, Tensor] = {}
+        self.custom_static_pages = custom_static_pages
+        self.quest_leaf_rerank_fn = quest_leaf_rerank_fn
+        self.eval_token_masks = eval_token_masks
+        self.eval_span_masks = eval_span_masks
+        self.mass: dict[int, dict[str, Tensor]] = {}
+        self.raw_importance = raw_importance
+        self.q_content_span = q_content_span
+        self.summaries: dict[int, Tensor] = {}
         ids = state.eligible_page_ids
         self.all_pages = ids.expand(1, heads, 1, -1)
         self.fixed = self.all_pages[..., :0]
@@ -327,14 +432,19 @@ class _Online:
             elif i not in self.late:
                 self.late[i] = pages[0, :, 0].clone()
 
-    def select(self, i: int, q: Tensor) -> Tensor:
+    def select(self, i: int, q: Tensor, *, prompt: bool = False) -> Tensor:
         state, layer = self.state, self.state.layers[i]
         if self.method in ("streaming_llm", "forced_pages"):
             return self.fixed
         if self.method == "snapkv":
+            if self.custom_static_pages is not None and i in self.custom_static_pages:
+                return self.custom_static_pages[i]
             return self.static[i]
         if self.method == "quest_hiertree":
-            pages, count = _beam_search(q, layer.tree, self.top_k, self.beam)
+            pages, count = _beam_search(
+                q, layer.tree, self.top_k, self.beam, layer_idx=i,
+                quest_leaf_rerank_fn=None if prompt else self.quest_leaf_rerank_fn,
+            )
             self.node_count += count
             self.query_count += q.size(1) * q.size(2)
             return pages
@@ -360,9 +470,11 @@ class _Online:
         elif self.method == "quest_decode" and prompt and q.size(2) > 1:
             # The first sparse decode step supplies the recall diagnostic.
             dense = True
-        elif self.method == "snapkv" and prompt and not dense:
-            self.static[i] = _snap_pages(q, layer, self.state, self.top_k, self.obs_window)
-            self.record(i, self.static[i])
+        elif self.method == "snapkv" and prompt and (not dense or self.raw_importance is not None):
+            self.static[i] = _snap_pages(q, layer, self.state, self.top_k, self.obs_window,
+                                         raw_importance=self.raw_importance, layer_idx=i)
+            if not dense:
+                self.record(i, self.select(i, q, prompt=True))
             dense = True
 
         chunks = []
@@ -371,11 +483,15 @@ class _Online:
             end += block.size(2)
             pages = None
             if not dense:
-                pages = self.select(i, block)
+                pages = self.select(i, block, prompt=prompt)
                 self.record(i, pages, prompt=prompt)
-            chunks.append(_online_attention(
-                block, layer, self.state, k[:, :, :end], v[:, :, :end], pages,
-            ))
+            masks = self.eval_token_masks if end == k.size(2) else None
+            output = _online_attention(block, layer, self.state, k[:, :, :end], v[:, :, :end],
+                                       pages, eval_token_masks=masks, eval_span_masks=self.eval_span_masks)
+            if masks is not None:
+                output, mass = output
+                self.mass[i] = {key: value[:, -1].clone() for key, value in mass.items()}
+            chunks.append(output)
         return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
 
     def j_rt(self) -> float:
@@ -457,7 +573,8 @@ class SparseQwenEngine:
         return x + layer.mlp(layer.post_attention_layernorm(x))
 
     @torch.inference_mode()
-    def prefill_prefix(self, prefix_ids, excluded_pages=None, *, position_ids=None) -> PrefixState:
+    def prefill_prefix(self, prefix_ids, excluded_pages=None, *, position_ids=None,
+                       capture_unit_spans: Sequence[tuple[int, int]] | None = None) -> PrefixState:
         start = self._time()
         ids, pos = self._inputs(prefix_ids, position_ids)
         length, p = ids.size(1), self.page_size
@@ -474,6 +591,12 @@ class SparseQwenEngine:
             visible = tokens
             ids, pos = ids.index_select(1, tokens), pos.index_select(1, tokens)
         fixed = tokens[(tokens < self.sink_pages * p) | (tokens >= n_remote * p)]
+        spans = valid = None
+        summaries = {}
+        if capture_unit_spans is not None:
+            if any(not 0 <= lo <= hi <= length for lo, hi in capture_unit_spans):
+                raise ValueError("invalid physical unit span")
+            spans = ids.new_tensor(capture_unit_spans).reshape(-1, 2)
 
         def physical(kv):
             if visible is None:
@@ -490,7 +613,7 @@ class SparseQwenEngine:
         for i, layer in enumerate(decoder.layers):
             if ids.numel():
                 q, k, v = self._project(layer, hidden, rope)
-                if i + 1 < len(decoder.layers):
+                if i + 1 < len(decoder.layers) or (spans is not None and i in (11, 19)):
                     attended = _causal_prefill(q, k, v)
                     hidden = self._finish(layer, hidden, attended)
                     del attended
@@ -498,6 +621,8 @@ class SparseQwenEngine:
             else:
                 k = hidden.new_empty((1, self.kv_heads, 0, layer.self_attn.head_dim))
                 v = torch.empty_like(k)
+            if spans is not None and i in (11, 19):
+                summaries[i], valid = _pool_units(hidden, spans, visible)
             k, v = physical(k), physical(v)
             if n_remote:
                 pages = k[:, :, :n_remote * p].unflatten(2, (n_remote, p)).float()
@@ -508,8 +633,18 @@ class SparseQwenEngine:
                 lo = hi = mean = k[:, :, :0].float()
             tree = build_quest_hiertree(lo, hi, eligible)
             layers.append(PrefixLayer(k, v, lo, hi, mean, tree))
+        backend = self.device.type
+        if hidden.is_cuda:
+            major = torch.cuda.get_device_capability(self.device)[0]
+            if major >= 8 and hidden.dtype in (torch.bfloat16, torch.float16):
+                backend = "ampere_gqa" if self.heads != self.kv_heads else "ampere_sdpa"
+            elif self.heads == self.kv_heads and ids.size(1) <= 512:
+                backend = "cuda_sdpa"
+            else:
+                backend = "sm75_chunked" if major < 8 else "cuda_chunked"
         return PrefixState(layers, length, p, n_remote, excluded, eligible, visible, fixed,
-                           next_position, (self._time() - start) * 1000)
+                           next_position, (self._time() - start) * 1000,
+                           summaries.get(11), summaries.get(19), valid, backend)
 
     def _forward(self, run: _Online, ids: Tensor, positions: Tensor, *, last_only: bool) -> Tensor:
         if not ids.numel():
@@ -521,9 +656,31 @@ class SparseQwenEngine:
             q, k, v = self._project(layer, hidden, rope)
             attended = run.attend(i, q, k, v)
             hidden = self._finish(layer, hidden, attended)
+            if run.q_content_span is not None and i in (11, 19):
+                lo, hi = run.q_content_span
+                run.summaries[i] = _normalize_summary(hidden[0, lo:hi].float().mean(0))
         if last_only:
             hidden = hidden[:, -1:]
         return self.model.lm_head(decoder.norm(hidden))
+
+    @torch.inference_mode()
+    def capture_question_pass(
+        self, state: PrefixState, question_ids, *, q_content_span=None, obs_window=32,
+        top_k=16, dense_early_layers=0, eval_token_masks: TokenMasks | None = None,
+        eval_span_masks: TokenMasks | None = None,
+    ) -> QuestionPass:
+        """One stock dense Snap prompt. Captures can seed independent continuations."""
+        ids, pos = self._inputs(question_ids, None, state.next_position)
+        lo, hi = q_content_span or (0, ids.size(1))
+        if not 0 <= lo < hi <= ids.size(1):
+            raise ValueError("empty or invalid question content span")
+        raw = {}
+        run = _Online(state, self.heads, "snapkv", top_k, None, None, dense_early_layers,
+                      obs_window, raw_importance=raw, q_content_span=(lo, hi),
+                      eval_token_masks=eval_token_masks, eval_span_masks=eval_span_masks)
+        logits = self._forward(run, ids, pos, last_only=True)
+        return QuestionPass(logits, run.kv, raw, run.static, run.summaries.get(11),
+                            run.summaries.get(19), run.mass if eval_token_masks is not None else None)
 
     @torch.inference_mode()
     def forward_logits(
