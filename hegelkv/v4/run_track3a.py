@@ -1,7 +1,7 @@
 """Train a matched Track 3A arm and measure zero-shot Gate-3 length scaling.
 
-Filler drift is the 4K minus 32K global accuracy gap. Churn also scales with
-length in this benchmark, so this statistic includes interference from writes.
+The standard 4K to 32K gap includes increasing churn. The matched-write
+diagnostic holds every write fixed and adds only filler before the probes.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import math
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,9 @@ if __package__ in (None, ""):
 
 from hegelkv.v4.track3a_pde_multishell import (
     ARMS,
+    FILL,
     SLICES,
+    Gate3Batch,
     Track3AConfig,
     build_track3a_model,
     sample_gate3_batch,
@@ -108,38 +111,74 @@ def _summary(batches: list[dict[str, Tensor]]) -> dict[str, Any]:
     }
 
 
-@torch.inference_mode()
-def _evaluate(model: nn.Module, args: argparse.Namespace, device: torch.device,
-              length: int) -> dict[str, Any]:
-    model.eval()
-    start = _clock(device)
-    base, extra = divmod(max(args.eval_episodes, len(SLICES)), len(SLICES))
+def _slice_counts(episodes: int) -> dict[str, int]:
+    base, extra = divmod(max(episodes, len(SLICES)), len(SLICES))
     counts = {name: base + int(i < extra) for i, name in enumerate(SLICES)}
     # Distribute any odd remainder outside the paired regime comparison.
     if counts["regime_return_aufhebung"] != counts["stay_in_b"]:
         counts["regime_return_aufhebung"] -= 1
         counts["no_salience_conflict"] += 1
     counts["collateral_control"] = counts["collateral_unrelated"]
+    return counts
+
+
+def _test_batches(args: argparse.Namespace, length: int, name: str, count: int) -> Iterator[Gate3Batch]:
+    for offset in range(0, count, args.batch_size):
+        size = min(args.batch_size, count - offset)
+        # Reuse each test seed across lengths and paired slice interventions.
+        yield sample_gate3_batch("test", length, size, args.seed * 1_000_003 + offset,
+                                 slice_name=name)
+
+
+def _score_batch(model: nn.Module, args: argparse.Namespace, device: torch.device,
+                 batch: Gate3Batch) -> dict[str, Tensor]:
+    with _autocast(device, args.amp):
+        logits, stats = model(batch.tokens.to(device))
+    return {
+        "hits": logits.argmax(-1) == batch.targets.to(device),
+        "finite": logits.isfinite().all(dim=(-2, -1)),
+        **stats,
+    }
+
+
+def _pad_filler_32k(tokens: Tensor) -> Tensor:
+    """Preserve write times (including periodic schedules) and the final cue and probes."""
+    filler = tokens.new_full((tokens.size(0), 32768 - tokens.size(1)), FILL)
+    return torch.cat((tokens[:, :-10], filler, tokens[:, -10:]), dim=1)
+
+
+@torch.inference_mode()
+def _matched_filler(model: nn.Module, args: argparse.Namespace, device: torch.device,
+                    short: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Compare the same 50 churn events after two different amounts of idle time."""
+    model.eval()
+    count = _slice_counts(args.eval_episodes)["global_plus_churn"]
+    short_batches, long_batches = [], []
+    for batch in _test_batches(args, 4096, "global_plus_churn", count):
+        if short is None:
+            short_batches.append(_score_batch(model, args, device, batch))
+        padded = batch._replace(tokens=_pad_filler_32k(batch.tokens))
+        long_batches.append(_score_batch(model, args, device, padded))
+    if short is None:
+        short = _summary(short_batches)
+    long = _summary(long_batches)
+    return {
+        "filler_only_4k": short,
+        "filler_only_32k": long,
+        "filler_drift_matched_writes": short["overall_acc"] - long["overall_acc"],
+    }
+
+
+@torch.inference_mode()
+def _evaluate(model: nn.Module, args: argparse.Namespace, device: torch.device,
+              length: int) -> dict[str, Any]:
+    model.eval()
+    start = _clock(device)
     slices = {}
     all_batches = []
-    for name, count in counts.items():
-        batches = []
-        for offset in range(0, count, args.batch_size):
-            size = min(args.batch_size, count - offset)
-            # Reuse each test seed across lengths and paired slice interventions.
-            batch = sample_gate3_batch("test", length, size, args.seed * 1_000_003 + offset,
-                                       slice_name=name)
-            with _autocast(device, args.amp):
-                logits, stats = model(batch.tokens.to(device))
-            hits = logits.argmax(-1) == batch.targets.to(device)
-            batches.append({
-                "hits": hits,
-                "finite": logits.isfinite().all(dim=(-2, -1)),
-                "event_clock": stats["event_clock"],
-                "gate_active_rate": stats["gate_active_rate"],
-                "aufhebung_archive_count": stats["aufhebung_archive_count"],
-                "aufhebung_recall": stats["aufhebung_recall"],
-            })
+    for name, count in _slice_counts(args.eval_episodes).items():
+        batches = [_score_batch(model, args, device, batch)
+                   for batch in _test_batches(args, length, name, count)]
         slices[name] = _summary(batches)
         if name != "collateral_control":
             all_batches.extend(batches)
@@ -191,11 +230,14 @@ def main(argv: list[str] | None = None) -> None:
     drift = None
     if "4096" in results and "32768" in results:
         drift = results["4096"]["global_plus_churn_acc"] - results["32768"]["global_plus_churn_acc"]
+    short = results["4096"]["slices"]["global_plus_churn"] if "4096" in results else None
+    matched = _matched_filler(model, args, device, short)
     _write_json(args.output_json, {
         **{k: v for k, v in vars(args).items() if k != "output_json"},
         "benchmark": "R2_Gate3_Stress",
         "eval_results": results,
         "filler_drift_4k_to_32k": drift,
+        **matched,
         "param_count": sum(p.numel() for p in model.parameters()),
         "train_sec": trained - start,
         "eval_sec": _clock(device) - trained,
