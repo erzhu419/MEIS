@@ -1,0 +1,508 @@
+"""Track 3A radial delta memory and the raw-token R2_Gate3_Stress benchmark."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from random import Random
+from typing import NamedTuple
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from remapkv.core import diagonal_support, frobenius_project, guarded_directional_innovation
+
+
+class _Arm(NamedTuple):
+    shells: int
+    use_aufhebung: bool = False
+    no_salience: bool = False
+    periodic: bool = False
+
+
+_MODELS = {
+    "a4_single_shell": _Arm(1),
+    "cms_periodic_clock": _Arm(4, periodic=True),
+    "pde_4shell_no_aufhebung": _Arm(4),
+    "pde_4shell_aufhebung": _Arm(4, use_aufhebung=True),
+    "pde_8shell_aufhebung": _Arm(8, use_aufhebung=True),
+    "pde_4shell_nosalience": _Arm(4, use_aufhebung=True, no_salience=True),
+}
+ARMS = tuple(_MODELS)
+SLICES = (
+    "global_plus_churn",
+    "local_churn",
+    "regime_return_aufhebung",
+    "stay_in_b",
+    "no_salience_conflict",
+    "collateral_unrelated",
+)
+# Public grammar: [RULE|SET, key, value], [SCOPE, cue], [ASK, key].
+RULE, SET, SCOPE, ASK = range(1, 5)
+FILL, KEY, VALUE, CUE, VOCAB_SIZE = 8, 24, 152, 168, 184
+N_CLASSES = 16
+
+
+class Gate3Batch(NamedTuple):
+    tokens: Tensor
+    targets: Tensor
+    slice_ids: Tensor
+
+
+def _episode(tokens: Tensor, rng: Random, name: str) -> list[int]:
+    """Write a scene into boilerplate. Paired controls share all random draws."""
+    length = len(tokens)
+    ids = rng.sample(range(KEY, VALUE), VALUE - KEY)
+    rules, unrelated, entities = ids[:4], ids[4:8], ids[8:24]
+    cue_a, cue_b = rng.sample(range(CUE, VOCAB_SIZE), 2)
+    a = {k: rng.randrange(N_CLASSES) for k in rules + unrelated}
+    b = {k: (a[k] + rng.randrange(1, N_CLASSES)) % N_CLASSES for k in rules}
+    order = rng.sample(range(4), 4)
+    probes, answers, final_cue = rules, a, cue_a
+    collateral = name in ("collateral_unrelated", "collateral_control")
+    switch = collateral or name in ("regime_return_aufhebung", "stay_in_b")
+    end = length - 10
+    # Long return episodes have two 4K churn intervals after a neutral prefix.
+    start = max(0, end - 2 * 4096) if switch else 0
+    count = max(4, round((length - start) * 50 / 4096))
+    repeats = 2 if length < 160 else 3
+    positions: list[int] = []
+    payload: list[int] = []
+
+    def emit(t: int, *words: int) -> None:
+        positions.extend(range(t, t + len(words)))
+        payload.extend(words)
+
+    def spread(lo: int, hi: int, events: list[tuple[int, int, int]]) -> None:
+        # Sample non-overlapping triples with jitter in raw token time.
+        times = sorted(rng.sample(range(lo, hi - 2 * len(events)), len(events)))
+        for i, (t, event) in enumerate(zip(times, events)):
+            emit(t + 2 * i, *event)
+
+    def establish(t: int, keys: list[int], values: dict[int, int]) -> int:
+        for _ in range(repeats):
+            for k in rng.sample(keys, len(keys)):
+                emit(t, RULE, k, VALUE + values[k])
+                t += 3
+        return t
+
+    emit(start, SCOPE, cue_a)
+    if name == "no_salience_conflict":
+        # Match frequencies and verbs. A one-off contradiction can even be
+        # the most recent observation of the probed key.
+        pool = ids[8:8 + min(len(ids) - 8, math.ceil(count / 4))]
+        keys = pool * 4 + rules * 4
+        rng.shuffle(keys)
+        observations = {k: rng.sample(range(VALUE, CUE), 4) for k in pool}
+        for k in rules:
+            values = [VALUE + a[k]] * 3 + [VALUE + b[k]]
+            rng.shuffle(values)
+            observations[k] = values
+        spread(start + 2, end, [(SET, k, observations[k].pop()) for k in keys])
+    else:
+        local: dict[int, int] = {}
+        noise = []
+        pool = entities[:max(4, count // 2)]
+        for i in range(count):
+            k = pool[i] if i < len(pool) else rng.choice(pool)
+            if k in local:
+                v = (local[k] + rng.randrange(1, N_CLASSES)) % N_CLASSES
+            else:
+                v = rng.randrange(N_CLASSES)
+            local[k] = v
+            noise.append((SET, k, VALUE + v))
+        t = establish(start + 2, rules + unrelated if collateral else rules, a)
+        if switch:
+            mid = (t + end - 3 * 4 * repeats - 2) // 2
+            spread(t, mid, noise[:count // 2])
+            emit(mid, SCOPE, cue_b)
+            replacements = a if name == "collateral_control" else b
+            t = establish(mid + 2, rules, replacements)
+            spread(t, end, noise[count // 2:])
+            if name != "regime_return_aufhebung":
+                final_cue = cue_b
+                probes, answers = (unrelated, a) if collateral else (rules, b)
+        else:
+            spread(t, end, noise)
+            if name == "local_churn":
+                probes, answers = list(dict.fromkeys(k for _, k, _ in reversed(noise)))[:4], local
+
+    emit(end, SCOPE, final_cue)
+    for i, j in enumerate(order):
+        emit(end + 2 + 2 * i, ASK, probes[j])
+    tokens[positions] = torch.tensor(payload)
+    return [answers[probes[j]] for j in order]
+
+
+def sample_gate3_batch(
+    split: str, seq_len: int, batch_size: int, seed: int, slice_name: str = "mixed",
+) -> Gate3Batch:
+    """Generate R2_Gate3_Stress. Only tokens are public, chance is 1/16."""
+    if split not in ("train", "dev", "test") or seq_len < 128 or batch_size < 1:
+        raise ValueError("expected train/dev/test, seq_len >= 128 and positive batch_size")
+    if slice_name not in (*SLICES, "mixed", "collateral_control"):
+        raise ValueError(f"unknown slice {slice_name!r}")
+    rng = Random(f"gate3/{split}/{seed}")
+    generator = torch.Generator().manual_seed(rng.getrandbits(63))
+    tokens = torch.randint(FILL, KEY, (batch_size, seq_len), generator=generator)
+    names = [slice_name] * batch_size
+    if slice_name == "mixed":
+        offset = rng.randrange(len(SLICES))
+        names = [SLICES[(i + offset) % len(SLICES)] for i in range(batch_size)]
+        rng.shuffle(names)
+    labels = [_episode(row, Random(rng.getrandbits(64)), name) for row, name in zip(tokens, names)]
+    indices = [SLICES.index(name) if name in SLICES else -1 for name in names]
+    return Gate3Batch(tokens, torch.tensor(labels), torch.tensor(indices))
+
+
+def chunk_wy_multishell_scan(
+    M_prev: Tensor, K: Tensor, V: Tensor, alpha: Tensor,
+    lambda_s: Tensor | float = 0.0, b_max: float | None = None,
+) -> Tensor:
+    """One exact fixed-gate chunk. K,V are chronological [N,S,d,C] or shared [N,d,C]."""
+    return _wy_chunk(M_prev, K, V, alpha, lambda_s, b_max)[0]
+
+
+def _wy_chunk(
+    M_prev: Tensor, K: Tensor, V: Tensor, alpha: Tensor,
+    lambda_s: Tensor | float, b_max: float | None,
+) -> tuple[Tensor, Tensor]:
+    """Return the committed state and the chronological error columns for prefix snapshots."""
+    dtype = torch.float64 if M_prev.dtype == torch.float64 else torch.float32
+    with torch.autocast(device_type=M_prev.device.type, enabled=False):
+        m, k, v, a = (x.to(dtype) for x in (M_prev, K, V, alpha))
+        if k.ndim == 3:
+            k = k[:, None]
+        if v.ndim == 3:
+            v = v[:, None]
+        decay = lambda_s.to(m) if isinstance(lambda_s, Tensor) else lambda_s
+        base = m * (1 - decay * a.mean(-1))[..., None, None]
+        upper = (k.mT @ k).triu(1) * a.unsqueeze(-2)
+        rhs = (v - base @ k) * a.unsqueeze(-2)
+        # E (I + U A) = rhs. The implicit unit diagonal avoids an identity allocation.
+        error = torch.linalg.solve_triangular(
+            upper.flatten(0, 1), rhs.flatten(0, 1), upper=True, left=False, unitriangular=True,
+        ).view_as(rhs)
+        updated = base + error @ k.mT
+        if b_max is not None:
+            updated = frobenius_project(updated, b_max)
+        active_mask = a.sum(-1) > 0
+        state = torch.where(active_mask[..., None, None], updated.to(M_prev.dtype), M_prev)
+        return state, error
+
+
+def bounded_top_down(q_hat: Tensor, projected: Tensor, gamma: Tensor | float) -> tuple[Tensor, Tensor]:
+    """Normalize the conditioned query with a normalization Jacobian bound of four."""
+    z = q_hat + gamma * projected.tanh()
+    denominator = z.norm(dim=-1, keepdim=True).clamp_min(0.25)
+    return z / denominator, denominator
+
+
+class Bindings(NamedTuple):
+    time: Tensor
+    verb: Tensor
+    key: Tensor
+    value: Tensor
+    scope: Tensor
+
+
+def _pack_writes(tokens: Tensor, chunk_size: int) -> Bindings:
+    """Compact binding triples, retaining commit times and starting a chunk at each cue."""
+    prefix = tokens[:, :-10]
+    writes = (prefix == RULE) | (prefix == SET)
+    pos = torch.arange(prefix.size(1), device=tokens.device)
+    marker = torch.where(prefix == SCOPE, pos, 0).cummax(1).values
+    rank = writes.cumsum(1)
+    offset = (rank - rank.gather(1, marker) - 1) % chunk_size
+    chunk = (writes & (offset == 0)).cumsum(1) - 1
+    # Index zero absorbs non-writes. Valid triples always follow a scope marker.
+    index = torch.where(writes, chunk * chunk_size + offset + 1, 0)
+    packed = tokens.new_zeros(tokens.size(0), int(index.max()) + 1)
+    packed.scatter_(1, index, pos.expand_as(prefix))
+    t = packed[:, 1:]
+    return Bindings(
+        torch.where(t > 0, t + 3, 0), prefix.gather(1, t), prefix.gather(1, t + 1),
+        prefix.gather(1, t + 2), prefix.gather(1, marker.gather(1, t) + 1),
+    )
+
+
+def binding_evidence(keys: Tensor, values: Tensor, minimum: int) -> tuple[Tensor, Tensor]:
+    """Causal run count and conflict with the last confirmed value for each public key.
+
+    Exact equality is cosine similarity on the one-hot symbol basis. Stable grouping
+    preserves time within a key. No other key, future observation or cue contributes.
+    """
+    order = keys.argsort(dim=1, stable=True)
+    k, v = keys.gather(1, order), values.gather(1, order)
+    change = (k[:, 1:] != k[:, :-1]) | (v[:, 1:] != v[:, :-1])
+    i = torch.arange(k.size(1), device=k.device)
+    start = torch.where(F.pad(change, (1, 0), value=True), i, 0).cummax(1).values
+    count = i - start + 1
+    confirmed = torch.where(count >= minimum, i, -1).cummax(1).values
+    previous = F.pad(confirmed, (1, 0), value=-1).gather(1, start)
+    j = previous.clamp_min(0)
+    conflict = (previous >= 0) & (k == k.gather(1, j)) & (v != v.gather(1, j))
+    return (torch.empty_like(count).scatter_(1, order, count),
+            torch.empty_like(conflict).scatter_(1, order, conflict))
+
+
+class AufhebungRing(NamedTuple):
+    """Functional per-episode archive. The active matrix stays outside the ring."""
+
+    M_arch: Tensor
+    k_scope: Tensor
+    valid: Tensor
+    count: Tensor
+
+    @classmethod
+    def empty(cls, core: Tensor, capacity: int = 4) -> AufhebungRing:
+        n, d, _ = core.shape
+        return cls(
+            core.new_zeros(n, capacity, d, d), core.new_zeros(n, capacity, d),
+            core.new_zeros(n, capacity, dtype=torch.bool), core.new_zeros(n, dtype=torch.long),
+        )
+
+    def archive(self, core: Tensor, scope: Tensor, flip: Tensor) -> AufhebungRing:
+        """Save only departing rows. Refresh an existing guard on a new conflict."""
+        slots = torch.arange(self.valid.size(1), device=core.device)
+        match = self.valid & (self.k_scope == scope[:, None]).all(-1)
+        free = (~self.valid).long().argmax(1)
+        slot = torch.where(self.valid.all(1), self.count % len(slots), free)
+        slot = torch.where(match.any(1), match.long().argmax(1), slot)
+        write = (slots == slot[:, None]) & flip[:, None]
+        return AufhebungRing(
+            torch.where(write[..., None, None], core[:, None], self.M_arch),
+            torch.where(write[..., None], scope[:, None], self.k_scope),
+            self.valid | write, self.count + flip.long(),
+        )
+
+    def recall(
+        self, core: Tensor, active: Tensor, query: Tensor, training: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        """Select a single scoped state, using a soft surrogate for the switch gradient."""
+        guards = torch.cat((active[:, None], self.k_scope), 1)
+        scores = F.cosine_similarity(guards, query[:, None], dim=-1)
+        scores = scores.masked_fill(~F.pad(self.valid, (1, 0), value=True), -torch.inf)
+        index = scores.argmax(1)
+        slots = torch.arange(scores.size(1), device=core.device)
+        weights = (index[:, None] == slots).to(core.dtype)
+        if training:
+            soft = (scores * 8).softmax(1)
+            weights = weights + (soft - soft.detach())
+        bank = torch.cat((core[:, None], self.M_arch), 1)
+        return (weights[..., None, None] * bank).sum(1), index != 0
+
+
+@dataclass(frozen=True)
+class Track3AConfig:
+    d_model: int = 64
+    d_state: int = 32
+    chunk_size: int = 32
+    consolidate_min: int = 2
+    b_max: float | None = 16.0
+    theta_0: float = 0.15
+    c_pen: float = 0.12
+    eta_0: float = 0.95
+    gamma_damp: float = 0.1
+
+
+class ContinuousRadialPDEMemory(nn.Module):
+    """Log-spaced shells with chunk-start epistemic signals and causal confirmations."""
+
+    K_lim = 4
+
+    def __init__(
+        self, cfg: Track3AConfig, shells: int = 4, *, use_aufhebung: bool = True,
+        no_salience: bool = False, periodic: bool = False,
+    ) -> None:
+        super().__init__()
+        if shells not in (1, 2, 4, 8) or cfg.chunk_size < 1 or cfg.consolidate_min < 2:
+            raise ValueError("expected 1/2/4/8 shells, positive chunks and at least two confirmations")
+        if cfg.c_pen < 0 or cfg.gamma_damp < 0:
+            raise ValueError("penetration and damping slopes must be nonnegative")
+        self.cfg = cfg
+        self.shells = shells
+        self.use_aufhebung = use_aufhebung
+        self.no_salience = no_salience
+        self.periodic = periodic
+        d = cfg.d_state
+        # Tied value classifier and key/query projections are identical in every arm.
+        self.embedding = nn.Embedding(VOCAB_SIZE, cfg.d_model)
+        self.project = nn.Linear(cfg.d_model, d, bias=False)
+        self.log_scale = nn.Parameter(torch.tensor(math.log(12.0)))
+        self.register_buffer("classes", torch.arange(VALUE, CUE))
+        self.mix = nn.Linear(d, shells)
+        self.spokes = nn.ModuleList(nn.Linear(d, d, bias=False) for _ in range(shells - 1))
+        if shells > 1:
+            self.gain = nn.Parameter(torch.full((shells - 1,), -2.0))
+            # Give a restored core a majority vote over the still-current outer shells.
+            with torch.no_grad():
+                self.mix.bias[-1] = math.log(3 * (shells - 1))
+
+        if periodic:
+            self.register_buffer("periods", 2 ** torch.arange(shells))
+            self.magnitude = nn.Parameter(torch.ones(shells))
+        else:
+            self.log_tau_min = nn.Parameter(torch.tensor(0.0))
+            self.log_tau_max = nn.Parameter(torch.tensor(math.log(16.0)))
+            self.register_buffer("radius", torch.linspace(0, 1, shells))
+            self.signal_weight = nn.Parameter(torch.tensor([0.3, -0.3, 1.0, 0.9]).repeat(shells, 1))
+            self.gate_bias = nn.Parameter(torch.full((shells,), 1.5))
+            self.salience = None if no_salience else nn.Linear(cfg.d_model, shells, bias=False)
+            if self.salience is not None:
+                nn.init.normal_(self.salience.weight, std=0.01)
+
+    def spectrum(self) -> tuple[Tensor, Tensor, Tensor]:
+        """Return timescales, penetration thresholds and independent step sizes."""
+        cfg = self.cfg
+        span = (self.log_tau_max - self.log_tau_min).clamp_min(1e-4)
+        log_ratio = span * self.radius
+        tau = (self.log_tau_min + log_ratio).exp()
+        theta = (cfg.theta_0 + cfg.c_pen * log_ratio).clamp(0, 0.95)
+        eta = (cfg.eta_0 * (-cfg.gamma_damp * log_ratio).exp()).clamp(0.05, 1)
+        return tau, theta, eta
+
+    def event_gates(
+        self, memory: Tensor, gram_diag: Tensor, k: Tensor, v: Tensor, count: Tensor,
+        valid: Tensor, surface: Tensor | None, theta: Tensor,
+    ) -> Tensor:
+        """G_diag = sum_i alpha_i k_i². Support = sum_j k_j² G_j / (1 + G_j)."""
+        keys = k[:, None]
+        familiarity = diagonal_support(gram_diag, keys)
+        prediction = (memory @ keys).mT
+        strength = prediction.norm(dim=-1)
+        delta = guarded_directional_innovation(prediction, v.mT[:, None])
+        evidence = count.float().log1p()[:, None].expand_as(strength)
+        signals = torch.stack((familiarity, strength, delta, evidence), -1)
+        logits = (signals * self.signal_weight[None, :, None]).sum(-1) + self.gate_bias[:, None]
+        if self.salience is not None and surface is not None:
+            # Bound template influence so it cannot drown out repeated evidence.
+            logits = logits + self.salience(surface).mT.tanh()
+        gate = F.relu((logits.sigmoid() - theta[:, None]) / (1 - theta[:, None]))
+        # A confirmed binding can cross a shell only through an open outer gate.
+        confirmed = (count >= self.cfg.consolidate_min)[:, None]
+        route = (gate > 0).cumprod(1).bool()
+        admitted = torch.cat((valid[:, None], (route & confirmed & valid[:, None])[:, 1:]), 1)
+        return gate.masked_fill(~admitted, 0)
+
+    def _periodic_scan(self, times: Tensor, k: Tensor, v: Tensor, horizon: int) -> tuple[Tensor, Tensor]:
+        """Apply scheduled writes and exp(-1/4096) decay at every tick, including filler."""
+        n, d, _ = k.shape
+        state = k.new_zeros(n, self.shells, d, d)
+        previous = times.new_zeros(n, self.shells)
+        step = self.cfg.chunk_size
+        for start in range(0, times.size(1), step):
+            part = slice(start, start + step)
+            t = times[:, None, part]
+            ticks = t // self.periods[:, None]
+            end = torch.maximum(previous, ticks.amax(-1))
+            scheduled = (t > 0) & (t % self.periods[:, None] == 0)
+            alpha = scheduled * self.magnitude.sigmoid()[:, None]
+            # Scalar decay commutes with each linear delta transition. Carry
+            # the injected values through just the ticks that follow them.
+            base = state * ((previous - end) / 4096).exp()[..., None, None]
+            values = v[:, None, :, part] * ((ticks - end[..., None]) / 4096).exp().unsqueeze(-2)
+            state = chunk_wy_multishell_scan(base, k[..., part], values, alpha, b_max=self.cfg.b_max)
+            previous = end
+        clock = (horizon // self.periods).expand_as(previous)
+        state = state * ((previous - clock) / 4096).exp()[..., None, None]
+        return state, clock.float()
+
+    def _event_scan(
+        self, events: Bindings, k: Tensor, v: Tensor, codes: Tensor, query_scope: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        n, d, _ = k.shape
+        state = k.new_zeros(n, self.shells, d, d)
+        gram = k.new_zeros(n, self.shells, d)
+        clock = k.new_zeros(n, self.shells)
+        active = torch.zeros_like(clock)
+        scope = events.key.new_zeros(n)
+        archive_count = torch.zeros_like(scope)
+        recalled = scope.bool()
+        ring = AufhebungRing.empty(state[:, -1], self.K_lim) if self.use_aufhebung else None
+        count, conflict = binding_evidence(events.key, events.value, self.cfg.consolidate_min)
+        surface = None
+        if self.salience is not None:
+            surface = self.embedding(events.verb) + self.embedding(events.scope)
+        _, theta, eta = self.spectrum()
+        step = self.cfg.chunk_size
+        for start in range(0, k.size(-1), step):
+            part = slice(start, start + step)
+            keys, values = k[..., part], v[..., part]
+            gate = self.event_gates(
+                state, gram, keys, values, count[:, part], events.time[:, part] > 0,
+                None if surface is None else surface[:, part], theta,
+            )
+            alpha = eta[:, None] * gate
+            updated, error = _wy_chunk(state, keys, values, alpha, 0.0, self.cfg.b_max)
+            if ring is not None:
+                incoming = events.scope[:, start]
+                core_write = alpha[:, -1] > 0
+                overwrite = core_write & conflict[:, part]
+                flip = (scope != 0) & (scope != incoming) & overwrite.any(1)
+                # Prefix columns of E already contain the exact chronological residuals.
+                before = (overwrite.cumsum(1) == 0)[:, None]
+                departing = state[:, -1] + (error[:, -1] * before) @ keys.mT
+                ring = ring.archive(departing, codes[scope], flip)
+                scope = torch.where(flip | ((scope == 0) & core_write.any(1)), incoming, scope)
+            state = updated
+            gram = gram + alpha @ keys.mT.square()
+            clock = clock + gate.detach().sum(-1)
+            active = active + (gate > 0).sum(-1)
+
+        if ring is not None:
+            core, recalled = ring.recall(state[:, -1], codes[scope], query_scope, self.training)
+            state = torch.cat((state[:, :-1], core[:, None]), 1)
+            archive_count = ring.count
+        return state, clock, active, archive_count, recalled
+
+    def read(self, state: Tensor, q_hat: Tensor) -> Tensor:
+        """Condition from core to surface, then mix the reads for each probe."""
+        weights = self.mix(q_hat).softmax(-1)
+        z = q_hat
+        result = torch.zeros_like(z)
+        for s in reversed(range(self.shells)):
+            read = z @ state[:, s].mT
+            result = result + weights[..., s:s + 1] * read
+            if s:
+                z, _ = bounded_top_down(q_hat, self.spokes[s - 1](read), self.gain[s - 1].sigmoid())
+        return result
+
+    def forward(self, tokens: Tensor) -> tuple[Tensor, dict[str, Tensor]]:
+        """Read four held-out probes from a common prefix. No targets enter the encoder."""
+        events = _pack_writes(tokens, self.cfg.chunk_size)
+        # Encode each symbol once. Keep state, support and solves in full precision.
+        projected = self.project(self.embedding.weight)
+        with torch.autocast(device_type=tokens.device.type, enabled=False):
+            codes = F.normalize(projected.to(self.embedding.weight.dtype), dim=-1)
+            k, v = codes[events.key].mT, codes[events.value].mT
+            horizon = tokens.size(1) - 8
+            if self.periodic:
+                state, clock = self._periodic_scan(events.time, k, v, horizon)
+                active = clock
+                archived = tokens.new_zeros(tokens.size(0))
+                recalled = archived.bool()
+            else:
+                state, clock, active, archived, recalled = self._event_scan(
+                    events, k, v, codes, codes[tokens[:, -9]],
+                )
+            output = self.read(state, codes[tokens[:, -7::2]])
+            logits = self.log_scale.exp().clamp_max(100) * (output @ codes[self.classes].mT)
+        return logits, {
+            "event_clock": clock,
+            "gate_active_rate": active / horizon,
+            "aufhebung_archive_count": archived,
+            "aufhebung_recall": recalled,
+        }
+
+
+def build_track3a_model(arm: str, cfg: Track3AConfig) -> ContinuousRadialPDEMemory:
+    """Construct a matched model with the requested clock, shell count and ablations."""
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm {arm!r}")
+    spec = _MODELS[arm]
+    return ContinuousRadialPDEMemory(
+        cfg, spec.shells, use_aufhebung=spec.use_aufhebung,
+        no_salience=spec.no_salience, periodic=spec.periodic,
+    )
