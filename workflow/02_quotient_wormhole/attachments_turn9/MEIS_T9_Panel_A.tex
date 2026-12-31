@@ -1,0 +1,129 @@
+% Table 3, Panel A. Full-width insert. Standard LaTeX, no packages required.
+% For a two-column paper, place the center block and its note in table*.
+% Move the paragraphs below the appendix marker to the supplementary material.
+% Evidence snapshot a5f63da35f6c1168024c2a63fff5e9428b2f5db9
+% Experiment code 730e5c2688eb26ea25334964cd09107e1ea16fec
+% workflow/02_quotient_wormhole/11_t8b_pure_portal_scoreboard.md, sections 1-4
+% workflow/02_quotient_wormhole/12_t9_reviewer_proof_scoreboard.md, sections 0-3
+% workflow/02_quotient_wormhole/07_turn7_closure_scoreboard.md (original endpoint)
+% Pure = m4_vak_portal_pure. Delayed = m4_vak_portal_pure_warmup.
+% Pure sham = m4_vak_portal_pure_sham. P = m4_quotient_portal.
+\subsection{When Do Lateral Connections Help?}
+
+\begin{center}
+\footnotesize
+\textbf{Table 3, Panel A. Compact R3, out-of-distribution evaluation}\par
+\medskip
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.13}
+\begin{tabular}{@{}lrrrrr@{}}
+\hline
+Method & 4K (\%) & 16K (\%) & E, 16K (\%) & Hops, 16K & $j_{\rm rt}$, 16K \\
+\hline
+Pure, step 0 & $96.55\pm0.98$ & $95.64\pm0.73$ & $88.30\pm2.18$ & $0.061\pm0.015$ & $24$ \\
+Pure, delayed & $96.96\pm0.59$ & $95.81\pm0.71$ & $89.43\pm1.61$ & $0.063\pm0.011$ & $24$ \\
+Pure sham, step 0 & $94.78\pm1.06$ & $92.83\pm0.98$ & $80.45\pm3.66$ & $0.002\pm0.001$ & $27\pm1$ \\
+Aligned $V_{AK}$ & $95.35\pm1.31$ & $93.46\pm0.34$ & $82.83\pm1.86$ & $0$ & $20$ \\
+\hline
+Pooled portal $P$ & $96.45\pm0.58$ & $92.86\pm1.20$ & $82.77\pm2.81$ & $0.082\pm0.010$ & $22\pm1$ \\
+Trained OFF & $95.10\pm1.18$ & $92.38\pm1.09$ & $80.00\pm3.02$ & $0$ & $20$ \\
+Pooled sham & $95.20\pm1.08$ & $91.40\pm0.68$ & $77.73\pm2.42$ & $0$ & $27\pm1$ \\
+\hline
+M4 vanilla & $91.04\pm2.26$ & $87.88\pm1.90$ & $68.50\pm5.19$ & $0$ & $20$ \\
+M4 Hegel & $77.86\pm1.54$ & $76.91\pm3.37$ & $39.34\pm7.95$ & $0.404\pm0.349$ & $28$ \\
+Flat B0 & $93.93\pm1.12$ & $93.96\pm1.13$ & $82.54\pm3.30$ & $0$ & $1019$ \\
+Symmetric B1 & $72.32\pm4.52$ & $72.36\pm4.24$ & $29.16\pm9.59$ & $0$ & $16$ \\
+\hline
+\end{tabular}
+\end{center}
+\noindent{\footnotesize
+Entries give means and sample standard deviations across five fits (seeds 301--305).
+Each fit uses 128 scene pairs per length, yielding 3,072 responses, including
+1,024 on branch E. Hops are lateral traversals per query. Width $j_{\rm rt}$
+counts peak simultaneous routing candidates. Constant entries omit zero
+dispersion. The first block compares the exploratory variants with their
+aligned vertical baseline. The remaining blocks give the original portal
+experiment and reference models.}\par
+
+\paragraph{Physical traversal without peer pooling.}
+Copying the context projection into the address projection and initializing
+the directory key matrix to identity improved vertical M4 by 5.58 percentage
+points (pp) at 16K. The original pooled portal's locked comparison
+with trained OFF remained inconclusive ($+0.482\pm1.274$ pp, three wins
+in five fits). Its replay results motivated an exploratory redesign on
+the same seeds and scenes. We initialized the shared tensors identically
+to $V_{AK}$ and allowed physical traversal while disabling vertical
+peer-score pooling. With traversal available from step 0, accuracy rose
+by $2.188\pm0.913$ pp over $V_{AK}$ and $2.813\pm1.092$ pp over a
+permuted-peer sham on the same schedule. Both differences were positive
+in all five fits. Disabling all physical edges at evaluation reduced
+accuracy by $2.34\pm0.35$ pp within the trained pure models.
+
+\paragraph{Where the gain occurs.}
+The pure model gained 336 net correct responses over $V_{AK}$ at 16K,
+including 280 on branch E. Delaying traversal until step 800 yielded
+the highest observed mean (95.81\%), a further $0.163\pm0.417$ pp
+over the step-0 model. Flat search used $1{,}019/24\simeq42.46$ times as many peak routing
+candidates as either pure variant. Both variants led flat search on E
+and trailed it slightly on the remaining branches combined. The delayed
+model gained 353 net correct responses on E and lost 69 elsewhere,
+for a net gain of 284.
+
+% -------- Appendix material --------
+\paragraph{Appendix. Training and controls.}
+The original principal contrast $P-{\rm OFF}$ was fixed after a pilot.
+The subsequent fits reuse the evaluation set. We report paired seed
+differences from integer counts before rounding. Responses within scenes
+are repeated probes. The two pure schedules enabled portals for steps
+0--1599 and 800--1599, respectively. The pure sham used the first
+schedule. Its eligible-node fraction at 16K was close to that of the
+step-0 model (2.53\% versus 2.47\%). Its realized width was higher
+($27\pm1$ versus 24) and its hop rate lower (0.002 versus 0.061).
+The same nominal slots with permuted peers did not reproduce the gain.
+The delayed comparison with this sham also varies the schedule.
+
+\paragraph{Appendix. Paired counts at 16K.}
+The delayed model gained $2.350\pm0.862$ pp over $V_{AK}$ (five wins), with
+338 of 361 net gains on E. Its per-seed differences from step 0
+were $(11,20,-14,8,0)$ correct responses out of 3,072 each.
+Compared with flat search, the step-0 model gained $1.686\pm1.625$ pp
+(four wins, one loss) and the delayed model gained $1.849\pm1.736$ pp
+(four wins, one accuracy tie on seed 304). For the step-0 model the
+net counts were $+295/5120$ on E and $-36/10240$ elsewhere.
+The corresponding delayed counts were $+353/5120$ and $-69/10240$.
+Width alone does not quantify latency or cache size.
+
+\paragraph{Appendix. Interventions within a checkpoint.}
+Let $X$ denote normal accuracy, $A$ accuracy with all physical edges
+disabled, and $Q$ accuracy with both edges and peer pooling disabled.
+For each new arm, peer pooling was already disabled. The recorded
+predictions under $A$ and $Q$ agreed. At 16K the identity
+$X-V_{AK}=(X-A)+(A-Q)+(Q-V_{AK})$ gives, in pp,
+\[
+\begin{array}{lr@{\;}c@{\;}l}
+\mbox{Step 0} & +2.19 &=& +2.34+0.00-0.15\\
+\mbox{Delayed} & +2.35 &=& +2.25+0.00+0.10 .
+\end{array}
+\]
+Branch E contributed 327 of 359 net gains from physical access for the
+step-0 model and 338 of 346 for the delayed model. The residuals
+$Q-V_{AK}$ had sample standard deviations of 1.16 and 1.02 pp.
+The original $P$ had $A-Q=-1.83$ pp with physical edges disabled.
+The new arms were retrained. These observations leave the interaction
+between traversal and peer pooling at the original fixed weights
+unidentified.
+
+\paragraph{Appendix. Control branches and other tasks.}
+Removing the first selected edge changed 0 of 10,240 D/F responses
+for the step-0 model and 2 of 10,240 for the delayed model across
+both lengths. Both changes were losses on removal in the two worlds
+of one 16K branch-F scene (seed 301, scene 4). Removing all edges
+instead cost the delayed model four correct D/F responses at 16K
+(out of 5,120). In three separate fits per task, the step-0 model
+averaged $0.008\pm0.005$ hops per query on R4 at 16K and zero
+on R6-v4 at 16K. Portal removal reduced R4 accuracy by 0.04 pp and left the reported
+R6-v4 score unchanged. R6-v4 paired routing accuracy
+with the frozen Qwen2.5-1.5B-Instruct backbone was $90.62\pm5.41\%$.
+The external initialization digest and query-level replay checks
+apply to R3.
+
