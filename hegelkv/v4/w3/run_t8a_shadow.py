@@ -165,6 +165,7 @@ def _evaluate(model: HegelKVExecutor, args: argparse.Namespace, length: int, dev
         raise AssertionError("shadow proposals reached evaluation")
     if args.regime == "r3":
         metrics["pg_hit_rate"] = None  # No private queries in compact R3.
+        metrics["private_accuracy"] = None
         for i, name in enumerate("BEDF"):
             metrics[f"branch_{name}"] = metrics["slice_accuracy"][str(i)]
     return metrics
