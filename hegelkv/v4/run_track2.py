@@ -1,8 +1,8 @@
 """Evaluate selected-page RoPE layouts or benchmark all-layer sparse decode.
 
 Run with python -m hegelkv.v4.run_track2. Saved R6 routes use the T5 report's
-details rows (benchmark, length, arm, pair_id, world, seed, selected_page).
-Each writer seed is evaluated separately. No writer or optimizer is loaded.
+dataset split and seed, with prefix_sha256 and question_sha256 on each details
+row. Each writer seed is evaluated separately. No writer or optimizer is loaded.
 """
 from __future__ import annotations
 
@@ -43,20 +43,35 @@ _Row = dict[str, Any]
 _Routes = dict[tuple[str, int, str, int], dict[tuple[int, int], _Row]]
 
 
-def _load_routes(path: Path | None, seed: int) -> _Routes:
+def _load_routes(path: Path | None, seed: int, *, allow_unverified_routes: bool = False) -> _Routes:
     if path is None:
         return {}
     report = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(report, dict):
-        if report.get("split", "test") != "test" or report.get("seed", seed) != seed:
-            raise ValueError("saved R6 dataset split or seed mismatch")
-        report = report.get("details")
-    if not isinstance(report, list):
+    if isinstance(report, list):
+        report = {"details": report}
+    if not isinstance(report, dict) or not isinstance(report.get("details"), list):
         raise ValueError("expected saved R6 details rows")
+    legacy_hint = "use --allow-unverified-routes for legacy data"
+    for field, expected in (("split", "test"), ("seed", seed)):
+        if field not in report:
+            if allow_unverified_routes:
+                continue
+            raise ValueError(f"missing saved R6 dataset {field} ({legacy_hint})")
+        if type(report[field]) is not type(expected) or report[field] != expected:
+            raise ValueError(f"saved R6 dataset {field} mismatch")
     routes: _Routes = {}
-    for row in report:
+    for row in report["details"]:
+        if not isinstance(row, dict):
+            raise ValueError("expected a saved R6 details object")
         if row.get("arm") not in _SAVED:
             continue
+        for field in ("prefix_sha256", "question_sha256"):
+            if field not in row:
+                if allow_unverified_routes:
+                    continue
+                raise ValueError(f"missing saved route {field} ({legacy_hint})")
+            if not isinstance(row[field], str) or not row[field]:
+                raise ValueError(f"invalid saved route {field}")
         key = row["benchmark"], row["length"], row["arm"], row["seed"]
         example = row["pair_id"], row["world"]
         group = routes.setdefault(key, {})
@@ -83,10 +98,13 @@ def _items(args: argparse.Namespace, tokenizer: Any, suite: str, length: int,
                              seed=args.seed, prompt_mode="chat")
 
 
-def _forced(item: _Item, state: PrefixState, method: str, route: _Row | None) -> list[int] | None:
+def _forced(item: _Item, state: PrefixState, method: str, route: _Row | None, *,
+            allow_unverified_routes: bool = False) -> list[int] | None:
     if route is not None:
         for field, digest in _digests(item.prefix_ids, item.question_ids).items():
-            if field in route and digest != route[field]:
+            if field not in route and allow_unverified_routes:
+                continue
+            if digest != route.get(field):
                 raise ValueError(f"saved {method} route failed {field} verification")
         page = route["selected_page"]
         if page == -1:
@@ -116,7 +134,6 @@ def _record(reader: RecompressedSparseQwenEngine, state: PrefixState, item: _Ite
         result.pop("selected_pages_last")
         result["late_layer_union_pages"] = sorted({p for i, ps in union.items()
                                                     if 20 <= i <= 27 for p in ps})
-        result["forced_pages"] = pages
         return result
 
     row = generate(item.question_ids, forced)
@@ -131,7 +148,7 @@ def _record(reader: RecompressedSparseQwenEngine, state: PrefixState, item: _Ite
                    excluded_pages=sorted(item.excluded_pages), **scores)
         if method in _SAVED:
             # T5 saved routes contain only the live question.
-            row.update(meis_route_correct=forced == [item.gold_page], unrelated_exact=None)
+            row.update(meis_route_correct=row["forced_pages"] == [item.gold_page], unrelated_exact=None)
         else:
             control = generate(item.unrelated_question_ids,
                                [item.unrelated_page] if method == "oracle_page" else None)
@@ -189,8 +206,10 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
                     route = routes[key].get((item.pair_id, item.world))
                     if route is None:
                         raise ValueError(f"missing route {key} for pair {item.pair_id} world {item.world}")
-                forced = _forced(item, state, method, route)
+                forced = _forced(item, state, method, route,
+                                 allow_unverified_routes=args.allow_unverified_routes)
                 for policy in args.policies:
+                    # generate_recompressed resets the CUDA peak for each live and control call.
                     records[method, seed, policy].append(
                         _record(reader, state, item, method, policy, forced, args.top_k, n_tokens)
                     )
@@ -205,6 +224,8 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
         else:
             summary = _summary(suite, rows)
         summary.update(mean_recomp_ms=fmean(r["recomp_ms"] for r in rows),
+                       max_decode_peak_vram_mb=summary["max_peak_vram_mb"],
+                       max_prefill_alloc_mb=max(r["prefill_alloc_mb"] for r in rows),
                        max_rel_pos=max(r["max_rel_pos"] for r in rows),
                        max_abs_pos=max(r["max_abs_pos"] for r in rows))
         reports.append(dict(suite=suite, length=length, method=method, policy=policy,
@@ -216,7 +237,8 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
 
 @torch.inference_mode()
 def _recompress(args: argparse.Namespace, device: torch.device) -> list[_Row]:
-    routes = _load_routes(args.saved_routes_json, args.seed)
+    routes = _load_routes(args.saved_routes_json, args.seed,
+                          allow_unverified_routes=args.allow_unverified_routes)
     if args.methods is None:
         args.methods = ["oracle_page", "snapkv", "quest_hiertree", *sorted({k[2] for k in routes})]
     torch.manual_seed(args.seed)
@@ -247,6 +269,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--policies", choices=POLICIES, nargs="+", default=POLICIES)
     parser.add_argument("--methods", choices=_METHODS, nargs="+")
     parser.add_argument("--saved-routes-json", type=Path)
+    parser.add_argument("--allow-unverified-routes", action="store_true",
+                        help="accept missing split, dataset seed or token digests in legacy R6 routes")
     parser.add_argument("--top-k", type=int, default=16)
     parser.add_argument("--max-new-tokens", type=int)
     parser.add_argument("--seed", type=int, default=1)

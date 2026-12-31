@@ -52,7 +52,8 @@ if triton is not None:
                 v = tl.load(VF + h * vfh + t[:, None] * vfn + d[None, :] * vfd,
                             valid[:, None], other=0.).to(tl.float32)
             else:
-                slot = tl.load(SLOTS + row * budget + (block - nf) // np).to(tl.int32)
+                # Keep int64 IDs at full width so e.g. 2**32 cannot alias slot zero.
+                slot = tl.load(SLOTS + row * budget + (block - nf) // np)
                 t = (block - nf) % np * BLOCK_N + tl.arange(0, BLOCK_N)
                 valid = (slot >= 0) & (slot < n_slots) & (t < P)
                 k = tl.load(KR + h * krh + slot * krs + t[:, None] * krp + d[None, :] * krd,
@@ -133,10 +134,17 @@ def _indices(q: Tensor, pages: Tensor) -> Tensor:
     return pages.expand(*q.shape[:-1], pages.size(-1)).contiguous()
 
 
+def _require_single_query(q: Tensor) -> None:
+    # [H,D] is already a single decode step. Routing alone can still handle Q > 1.
+    if q.ndim == 4 and q.size(2) != 1:
+        raise ValueError("paged decode requires a single query (Q == 1) because it has no causal mask")
+
+
 def _decode_inputs(
     q: Tensor, k_fixed: Tensor, v_fixed: Tensor, k_remote_cache: Tensor, v_remote_cache: Tensor,
     page_slots: Tensor,
 ) -> tuple[int, Tensor]:
+    _require_single_query(q)
     kv = (k_fixed, v_fixed, k_remote_cache, v_remote_cache)
     if (k_fixed.ndim != 3 or k_remote_cache.ndim != 4 or k_fixed.shape != v_fixed.shape
             or k_remote_cache.shape != v_remote_cache.shape or k_remote_cache.size(2) < 1
@@ -150,7 +158,7 @@ def pytorch_paged_gqa_decode(
     q: Tensor, k_fixed: Tensor, v_fixed: Tensor, k_remote_cache: Tensor, v_remote_cache: Tensor,
     page_slots: Tensor,
 ) -> Tensor:
-    """FP32 reference over fixed tokens and the supplied page table for each query."""
+    """FP32 single-query reference. Non-finite scores on valid keys propagate as NaN."""
     group, slots = _decode_inputs(q, k_fixed, v_fixed, k_remote_cache, v_remote_cache, page_slots)
     d = q.size(-1)
     rows = q.numel() // d
@@ -167,8 +175,13 @@ def pytorch_paged_gqa_decode(
         return torch.cat((fixed[heads], remote), dim=1).float()
 
     scores = (q.reshape(rows, 1, d).float() * gather(k_fixed, k_remote_cache)).sum(-1)
+    # Reserve -inf for the mask, even if a genuine dot product overflowed to -inf.
+    scores.masked_fill_(~scores.isfinite(), torch.nan)
     scores[:, k_fixed.size(1):].masked_fill_(~valid.repeat_interleave(p, dim=1), -torch.inf)
-    weights = (scores * d ** -0.5).softmax(-1).nan_to_num()
+    if not k_fixed.size(1):
+        # Avoid softmax over all -inf. Every value gathered for these rows is zero.
+        scores.masked_fill_(~valid.any(dim=1, keepdim=True), 0.)
+    weights = (scores * d ** -0.5).softmax(-1)
     return (weights[..., None] * gather(v_fixed, v_remote_cache)).sum(1).view_as(q).to(q.dtype)
 
 
@@ -177,8 +190,8 @@ def triton_paged_gqa_decode(
     page_slots: Tensor,
 ) -> Tensor:
     """Single-kernel GQA. Each row sees its fixed KV and valid slots, with no causal mask."""
-    _require_triton()
     group, slots = _decode_inputs(q, k_fixed, v_fixed, k_remote_cache, v_remote_cache, page_slots)
+    _require_triton()
     d = q.size(-1)
     if not q.is_cuda or d not in (64, 128):
         raise ValueError("expected CUDA queries with D=64 or 128")
@@ -401,6 +414,7 @@ class OffloadedPagedKVStore:
 
     def decode_layer(self, layer_idx: int, q: Tensor, top_k: int) -> Tensor:
         """Route and consume heads together when their union fits in the LRU."""
+        _require_single_query(q)  # Reject before splitting queries into flattened rows.
         stream = torch.cuda.current_stream(self.device)
         with self.timers.measure("total_ms", stream):
             with self.timers.measure("route_ms", stream):

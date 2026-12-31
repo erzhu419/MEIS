@@ -35,18 +35,22 @@ def rotate_half(x: Tensor) -> Tensor:
 def rotate_keys_delta(k_rope: Tensor, delta_pos: Tensor | int, inv_freq: Tensor) -> Tensor:
     """Apply R(new - old) to already rotated keys in FP32.
 
+    FP32 keys use FP64 phases so long shifts retain sub-token precision.
+    Rotation cannot recover bits already lost to cache quantization.
     For [..., H, K, P, D] keys, [H, K] shifts omit the within-page axis.
     Use [..., H, K, 1] for explicit page shifts or [..., H, K, P] per token.
     """
     if inv_freq.ndim != 1 or inv_freq.numel() * 2 != k_rope.size(-1):
         raise ValueError("expected one inverse frequency per pair of key dimensions")
-    delta = torch.as_tensor(delta_pos, device=k_rope.device, dtype=torch.float32)
+    # Branch on dtype to avoid synchronizing the GPU to inspect the largest shift.
+    phase_dtype = torch.float64 if k_rope.dtype == torch.float32 else torch.float32
+    delta = torch.as_tensor(delta_pos, device=k_rope.device, dtype=phase_dtype)
     page_axes = k_rope.shape[:-2]
     if (2 <= delta.ndim <= len(page_axes)
             and all(a == 1 or a == b for a, b in zip(delta.shape, page_axes[-delta.ndim:]))):
         delta = delta.unsqueeze(-1)
-    angles = delta[..., None] * inv_freq.to(device=k_rope.device, dtype=torch.float32)
-    cos, sin = angles.cos(), angles.sin()
+    angles = delta[..., None] * inv_freq.to(device=k_rope.device, dtype=phase_dtype)
+    cos, sin = angles.cos().float(), angles.sin().float()
     x = k_rope.float()
     out = x * torch.cat((cos, cos), -1) + rotate_half(x) * torch.cat((sin, sin), -1)
     return out.to(k_rope.dtype)
@@ -110,6 +114,12 @@ class _RecompressedOnline(_Online):
             raise ValueError(f"unknown recompression policy {policy!r}")
         super().__init__(state, engine.heads, method, top_k, forced_pages,
                          beam_width, dense_early_layers, obs_window)
+        if method in ("forced_pages", "streaming_llm"):
+            # The frozen selector has already removed duplicates and ineligible IDs.
+            self.fixed = self.fixed[..., :self.top_k]
+            self.top_k = self.fixed.size(-1)
+        elif method == "full_kv":
+            self.top_k = state.n_eligible_remote
         self.policy = policy
         self.sink_len = min(state.prefix_len, engine.sink_pages * state.page_size)
         self.inv_freq = engine.model.model.rotary_emb.inv_freq.float()
@@ -247,7 +257,11 @@ class RecompressedSparseQwenEngine:
         stop_token_ids: Sequence[int] | None = None, obs_window: int = 32,
         position_ids: _Ids | None = None,
     ) -> dict[str, Any]:
-        """Greedy decoding with GenerationResult fields and coordinate diagnostics."""
+        """Greedy decoding with per-call CUDA memory measurements in MiB.
+
+        prefill_alloc_mb includes the resident model and prefix. decode_peak_vram_mb
+        is the absolute peak during this question and its generated tokens.
+        """
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if stop_token_ids is None:
@@ -268,7 +282,12 @@ class RecompressedSparseQwenEngine:
         if policy != "baseline_physical_pos" and (
                 position_ids is not None or state.next_position.item() != state.prefix_len):
             raise ValueError("recompression requires standard physical position IDs")
-        start = engine._time()
+        prefill_alloc = 0
+        if engine.device.type == "cuda":
+            torch.cuda.synchronize(engine.device)
+            prefill_alloc = torch.cuda.memory_allocated(engine.device)
+            torch.cuda.reset_peak_memory_stats(engine.device)
+        start = perf_counter()
         run = _RecompressedOnline(engine, state, policy, method, top_k, forced_pages,
                                   beam_width, dense_early_layers, obs_window)
         ids, pos = engine._inputs(question_ids, position_ids, state.next_position)
@@ -283,7 +302,7 @@ class RecompressedSparseQwenEngine:
             if output[-1] in stops or step + 1 == limit:
                 break
             pos = pos[:, -1:] + 1
-        elapsed = (engine._time() - start) * 1000
+        elapsed = (engine._time() - start) * 1000  # Synchronizes CUDA before reading the peak.
         peak = torch.cuda.max_memory_allocated(engine.device) if engine.device.type == "cuda" else 0
         text = ""
         if output and engine.tokenizer is not None:
@@ -307,7 +326,10 @@ class RecompressedSparseQwenEngine:
             selected_pages_union={i: [p for p, hit in enumerate(row) if hit]
                                   for i, row in enumerate(run.union[:, 1:].tolist())},
             late_layer_query_pages=_head_lists(run.late), j_rt=run.j_rt(),
+            forced_pages=run.fixed[0, 0, 0].tolist() if method == "forced_pages" else None,
+            effective_top_k=run.top_k,
             n_eligible_remote=state.n_eligible_remote, prefill_ms=state.prefill_ms,
+            prefill_alloc_mb=prefill_alloc / 2**20, decode_peak_vram_mb=peak / 2**20,
             peak_vram_mb=peak / 2**20, decode_ms_per_tok=elapsed / (len(output) or ids.size(1)),
             recomp_ms=run.ms + sum(a.elapsed_time(b) for a, b in run.events),
             max_abs_pos=absolute, max_rel_pos=relative,
