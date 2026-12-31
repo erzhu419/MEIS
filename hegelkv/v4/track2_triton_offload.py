@@ -614,8 +614,13 @@ class _SparseDecodeGraph:
         self.scratch = _RouteScratch(q.device, self.tree.fanout, nodes, (len(q) * q.size(1),),
                                      top_k, beam)
         self.pages = torch.empty_like(self.scratch.levels[-1].rank).view(*q.shape[:-1], -1)
-        self.routed = torch.cuda.Event(enable_timing=True, external=True)
+        try:
+            self.routed: torch.cuda.Event | None = torch.cuda.Event(enable_timing=True, external=True)
+        except TypeError:
+            self.routed = None
         self.graph = torch.cuda.CUDAGraph()
+        self.route_graph: torch.cuda.CUDAGraph | None = None
+        self.attn_graph: torch.cuda.CUDAGraph | None = None
         capture = torch.cuda.Stream(device=q.device)
         capture.wait_stream(torch.cuda.current_stream(q.device))
         with torch.cuda.stream(capture):
@@ -629,8 +634,17 @@ class _SparseDecodeGraph:
             expected = self._attend(expected_pages)
         with torch.cuda.graph(self.graph, stream=capture):
             self._route()
-            self.routed.record()
+            if self.routed is not None:
+                self.routed.record()
             self.output = self._attend(self.pages)
+        if self.routed is None and self.resident is not None:
+            pool = self.graph.pool()
+            self.route_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.route_graph, pool=pool, stream=capture):
+                self._route()
+            self.attn_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.attn_graph, pool=pool, stream=capture):
+                self._attend(self.pages)
         self.replay(q)
         if not torch.equal(self.pages, expected_pages):
             raise RuntimeError("CUDA graph routes differ from eager Triton")
@@ -742,11 +756,13 @@ def _systems_case(
         graph = _SparseDecodeGraph(queries[0], trees, top_k, resident, fixed)
         trees = [graph.tree]
 
-    def token(step: int) -> None:
+    def token(step: int, graph_done: torch.cuda.Event | None = None) -> None:
         if cold:
             store.flush()
         if graph is not None:
             routes, _ = graph.replay(queries[step])
+            if graph_done is not None:
+                graph_done.record(stream)
             if offload:
                 # One device-to-host synchronization for the whole batch of layer routes.
                 ids = routes.flatten(1).tolist()
@@ -776,20 +792,25 @@ def _systems_case(
     torch.cuda.reset_peak_memory_stats()
     begin = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
+    graph_done = (torch.cuda.Event(enable_timing=True)
+                  if graph is not None and graph.routed is None and offload else None)
     elapsed = step_ms = route_ms = attn_ms = 0.
     for step in range(warmup, warmup + steps):
         start = perf_counter()
         begin.record(stream)
-        token(step)
+        token(step, graph_done)
         end.record(stream)
         torch.cuda.synchronize()
         elapsed += (perf_counter() - start) * 1000
         step_ms += begin.elapsed_time(end)
         if graph is not None:
-            # The event inside the graph is overwritten on the next replay.
-            route_ms += begin.elapsed_time(graph.routed)
-            if not offload:
-                attn_ms += graph.routed.elapsed_time(end)
+            if graph.routed is not None:
+                # The event inside the graph is overwritten on the next replay.
+                route_ms += begin.elapsed_time(graph.routed)
+                if not offload:
+                    attn_ms += graph.routed.elapsed_time(end)
+            elif graph_done is not None:
+                route_ms += begin.elapsed_time(graph_done)
     if offload:
         result = store.stats()
     else:
@@ -800,6 +821,19 @@ def _systems_case(
             gpu_peak_mb=torch.cuda.max_memory_allocated() / _MIB,
             lru_hits=0, lru_misses=0, pcie_bytes=0, hit_rate=None, **timers.elapsed(),
         )
+    if graph is not None and graph.routed is None and not offload:
+        # PyTorch < 2.6 lacks external graph timing events; measure stage breakdown separately.
+        mid = torch.cuda.Event(enable_timing=True)
+        for step in range(warmup, warmup + steps):
+            graph.q.copy_(queries[step])
+            begin.record(stream)
+            graph.route_graph.replay()
+            mid.record(stream)
+            graph.attn_graph.replay()
+            end.record(stream)
+            torch.cuda.synchronize()
+            route_ms += begin.elapsed_time(mid)
+            attn_ms += mid.elapsed_time(end)
     result["route_ms"] += route_ms
     result["attn_ms"] += attn_ms
     for field in ("route_ms", "pcie_ms", "attn_ms"):
