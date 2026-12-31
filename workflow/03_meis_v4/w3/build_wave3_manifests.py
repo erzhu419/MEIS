@@ -78,7 +78,7 @@ def main() -> None:
         ),
         _job(
             "runs_wave3_canary/canary_w3_t8b_joint",
-            "-m hegelkv.v4.w3.run_t8b_joint --arm J_A --steps 50 --eval-pairs 32 --train-seed 401 --eval-seed 1401 --amp fp16 --device cuda",
+            "-m hegelkv.v4.w3.run_t8b_joint --arm J_A --steps 50 --eval-pairs 32 --train-seed 401 --eval-seed 1401 --amp none --device cuda",
             vram=2500, ram_mb=8192, nodes=TIER_C, prio="high",
         ),
         _job(
@@ -187,7 +187,7 @@ def main() -> None:
         for seed in DEV_SEEDS:
             full.append(_job(
                 f"runs_wave3_full/t8b_r5_{arm}_s{seed}",
-                f"-m hegelkv.v4.w3.run_t8b_joint --arm {arm} --train-len 4096 --eval-lens 4096 16384 --steps 800 --batch-pairs 4 --eval-pairs 128 --train-seed {seed} --eval-seed {seed + 1000} --lr 0.002 --grad-clip 1.0 --amp fp16 --device cuda",
+                f"-m hegelkv.v4.w3.run_t8b_joint --arm {arm} --train-len 4096 --eval-lens 4096 16384 --steps 800 --batch-pairs 4 --eval-pairs 128 --train-seed {seed} --eval-seed {seed + 1000} --lr 0.002 --grad-clip 1.0 --amp none --device cuda",
                 vram=2500, ram_mb=8192, nodes=TIER_C,
             ))
 
