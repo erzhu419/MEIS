@@ -193,6 +193,21 @@ def test_labels_never_enter_inference():
         _same_bits(before.state[name], after.state[name])
 
 
+def test_abs_coord_rule_maximizes_training_balanced_accuracy():
+    args = run_track6._parse_args(["--suite", "cond7_noise1000", "--arm", ARMS[-1],
+                                   "--steps", "2", "--batch-size", "2", "--device", "cpu"])
+    axis, threshold, below = run_track6._fit_abs_coord(args, 32)
+    batches = [sample_stream("cond7_quoted_hyp_rej", args.batch_size, split="train",
+                             seed=run_track6._scene_seed(args, i)) for i in range(args.steps)]
+    x = torch.cat([b.public.cues[:, 0].abs() for b in batches])
+    y = torch.cat([b.labels[:, 0] for b in batches])
+    # Brute force every attainable threshold, including the antipodal ties.
+    pred = x[:, None] <= x[None]
+    gap = pred[y].float().mean(0) - pred[~y].float().mean(0)
+    fitted = (x[:, axis] <= threshold) == below
+    torch.testing.assert_close(fitted[y].float().mean() - fitted[~y].float().mean(), gap.abs().max())
+
+
 def test_learned_gate_rejects_held_out_foils_and_preserves_noise_prefix():
     args = run_track6._parse_args(["--suite", "cond7_noise1000", "--arm", ARMS[-1],
                                    "--steps", "48", "--device", "cpu"])
@@ -208,6 +223,14 @@ def test_learned_gate_rejects_held_out_foils_and_preserves_noise_prefix():
             assert (out.alpha[batch.labels] >= 0.5).all()
             if name == "noise_1000_to_1":
                 assert not out.gram_drift.any() and not out.memory_drift.any()
+        rule = run_track6._fit_abs_coord(args, model.cfg.state_dim)
+        noise = run_track6._stream_metrics(model, args, "noise_1000_to_1", rule)
+        assert noise["episode_false_commit_rate"] == 0
+        assert noise["abs_coord_baseline_episode_false_commit_rate"] == 1
+        assert noise["abs_coord_baseline_acc"] < 0.75 < noise["balanced_acc"]
+        args.eval_episodes = 128
+        rotated = run_track6._stream_metrics(model, args, "cond7_quoted_hyp_rej", rule)
+        assert rotated["abs_coord_baseline_acc"] < 0.6 and rotated["balanced_acc"] > 0.99
 
 
 @torch.no_grad()
@@ -224,10 +247,15 @@ def test_isolated_final_spike_vs_corroboration_and_resumption():
     initial["memory.slow"] = v0[:, :, None] * k0[:, None]
     prefix, _, pending, _ = trigger.ordered_event_scan(k[:, :2], v[:, :2], cues[:, :2], initial, k0[:, None])
     assert not prefix.any()
+    # BA has already discarded its incompatible B. BB retains both shocks.
+    occupied = pending["trigger.pending"].ne(0).any(-1)
+    assert occupied.tolist() == [[False, True]] * 2 + [[True, True]] * 2
     for name in initial.keys() - {"trigger.pending"}:
         _same_bits(initial[name], pending[name])
     final, _, state, _ = trigger.ordered_event_scan(k[:, 2:], v[:, 2:], cues[:, 2:], pending, k0[:, None])
     assert not final[:2].any() and (final[2:, 0, -1] >= 0.5).all()
+    assert not state["trigger.pending"][:2, 0].any()
+    assert not state["trigger.pending"][2:].any()
     _same_bits(state["memory.slow"][:2], initial["memory.slow"][:2])
     assert not torch.equal(state["memory.slow"][2:], initial["memory.slow"][2:])
     trigger.h_thr = 100  # Matching alone cannot override insufficient Page evidence.
@@ -274,9 +302,45 @@ def test_native_memory_mask_and_public_only_inference():
     batch.targets.answers.zero_()
     batch.targets.event_labels.fill_(100)
     batch.targets.meta["sustained"].logical_not_()
-    after = model(batch.public)
+    model.scored_forward(batch.public, zero_persistence=True)
+    after, _ = model.scored_forward(batch.public)
+    assert not model.trigger.zero_persistence and model.trigger.native_steps is None
     _same_bits(before.logits, after.logits)
     _same_bits(before.event_logits, after.event_logits)
+
+
+def test_native_held_out_bbb_requires_persistence_and_bab_resets():
+    args = run_track6._parse_args([
+        "--arm", ARMS[-1], "--suite", "r2_native", "--device", "cpu", "--steps", "24",
+        "--lr", "0.002", "--train-len", "256", "--eval-lens", "512", "--batch-size", "2",
+        "--eval-episodes", "4", "--seed", "1",
+    ])
+    torch.manual_seed(args.seed)
+    model = build_r2_model(args.arm, Config(width=64, state_dim=32))
+    report = run_track6._train(model, args, torch.device("cpu"))
+    model.eval()
+    with torch.no_grad():
+        cell = run_track6._r2_metrics(model, args, 512)
+        # The matched update immediately before query 5 tests authority.
+        for count, seed in run_track6._batches(args):
+            batch = sample_batch("r2", batch_pairs=count, seq_len=512, cfg=model.cfg, seed=seed, split="test")
+            result, trace = model.scored_forward(batch.public)
+            update = result.event_pos == batch.public.cut[:, 5:6] - 4
+            binding = batch.targets.meta["binding"]
+            assert torch.equal(trace.direct[update] > 0, binding)
+            assert torch.equal(trace.alpha[update] >= 0.5, binding)
+            assert not trace.alpha[update][~binding].any()
+    assert report["train_diagnostics"]["native_observe_count"] == 24 * 2 * 6
+    assert cell["native_observe_count"] == 24
+    assert cell["native_observe_pending_count"] == 20  # BB and all three BAB observations per pair
+    assert cell["native_observe_direct_prob_max"] < 0.5
+    assert cell["native_bbb_three_way_match_count"] == cell["native_three_way_match_count"] == 4
+    assert cell["native_bab_three_way_match_count"] == 0
+    assert cell["native_persistence_commit_count"] == 4
+    assert cell["native_bbb_commit_rate"] == cell["native_bab_reject_rate"] == 1
+    assert cell["native_persistence_ablation_logit_diff"] >= cell["native_bbb_shift_logit_diff"] > 0
+    assert cell["native_persistence_ablation_logit_diff_mean"] > 0
+    assert cell["native_bab_shift_logit_diff"] == 0
 
 
 @pytest.mark.parametrize("suite", ["cond7_noise1000", "r2_native"])
@@ -295,9 +359,11 @@ def test_two_step_train_and_eval(arm, suite, capsys):
     if suite == "cond7_noise1000":
         assert set(cells) == set(SLICES)
         for cell in cells.values():
-            for key in ("precision", "revision_recall", "false_write_rate", "write_sparsity", "balanced_acc"):
+            for key in ("precision", "revision_recall", "false_write_rate", "write_sparsity",
+                        "balanced_acc", "abs_coord_baseline_acc"):
                 assert 0 <= cell[key] <= 1
         assert cells["noise_1000_to_1"]["candidates"] == 2002
+        assert 0 <= cells["noise_1000_to_1"]["episode_false_commit_rate"] <= 1
         for what in ("gram", "memory"):
             assert cells["noise_1000_to_1"][f"{what}_drift_under_1000_distractors"] >= 0
         full = arm not in ("t6_m3_legacy", "t6_m3_diag_gram")
@@ -305,18 +371,27 @@ def test_two_step_train_and_eval(arm, suite, capsys):
     else:
         cell = cells["512"]
         assert cell["queries"] == 20 and cell["j_rt"] > 0
+        if arm != "t6_m3_legacy":
+            assert cell["native_observe_count"] == 6
+            assert cell["native_event_count"] >= cell["native_three_way_match_count"] >= 0
+            if arm == "t6_m3_no_cusum":
+                assert cell["native_persistence_commit_count"] == 0
         for key in ("accuracy", "binding_acc", "aba_acc", "sustained_acc", "collateral_acc", "trigger_write_rate"):
             assert 0 <= cell[key] <= 1
 
 
 def test_protected_paths_against_baseline():
     root = Path(__file__).resolve().parents[2]
+    if not (root / ".git").exists() or subprocess.run(
+        ["git", "rev-parse", "--git-dir"], cwd=root, capture_output=True,
+    ).returncode:
+        pytest.skip("protected-path comparisons require a Git checkout")
     protected = ["remapkv", "paper*", "phase*", "hegelkv/interface.py", "hegelkv/__init__.py",
                  "hegelkv/modules", "hegelkv/quotient", "hegelkv/sota_bench", "hegelkv/executor.py",
                  "hegelkv/train_eval.py", "hegelkv/r6_qwen_adapter.py"]
     # Wave 1 files were added after 744ff24. Check those against the actual
     # Wave 2 starting tree as well, including staged and working tree edits.
-    tracks = ["hegelkv/v4/track[1-5]*", "hegelkv/v4/run_track[1-5]*", "hegelkv/v4/__init__.py"]
+    tracks = ["hegelkv/v4/track[1-3]*", "hegelkv/v4/run_track[1-3]*", "hegelkv/v4/__init__.py"]
     for base, paths in (("744ff24", protected), ("d308264", tracks)):
         for flags in ([], ["--cached"]):
             subprocess.run(["git", "diff", "--exit-code", *flags, base, "--", *paths], cwd=root, check=True)

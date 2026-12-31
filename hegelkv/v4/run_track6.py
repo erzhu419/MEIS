@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -14,11 +15,11 @@ from torch.nn import functional as F
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from hegelkv import train_eval as te
+from hegelkv import bench_suite as syntax, train_eval as te
 from hegelkv.bench_suite import sample_batch
 from hegelkv.interface import Config
 from hegelkv.v4.track6_m3_revival import (
-    ARMS, SLICES, Condition7Noise1000, StreamInputs, build_r2_model, sample_stream,
+    ARMS, SLICES, Condition7Noise1000, NativeTrace, StreamInputs, build_r2_model, sample_stream,
 )
 from remapkv.benchmark import Context
 
@@ -83,13 +84,58 @@ def _stream_loss(model: Condition7Noise1000, args: argparse.Namespace, seed: int
     return torch.stack(losses).mean()
 
 
-def _r2_loss(model: nn.Module, args: argparse.Namespace, seed: int) -> Tensor:
+def _native_counts(trigger, result, trace: NativeTrace, observe: Tensor) -> Counter:
+    valid = result.event_pos >= 0
+    # A majority write needs p >= .75 with the default rescaled deadzone.
+    # Check the direct path on the same prefix before crediting persistence.
+    threshold = 0.5 if trigger.disable_deadzone else (1 + trigger.tau_dz) / 2
+    direct_only = result.event_logits.sigmoid() * trace.direct.sigmoid()
+    persisted = valid & trace.three & (trace.persistence > 0)
+    caused = persisted & (trace.alpha >= 0.5) & (direct_only < threshold)
+    return Counter(
+        native_event_count=int(valid.sum()),
+        native_observe_count=int(observe.sum()),
+        native_observe_pending_count=int((observe & trace.waiting).sum()),
+        native_three_way_match_count=int((valid & trace.three).sum()),
+        native_positive_persistence_count=int(persisted.sum()),
+        native_persistence_commit_count=int(caused.sum()),
+    )
+
+
+def _r2_loss(model: nn.Module, args: argparse.Namespace, seed: int, counts: Counter | None = None) -> Tensor:
     batch = sample_batch("r2", batch_pairs=args.batch_size, seq_len=args.train_len, cfg=model.cfg,
                          seed=seed, split="train", device=args.device)
-    result = model(batch.public, return_trace=True)
+    result, trace = model.scored_forward(batch.public, return_trace=True)
     spans = te._candidate_spans(result.route, model.cfg, batch.public, "balanced")
-    return te.compute_total_loss(result, batch.targets, model.cfg, candidate_spans=spans,
-                                 public=batch.public, lambda_route=1.0, lambda_event=0.2)
+    loss = te.compute_total_loss(result, batch.targets, model.cfg, candidate_spans=spans,
+                                 public=batch.public, lambda_route=1.0, lambda_event=0.2 if trace is None else 0)
+    if trace is None:  # Frozen legacy head.
+        return loss
+
+    # Training only, after the public forward. Native labels describe durable
+    # commits. Public record completions supply separate candidate/authority targets.
+    pos, tokens = result.event_pos, batch.public.tokens
+    cue = tokens.gather(1, (pos - 2).clamp_min(0))
+    end = tokens.gather(1, pos.clamp_min(0))
+    post = pos >= batch.public.archive_end[:, None] + 2
+    value = post & (end >= syntax.VALUE) & (end < syntax.NIBBLE)
+    observe = value & (cue == syntax.OBSERVE)
+    binding = (value & (cue == syntax.MOD_A)) | (
+        post & (end == syntax.BIND_CLOSE) & ((cue == syntax.BIND_OPEN) | (cue == syntax.REINSTATE)))
+    eligible = binding | observe
+    commit = batch.targets.event_labels.gather(1, pos.clamp_min(0)).bool()
+    if counts is not None:
+        counts.update(_native_counts(model.trigger, result, trace, observe))
+
+    def bce(logits: Tensor, target: Tensor) -> Tensor:
+        return F.binary_cross_entropy_with_logits(logits.float(), target.float(), reduction="none")
+
+    event_loss = bce(result.event_logits, eligible) + bce(trace.direct, binding) + bce(trace.commit, commit)
+    # Churn and page samples otherwise swamp the six observations per pair.
+    foil = value & ((cue == syntax.MOD_B) | (cue == syntax.HYPOTHETICAL) | (cue == syntax.REJECTED))
+    groups = (binding, observe & ~commit, observe & commit, foil, (pos >= 0) & ~eligible & ~foil)
+    balanced = torch.stack([(event_loss * group).sum() / group.sum().clamp_min(1) for group in groups])
+    return loss + 0.2 * balanced.mean()
 
 
 def _scene_seed(args: argparse.Namespace, index: int) -> int:
@@ -104,13 +150,15 @@ def _train(model: nn.Module, args: argparse.Namespace, device: torch.device) -> 
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.lr)
     scaler = torch.amp.GradScaler(device.type, init_scale=1024, enabled=args.amp == "fp16")
-    loss_fn = _stream_loss if args.suite == "cond7_noise1000" else _r2_loss
+    counts = Counter()
     updates = 0
     start = te._clock(device)
     for step in range(args.steps):
         optimizer.zero_grad(set_to_none=True)
         with te._autocast(device, args.amp):
-            loss = loss_fn(model, args, _scene_seed(args, step))
+            seed = _scene_seed(args, step)
+            loss = (_stream_loss(model, args, seed) if args.suite == "cond7_noise1000"
+                    else _r2_loss(model, args, seed, counts))
         if not torch.isfinite(loss):
             raise FloatingPointError(f"non-finite training loss at step {step}")
         scaler.scale(loss).backward()
@@ -121,7 +169,8 @@ def _train(model: nn.Module, args: argparse.Namespace, device: torch.device) -> 
         scaler.update()
         updates += int(scaler.get_scale() >= scale)
     return dict(train_sec=te._clock(device) - start, optimizer_steps=updates,
-                last_loss=loss.item() if args.steps else None)
+                last_loss=loss.item() if args.steps else None,
+                **({"train_diagnostics": dict(counts)} if counts else {}))
 
 
 def _batches(args: argparse.Namespace):
@@ -130,8 +179,27 @@ def _batches(args: argparse.Namespace):
         yield count, _scene_seed(args, i) + 1_000_000
 
 
-def _stream_metrics(model: Condition7Noise1000, args: argparse.Namespace, name: str) -> dict:
+def _fit_abs_coord(args: argparse.Namespace, dim: int) -> tuple[int, float, bool] | None:
+    """Replay exactly the Condition 7 training draws and maximize balanced accuracy."""
+    if not args.steps:
+        return None
+    draws = [sample_stream("cond7_quoted_hyp_rej", args.batch_size, split="train", dim=dim,
+                           seed=_scene_seed(args, step)) for step in range(args.steps)]
+    scores, order = torch.cat([d.public.cues[:, 0] for d in draws]).abs().sort(dim=0)
+    labels = torch.cat([d.labels[:, 0] for d in draws])
+    y = labels[order]
+    # For <= threshold, maximize TPR - FPR. The opposite rule negates
+    # this difference. Never split a tie (in particular an antipodal pair).
+    gap = y.cumsum(0) * (~labels).sum() - (~y).cumsum(0) * labels.sum()
+    gap[:-1].masked_fill_(scores[:-1] == scores[1:], 0)
+    row, axis = divmod(gap.abs().argmax().item(), scores.size(1))
+    return axis, scores[row, axis].item(), bool(gap[row, axis] > 0)
+
+
+def _stream_metrics(model: Condition7Noise1000, args: argparse.Namespace, name: str,
+                    rule: tuple[int, float, bool] | None = None) -> dict:
     writes, targets, supports, grams, memories = [], [], [], [], []
+    baseline = []
     for count, seed in _batches(args):
         batch = sample_stream(name, count, seed=seed + SLICES.index(name), dim=model.cfg.state_dim,
                               device=args.device)
@@ -143,6 +211,9 @@ def _stream_metrics(model: Condition7Noise1000, args: argparse.Namespace, name: 
         supports.append(out.support)
         grams.append(out.gram_drift)
         memories.append(out.memory_drift)
+        if rule is not None:
+            axis, threshold, below = rule
+            baseline.append((batch.public.cues[..., axis].abs() <= threshold) == below)
     alpha, positive = torch.cat(writes), torch.cat(targets)
     active = alpha > 0
     tp = (active & positive).sum().item()
@@ -151,12 +222,19 @@ def _stream_metrics(model: Condition7Noise1000, args: argparse.Namespace, name: 
     noise = name == "noise_1000_to_1"
     metrics = dict(
         episodes=args.eval_episodes, candidates=alpha.numel(), false_write_rate=fpr,
+        episode_false_commit_rate=(alpha[:, :1000] >= 0.5).any(-1).float().mean().item() if noise else None,
+        abs_coord_baseline_acc=None, abs_coord_baseline_episode_false_commit_rate=None,
         revision_recall=recall, precision=tp / max(1, tp + fp), balanced_acc=(recall + 1 - fpr) / 2,
         write_sparsity=1 - (tp + fp) / alpha.numel(),
         gram_drift_under_1000_distractors=torch.cat(grams).max().item() if noise else None,
         memory_drift_under_1000_distractors=torch.cat(memories).max().item() if noise else None,
         spike_false_commit_rate=None, sustained_commit_rate=None, correlated_separation_acc=None,
     )
+    if baseline:
+        pred = torch.cat(baseline)
+        metrics["abs_coord_baseline_acc"] = (te._accuracy(pred[positive]) + te._accuracy(~pred[~positive])) / 2
+        if noise:
+            metrics["abs_coord_baseline_episode_false_commit_rate"] = te._accuracy(pred[:, :1000].any(-1))
     if name == "sustained_vs_spike":
         sustained = positive[:, -1]
         commit = alpha >= 0.5  # M3 majority slow write
@@ -175,11 +253,13 @@ def _stream_metrics(model: Condition7Noise1000, args: argparse.Namespace, name: 
 
 def _r2_metrics(model: nn.Module, args: argparse.Namespace, length: int) -> dict:
     hits, aba, binding, sustained = [], [], [], []
+    counts = Counter()
+    observed_commits, observed_matches, direct_probs, differences = [], [], [], []
     writes = eligible = peak = 0
     for count, seed in _batches(args):
         batch = sample_batch("r2", batch_pairs=count, seq_len=length, cfg=model.cfg,
                              seed=seed, split="test", device=args.device)
-        result = model(batch.public)
+        result, trace = model.scored_forward(batch.public)
         target = batch.targets
         if not result.logits.isfinite().all() or not result.event_logits.isfinite().all():
             raise FloatingPointError("non-finite native R2 logits")
@@ -188,12 +268,45 @@ def _r2_metrics(model: nn.Module, args: argparse.Namespace, length: int) -> dict
         aba.append(target.meta["is_aba"])
         binding.append(target.meta["binding"])
         sustained.append(target.meta["sustained"])
+        if trace is not None:
+            # Score only after inference. In R2 the three observation records
+            # immediately follow the quoted/binding prompt (query index 5).
+            pos = result.event_pos
+            endpoints = batch.public.cut[:, 5:6] + pos.new_tensor([2, 5, 8])
+            observe = (pos[..., None] == endpoints[:, None]).any(-1)
+            if not (observe.sum(1) == 3).all():
+                raise ValueError("native R2 observation schedule changed")
+            counts.update(_native_counts(model.trigger, result, trace, observe))
+            observed_commits.append((trace.alpha[observe] >= 0.5).view(-1, 3))
+            observed_matches.append(trace.three[observe].view(-1, 3))
+            direct_probs.append(trace.direct[observe].sigmoid())
+            if not model.trigger.disable_cusum:
+                ablated, _ = model.scored_forward(batch.public, zero_persistence=True)
+                differences.append((result.logits.float() - ablated.logits.float()).abs())
         totals = result.telemetry.totals
         writes += int(totals["writes"])
         eligible += int(totals["eligible"])
         peak = max(peak, int(result.telemetry.peaks["joint_route"]))
     hit, is_aba = torch.cat(hits), torch.cat(aba)
     operative, corroborated = torch.cat(binding), torch.cat(sustained)
+    diagnostics = dict(counts)
+    if observed_commits:
+        commit, matched = torch.cat(observed_commits), torch.cat(observed_matches)
+        diagnostics.update(
+            native_observe_direct_prob_max=torch.cat(direct_probs).max().item(),
+            native_bbb_three_way_match_count=int(matched[corroborated].sum()),
+            native_bab_three_way_match_count=int(matched[~corroborated].sum()),
+            native_bbb_commit_rate=te._accuracy((commit[:, -1] & ~commit[:, :-1].any(-1))[corroborated]),
+            native_bab_reject_rate=te._accuracy(~commit[~corroborated].any(-1)),
+        )
+    if differences:
+        diff = torch.cat(differences)
+        diagnostics.update(
+            native_persistence_ablation_logit_diff=diff.max().item(),
+            native_persistence_ablation_logit_diff_mean=diff.mean().item(),
+            native_bbb_shift_logit_diff=diff[corroborated, 6:8].max().item(),
+            native_bab_shift_logit_diff=diff[~corroborated, 6:8].max().item(),
+        )
     # _r2 emits ten valid requests. Slice 3 also contains the final two
     # controls, so restrict sustained accuracy to the two shift prompts.
     return dict(
@@ -203,7 +316,7 @@ def _r2_metrics(model: nn.Module, args: argparse.Namespace, length: int) -> dict
         three_step_acc=te._accuracy(hit[corroborated, 6:8]), spike_acc=te._accuracy(hit[~corroborated, 6:8]),
         aba_acc=te._accuracy(hit[is_aba, 4]), abc_acc=te._accuracy(hit[~is_aba, 4]),
         local_acc=te._accuracy(hit[:, 8]), collateral_acc=te._accuracy(hit[:, 9]),
-        trigger_write_rate=writes / max(1, eligible), j_rt=peak,
+        trigger_write_rate=writes / max(1, eligible), j_rt=peak, **diagnostics,
     )
 
 
@@ -217,6 +330,10 @@ def run(args: argparse.Namespace) -> dict:
     build = Condition7Noise1000 if synthetic else build_r2_model
     model = build(args.arm, cfg).to(device)
     train = _train(model, args, device)
+    rule = _fit_abs_coord(args, cfg.state_dim) if synthetic else None
+    if rule is not None:
+        axis, threshold, below = rule
+        train["abs_coord_baseline"] = dict(axis=axis, threshold=threshold, comparison="<=" if below else ">")
     model.eval()
     shared = dict(param_count=sum(p.numel() for p in model.parameters()), train_sec=train["train_sec"])
     results = {}
@@ -228,7 +345,7 @@ def run(args: argparse.Namespace) -> dict:
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             begin = te._clock(device)
-            cell = _stream_metrics(model, args, key) if synthetic else _r2_metrics(model, args, key)
+            cell = _stream_metrics(model, args, key, rule) if synthetic else _r2_metrics(model, args, key)
             peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0
             run_peak = max(run_peak, peak)
             cell.update(shared, peak_vram_bytes=peak, eval_sec=te._clock(device) - begin)
