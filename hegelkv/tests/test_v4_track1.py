@@ -101,7 +101,7 @@ def test_paired_controls_and_rng(device):
     vanilla = train_eval.build_arm("m4_vanilla", cfg)
     expected_rng = torch.get_rng_state()
     vanilla.address.weight.copy_(vanilla.context.weight)
-    for arm in ("t1_rc5_oinner", "t1_full_asym_portal", "t1_sham"):
+    for arm in ("t1_rc5_oinner", "t1_full_asym_portal", "t1_sham", "t1_sham_wkeep"):
         torch.manual_seed(23)
         paired = build_track1_model(arm, cfg, geometry="poincare")
         assert isinstance(paired.geometry, PoincareHierarchy)
@@ -203,6 +203,32 @@ def test_pure_portals_zero_ovr_and_sham_diff(device):
     assert not tree.propose(bank, edges, frontier, q).edge_params["is_edge"].any()
     tree.reset_quotient_stats()
     assert tree.quotient_active_rate() == 0
+
+
+def test_sham_wkeep_matches_pure_slot_weights_and_sham_donors(device):
+    cfg = _config()
+    # Slightly different members of each triangle give the two slots unequal weights.
+    pages = torch.eye(cfg.state_dim, device=device)[:4].repeat_interleave(3, 0)
+    pages[:, 4] = torch.linspace(0., .5, len(pages), device=device)
+    complete = torch.ones(1, len(pages), dtype=torch.bool, device=device)
+    tree = build_track1_model("t1_full_asym_portal", cfg).topology.to(device)
+    _, pure, _ = tree.index(pages[None], complete)
+
+    def sham_edges(arm):
+        control = build_track1_model(arm, cfg).topology.to(device)
+        control.load_state_dict(tree.state_dict())
+        return control.index(pages[None], complete)[1]
+
+    sham = sham_edges("t1_sham")
+    kept = sham_edges("t1_sham_wkeep")
+    assert torch.equal(kept.live, pure.live)
+    assert torch.equal(kept.endpoints, sham.endpoints)
+    assert not torch.equal(kept.endpoints[..., 0], pure.endpoints[..., 0])
+    weights = pure.params["peer_weight"]
+    assert (pure.live.all(-1) & (weights[..., 0] != weights[..., 1])).any()
+    assert not torch.equal(sham.params["peer_weight"], weights)
+    assert torch.equal(kept.params["peer_weight"], weights)
+    assert kept.params["peer_weight"].requires_grad
 
 
 def test_physical_hop_changes_purchase_and_trains_partition(device):
@@ -310,13 +336,66 @@ def test_o_inner_grad_flow_and_eval_zero_dropout(device):
         assert stopped.telemetry.totals["token_reads"] == cfg.local_window * calm.sum()
 
 
+def test_warm_portal_schedule_and_eval_only_opt_in(capsys):
+    arm = "t1_full_asym_portal_warm"
+    args = ["--regime", "r6_v4", "--synthetic", "--arm", arm]
+    assert build_track1_model(arm, _config()).portal_warmup_steps == 1
+    assert run_track1._parse_args(args).portal_warmup_steps == 1
+    assert run_track1._parse_args(args + ["--phases", "2:512,3:1024"]).portal_warmup_steps == 2
+    assert run_track1._parse_args(args + ["--portal-warmup-steps", "0"]).portal_warmup_steps == 0
+    for override in (["--steps", "1"], ["--portal-warmup-steps", "2"], ["--portal-warmup-steps", "3"]):
+        with pytest.raises(SystemExit) as error:
+            run_track1._parse_args(args + override)
+        assert error.value.code == 2 and "--allow-eval-only-portal" in capsys.readouterr().err
+        allowed = run_track1._parse_args(args + override + ["--allow-eval-only-portal"])
+        assert allowed.portal_warmup_steps >= allowed.steps
+
+
+def test_amp_skip_does_not_advance_portal_warmup(capsys):
+    torch.manual_seed(23)
+    args = run_track1._parse_args(["--regime", "r1_early_stop", "--arm", "t1_full_asym_portal_warm",
+                                   "--phases", "1:512,1:512", "--batch-pairs", "1"])
+    args.native, args.variant, args.weight_decay = "r1", "early_stop", .01
+    model = build_track1_model(args.arm, _config(), portal_warmup_steps=args.portal_warmup_steps)
+    portal_off = []
+
+    def overflow_once(grad):
+        portal_off.append(model.topology.partitioner.quotient_off)
+        return torch.full_like(grad, torch.inf) if len(portal_off) == 1 else grad
+
+    with model.topology.split_bias.register_hook(overflow_once):
+        stats = run_track1._train(model, None, args, torch.device("cpu"), "fp16")
+    assert portal_off == [True, True, False]
+    assert stats["optimizer_steps"] == 2 and stats["skipped_amp_steps"] == 1
+    assert "skipped_amp_steps=1" in capsys.readouterr().out
+    assert math.isfinite(stats["grad_norm"])
+
+
+def test_r6_rejects_ood_before_training(capsys):
+    with pytest.raises(SystemExit) as error:
+        run_track1._parse_args(["--regime", "r6_v4", "--synthetic", "--arm", "t1_full_asym_portal",
+                                "--eval-split", "ood"])
+    assert error.value.code == 2 and "does not support --eval-split ood" in capsys.readouterr().err
+
+
+def test_r3_without_physical_replay_has_null_flips():
+    args = run_track1._parse_args(["--regime", "r3_compact", "--arm", "t1_rc5_only", "--device", "cpu",
+                                   "--steps", "0", "--eval-lens", "512", "--eval-pairs", "1",
+                                   "--width", "16", "--state-dim", "16"])
+    cell = run_track1._run(args)["eval_results"]["512"]["r3"]
+    assert cell["df_flips"] is None
+    for field in ("pred_flips", "no_hop_flips", "df_flips", "all_off_flips"):
+        assert cell["physical_edge_drop"][field] is None
+
+
 @pytest.mark.parametrize("regime", ["r1_early_stop", "r3_compact", "r6_v4"])
 def test_r1_es_and_r3_and_r6_synthetic_smoke(device, tmp_path, regime):
     path = tmp_path / "result.json"
     arm = "t1_full_asym_portal"
     builder = r6.build_arm
+    lengths = ["512", "1024"] if regime == "r6_v4" else ["512"]
     args = ["--arm", arm, "--regime", regime, "--device", device, "--amp", "none",
-            "--phases", "1:512", "--eval-lens", "512", "--batch-pairs", "1", "--eval-pairs", "1",
+            "--phases", "1:512", "--eval-lens", *lengths, "--batch-pairs", "1", "--eval-pairs", "1",
             "--width", "16", "--state-dim", "16", "--seed", "7", "--save-every", "0",
             "--ckpt-dir", str(tmp_path), "--output-json", str(path)]
     if regime == "r6_v4":
@@ -328,6 +407,7 @@ def test_r1_es_and_r3_and_r6_synthetic_smoke(device, tmp_path, regime):
     assert (report["track"], report["regime"], report["arm"], report["seed"]) == ("track1", regime, arm, 7)
     assert report["fix_rc5"] and report["use_o_inner"] and report["portal_mode"] == "pure"
     assert "commit_sha" in report and report["steps"] == 1
+    assert report["optimizer_steps"] == 1 and report["skipped_amp_steps"] == 0
     assert math.isfinite(report["last_loss"]) and 0 < report["grad_norm"] < math.inf
     cell = report["eval_results"]["512"]
     if regime == "r1_early_stop":
@@ -344,7 +424,11 @@ def test_r1_es_and_r3_and_r6_synthetic_smoke(device, tmp_path, regime):
     else:
         assert report["frozen_frontend"] == "kvbind_hier"
         assert {"paired_route_acc", "paired_switch_rate", "unrelated_ctrl_acc", "route_exact_acc"} <= cell.keys()
-        assert math.isfinite(report["aux_ce"])
+        assert report["effective_use_o_inner"] is False and report["effective_outer_dropout_p"] == 0.
+        assert report["mode_scope"] == "route_only"
+        assert math.isfinite(report["train_diagnostics"]["last_aux_ce"])
+        for record in (report, *report["eval_results"].values()):
+            assert "last_aux_ce" not in record and "aux_ce" not in record
     assert cell["ovr"] == 0. and 0 <= cell["quotient_active_rate"] <= 1
     assert cell["j_rt"] > 0 and cell["hop_rate"] >= 0
 
@@ -352,8 +436,16 @@ def test_r1_es_and_r3_and_r6_synthetic_smoke(device, tmp_path, regime):
 def test_protected_files_zero_diff():
     if shutil.which("git") is None or not (ROOT / ".git").exists():
         pytest.skip("Git checkout unavailable")
+    if subprocess.run(["git", "cat-file", "-e", "744ff24^{commit}"], cwd=ROOT,
+                      stderr=subprocess.DEVNULL).returncode:
+        pytest.skip("Git baseline 744ff24 unavailable")
     allowed = ("v4/track1_asym_portal.py", "v4/run_track1.py", "tests/test_v4_track1.py")
     paths = [".", *(f":(exclude)hegelkv/{path}" for path in allowed)]
+    # The branch also contains the two v4 bootstrap files from e8afb37.
+    bootstrap = [":(exclude)hegelkv/v4/__init__.py",
+                 ":(exclude)workflow/03_meis_v4/00_master_ranked_program.md"]
+    subprocess.run(["git", "diff", "--exit-code", "744ff24..HEAD", "--", *paths, *bootstrap],
+                   cwd=ROOT, check=True)
     for flags in ([], ["--cached"]):
         subprocess.run(["git", "diff", "--exit-code", *flags, "HEAD", "--", *paths],
                        cwd=ROOT, check=True)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from copy import copy
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Literal
@@ -17,10 +18,10 @@ from hegelkv.modules.m4_vanilla import PoincareHierarchy
 from hegelkv.quotient.equivalence import EquivalencePartitioner
 from hegelkv.quotient.m4_quotient import QuotientDirectory, _Rates
 
-PortalMode = Literal["off", "pure", "sham"]
+PortalMode = Literal["off", "pure", "sham", "sham_wkeep"]
 TRACK1_ARMS = (
     "t1_norc5_control", "t1_rc5_only", "t1_rc5_oinner", "t1_full_asym_portal",
-    "t1_full_asym_portal_warm", "t1_sham",
+    "t1_full_asym_portal_warm", "t1_sham", "t1_sham_wkeep",
 )
 
 
@@ -36,7 +37,7 @@ class AsymPortalTree(HegelWormholeTree):
         self, cfg: Config, *, fix_rc5: bool = True, portal_mode: PortalMode = "off",
         init_tau: float = 0.55, portal_warmup_steps: int = 0, allow_stop: bool = True,
     ) -> None:
-        if portal_mode not in ("off", "pure", "sham") or portal_warmup_steps < 0:
+        if portal_mode not in ("off", "pure", "sham", "sham_wkeep") or portal_warmup_steps < 0:
             raise ValueError("invalid portal mode or warmup")
         # Keep M2's initialization order and its edges-off revision hook.
         super().__init__(cfg, edges_off=True, allow_stop=allow_stop)
@@ -53,7 +54,7 @@ class AsymPortalTree(HegelWormholeTree):
             self.macro_summary_proj = nn.Linear(cfg.state_dim, cfg.state_dim)
             if portal_mode != "off":
                 self.partitioner = EquivalencePartitioner(cfg, init_tau=init_tau)
-                self.set_sham_quotient(portal_mode == "sham")
+                self.set_sham_quotient(portal_mode in ("sham", "sham_wkeep"))
                 self.set_training_step(0)
 
     def set_training_step(self, step: int) -> None:
@@ -129,7 +130,16 @@ class AsymPortalTree(HegelWormholeTree):
             rows = torch.arange(len(pages), device=pages.device)[:, None]
             levels = [(ids, None, None, bank.key[rows, ids.clamp_min(0)], None, None)
                       for ids in local.split(sizes, 1) if ids.size(1)]
-            peers, _, weights = part(bank, levels)
+            if self.portal_mode == "sham_wkeep" and part.sham_quotient:
+                # Legacy sham also reorders the rotated donors by similarity.
+                # Keep that exact order, but train the original pure slot weights.
+                with torch.no_grad():
+                    peers, _, _ = part(bank, levels)
+                pure = copy(part)  # Share parameters without changing the live sham flag.
+                pure.set_sham_quotient(False)
+                _, _, weights = pure(bank, levels)
+            else:
+                peers, _, weights = part(bank, levels)
             packed = peers[row, slot]
             donors = bank.ids.new_full((*bank.ids.shape, part.degree), -1)
             donors[row, node] = local[row[:, None], packed.clamp_min(0)].masked_fill(packed < 0, -1)
@@ -360,10 +370,13 @@ def build_track1_model(
     mode: PortalMode = "off"
     if arm_name == "t1_sham":
         mode = "sham"
+    elif arm_name == "t1_sham_wkeep":
+        mode = "sham_wkeep"
     elif arm_name.startswith("t1_full_asym_portal"):
         mode = "pure"
     if portal_warmup_steps is None:
-        portal_warmup_steps = 800 if arm_name == "t1_full_asym_portal_warm" else 0
+        # The runner supplies half the schedule. Standalone builds have only the minimum.
+        portal_warmup_steps = 1 if arm_name == "t1_full_asym_portal_warm" else 0
     inner = arm_name not in ("t1_rc5_only", "t1_norc5_control")
     dropout = 0.25 if outer_dropout_p is None else outer_dropout_p
     return SufficientEarlyStopExecutor(
