@@ -16,7 +16,7 @@ from ..quotient.m4_quotient import (
 from .track3b_moe_curvature import expmap0_smooth, poincare_distance_smooth
 
 TRACK4_ARMS = (
-    "t4_glued_baseline", "t4_contract_only", "t4_contract_sham",
+    "t4_glued_baseline", "t4_contract_off_matched", "t4_contract_only", "t4_contract_sham",
     "t4_contract_fiber", "t4_contract_fiber_portal",
 )
 
@@ -28,12 +28,14 @@ class _ContractedBank(_QuotientNodeBank):
     class_id: Tensor
 
 
-def _permute_classes(bank: _QuotientNodeBank) -> Tensor:
+def _permute_classes(
+    bank: _QuotientNodeBank, edges: EdgeBank | None,
+) -> tuple[_QuotientNodeBank, EdgeBank | None]:
     """Conjugate the mutual graph by a row-, level- and degree-local permutation.
 
     Cycle the largest member of each clique through the other cliques of the
     same size. A single clique in a stratum has no degree-preserving alternative.
-    Each recipient keeps its exact original differentiable weight slots.
+    Each link keeps its differentiable weight when either endpoint moves.
     """
     degree = bank.peer_valid.sum(-1)
     row, node = ((degree > 0) & (bank.ids > bank.peer_ids.amax(-1))).nonzero(as_tuple=True)
@@ -43,12 +45,22 @@ def _permute_classes(bank: _QuotientNodeBank) -> Tensor:
     row, node = row[order], node[order]
     first = torch.searchsorted(group, group)
     dest = torch.where(group == group.roll(-1), node.roll(-1), node[first])
-    permutation = torch.arange(width, device=row.device).expand_as(bank.ids).clone()
+    identity = torch.arange(width, device=row.device).expand_as(bank.ids)
+    permutation = identity.clone()
     permutation[row, node] = dest
-    rows = torch.arange(len(bank.ids), device=row.device)[:, None, None]
-    mapped = permutation[rows, bank.peer_ids.clamp_min(0)].masked_fill(~bank.peer_valid, -1)
-    mapped[row, dest] = mapped[row, node]
-    return mapped
+    # Gather each recipient's original row, then relabel its donors.
+    source = identity.clone()
+    source[row, dest] = node
+    rows = torch.arange(len(bank.ids), device=row.device)[:, None]
+    at = (rows, source)
+    valid = bank.peer_valid[at]
+    peers = permutation[rows[..., None], bank.peer_ids[at].clamp_min(0)].masked_fill(~valid, -1)
+    bank = replace(bank, peer_ids=peers, peer_valid=valid, peer_weight=bank.peer_weight[at])
+    if edges is not None:
+        recipients = bank.ids[..., None].expand_as(peers).masked_fill(~valid, -1)
+        edges = EdgeBank(torch.stack((peers, recipients), -1), edges.live[at], edges.version[at],
+                         {name: value[at] for name, value in edges.params.items()})
+    return bank, edges
 
 
 @dataclass
@@ -95,10 +107,7 @@ class QuotientContractedDirectory(QuotientDirectory):
     def index(self, redacted_pages: Tensor, complete: Tensor):
         bank, edges, aux = super().index(redacted_pages, complete)
         if self.sham_quotient and not self.partitioner.quotient_off:
-            peers = _permute_classes(bank)
-            bank = replace(bank, peer_ids=peers)
-            if edges is not None:
-                edges = replace(edges, endpoints=torch.stack((peers, edges.endpoints[..., 1]), -1))
+            bank, edges = _permute_classes(bank, edges)
         members = bank.peer_ids.masked_fill(~bank.peer_valid, bank.ids.size(1))
         class_id = torch.minimum(bank.ids, members.amin(-1))
         bank = _ContractedBank(**vars(bank), node_level=bank.node_level, class_id=class_id)
@@ -135,6 +144,25 @@ class QuotientContractedDirectory(QuotientDirectory):
         return replace(slate, edge_params=params)
 
 
+@torch.no_grad()
+def _group_argmax(
+    scores: Tensor, group: Tensor, valid: Tensor, node_id: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return each slot's index and its group's winning index within the row."""
+    masked = scores.masked_fill(~valid, -torch.inf)
+    maximum = torch.full_like(scores, -torch.inf).scatter_reduce_(1, group, masked, "amax")
+    tied = valid & (scores == maximum.gather(1, group))
+    if node_id is not None:
+        limit = torch.iinfo(node_id.dtype).max
+        best_id = torch.full_like(node_id, limit).scatter_reduce_(
+            1, group, node_id.masked_fill(~tied, limit), "amin")
+        tied &= node_id == best_id.gather(1, group)
+    width = scores.size(1)
+    col = torch.arange(width, device=scores.device).expand_as(group)
+    first = torch.full_like(group, width).scatter_reduce_(1, group, col.masked_fill(~tied, width), "amin")
+    return col, first.gather(1, group)
+
+
 def scatter_class_max(
     scores: Tensor, class_id: Tensor, node_id: Tensor, valid: Tensor,
     *, rates: _ContractionRates | None = None,
@@ -153,18 +181,9 @@ def scatter_class_max(
         labels, order = class_id.sort(1)
         boundary = F.pad(labels[:, 1:] != labels[:, :-1], (1, 0))
         group = torch.empty_like(order).scatter_(1, order, boundary.long().cumsum(1))
-        masked = scores.masked_fill(~valid, -torch.inf)
-        maximum = torch.full_like(scores, -torch.inf).scatter_reduce_(1, group, masked, "amax")
-        tied = valid & (scores == maximum.gather(1, group))
-        limit = torch.iinfo(node_id.dtype).max
-        best_id = torch.full_like(node_id, limit).scatter_reduce_(
-            1, group, node_id.masked_fill(~tied, limit), "amin")
-        tied &= node_id == best_id.gather(1, group)
+        col, winner = _group_argmax(scores, group, valid, node_id)
         width = scores.size(1)
-        col = torch.arange(width, device=scores.device).expand_as(group)
-        first = torch.full_like(group, width).scatter_reduce_(1, group, col.masked_fill(~tied, width), "amin")
-        winner = first.gather(1, group)
-        values = masked.gather(1, winner.clamp_max(width - 1)).masked_fill(~valid, -torch.inf)
+        values = scores.gather(1, winner.clamp_max(width - 1)).masked_fill(~valid, -torch.inf)
         keep = valid & (col == winner)
         if rates is not None:
             # The allocator supplies offers in ascending physical ID order.
@@ -267,12 +286,19 @@ class _ContractedViews(_Views):
         scores = scores[at].float()
         fits = ordered.valid & (ordered.resource_cost <= remaining[:, None]).all(-1)
         stop = ordered.kinds == Kind.STOP
-        maxima, winners = QuotientContractedGeometry.contract(scores, ordered, fits & ~stop, self.rates)
+        # Equal targets are adjacent in original path order. Only the best
+        # affordable path to each target can compete with a different member.
+        route = fits & ~stop
+        boundary = F.pad(ordered.ids[:, 1:] != ordered.ids[:, :-1], (1, 0))
+        col, best_path = _group_argmax(scores, boundary.long().cumsum(1), route)
+        physical = route & (col == best_path)
+        maxima, winners = QuotientContractedGeometry.contract(scores, ordered, physical, self.rates)
 
         # Counterfactual duplicate count in the uncontracted feasible top B.
         # STOP is a summary purchase, never a second member of a route class.
-        raw = scores.masked_fill(~fits, -torch.inf).argsort(dim=1, descending=True, stable=True)[:, :self.beam]
-        routes = (fits & ~stop).gather(1, raw)
+        reference = scores.masked_fill(~(physical | (fits & stop)), -torch.inf)
+        raw = reference.argsort(dim=1, descending=True, stable=True)[:, :self.beam]
+        routes = physical.gather(1, raw)
         self.rates.beam_slots = self.rates.beam_slots + routes.sum()
         self.rates.duplicates = self.rates.duplicates + (routes & ~winners.gather(1, raw)).sum()
         ordered = replace(ordered, valid=winners | (fits & stop))
@@ -307,6 +333,7 @@ def build_track4_arm(arm: str, cfg: Config, *, r_fiber: int = 8) -> HegelKVExecu
                 else QuotientContractedGeometry(cfg))
     topology = QuotientContractedDirectory(cfg, share_base=fiber, allow_stop=True)
     topology.set_sham_quotient(arm == "t4_contract_sham")
+    topology.set_quotient_off(arm == "t4_contract_off_matched")
     model = _ContractedExecutor(cfg, topology=topology, geometry=geometry)
     # Enable physical edges after construction to avoid the executor's
     # lateral-only reinitialization of the matched address and key matrices.

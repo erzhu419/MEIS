@@ -101,6 +101,70 @@ def test_cross_parent_beam_retains_winning_path_and_fills_second_slot(cfg):
     assert slate.valid.all()
 
 
+def test_same_target_paths_do_not_compete_or_fill_the_reference_beam(cfg):
+    model = build_track4_arm("t4_contract_fiber_portal", cfg)
+    slate = make_dummy_slate(cfg, 3, 5)
+    ids = torch.tensor([[981, 980, 981, 981, 981]]).expand(3, -1)
+    kinds = torch.tensor([[Kind.EDGE, Kind.CHILD, Kind.CHILD, Kind.STOP, Kind.LEAF]]).expand_as(ids)
+    # The last offer is unaffordable. STOP is a separate purchase even at the same ID.
+    slate.resource_cost[:, -1] = 11
+    slate = replace(slate, ids=ids, kinds=kinds, edge_params={"class_id": ids})
+    scores = torch.tensor([[-4.972, -6., -4.538, -7., 9.],
+                           [-4., -6., -4., -7., 9.],
+                           [-3., -6., -4., -2., 9.]])
+    idx, live, _, _ = model.views.allocate(
+        slate, scores, torch.zeros(3, dtype=torch.long), torch.ones(3, 3),
+        torch.arange(3), torch.full((3, 2), 10.))
+    # The better CHILD wins row one. An exact tie keeps the earlier EDGE.
+    assert live.all() and idx.tolist() == [[2, 1], [0, 1], [3, 0]]
+    assert slate.valid.all()
+    rates = model.topology.rates
+    assert rates.candidates == 6 and rates.beam_slots == 5
+    assert rates.contests == rates.switches == rates.removed == rates.duplicates == 0
+
+
+def _audit_replay(arm, regime, seed, length):
+    args = run_track4._parse_args([
+        "--arm", arm, "--regime", regime, "--device", "cpu", "--seed", str(seed),
+        "--eval-lens", str(length),
+    ])
+    torch.manual_seed(seed)
+    device = torch.device(args.device)
+    cfg = Config(width=64, state_dim=32, top_pages=4 if args.task == "r3" else 1)
+    model = build_track4_arm(arm, cfg)
+    run_track4._train(model, args, device)
+    batch = bench_suite.sample_batch(
+        args.task, variant=args.variant, batch_pairs=args.eval_pairs, seq_len=length,
+        cfg=cfg, seed=(seed << 32) + 1_000_000, split=args.eval_split, device=device,
+    )
+    model.topology.reset_quotient_stats()
+    return model.eval(), batch.public
+
+
+@pytest.mark.parametrize("seed,length,target,switches,contests", [
+    (5, 4096, 212, 52, 89),
+    (4, 16384, 981, 12, 50),
+])
+def test_r4_distinct_physical_contests(seed, length, target, switches, contests):
+    model, public = _audit_replay("t4_contract_fiber_portal", "r4", seed, length)
+    with torch.inference_mode():
+        result = model(public, return_trace=True)
+    # Both paths must remain visible to supervision, including the losing EDGE.
+    trace = result.route
+    same = trace.valid & (trace.ids == target)
+    edge = same & (trace.kind == Kind.EDGE)
+    child = same & (trace.kind == Kind.CHILD)
+    both = edge.any(-1) & child.any(-1)
+    assert both.any()
+    # A terminal purchase can end the query before the winning path descends.
+    assert (trace.scores[child & both[..., None]] > trace.scores[edge & both[..., None]]).all()
+    assert not (trace.chosen & edge & both[..., None]).any()
+    assert result.telemetry.peaks["joint_route"] == 23
+    rates = model.topology.rates
+    assert (rates.switches, rates.contests) == (switches, contests)
+    assert model.topology.quotient_override_stats()["argmax_switch_rate"] == switches / contests
+
+
 def _physical_scene(cfg, arm, beam=1):
     cfg = replace(cfg, degree=1, beam=beam)
     model = build_track4_arm(arm, cfg)
@@ -123,7 +187,11 @@ def _physical_scene(cfg, arm, beam=1):
 
 
 def test_two_parent_physical_purchases_with_contraction_on_and_off(cfg):
-    model, batch, query, _ = _physical_scene(replace(cfg, top_pages=2), "t4_contract_only", beam=2)
+    cfg = replace(cfg, top_pages=2)
+    with torch.random.fork_rng(devices=[]):
+        matched, _, _, _ = _physical_scene(cfg, "t4_contract_off_matched", beam=2)
+    model, batch, query, _ = _physical_scene(cfg, "t4_contract_only", beam=2)
+    assert type(matched.geometry) is type(model.geometry)
     peer = query + .25 * torch.eye(cfg.state_dim)[1]
     pages = torch.stack((peer, -query, query, -peer))[None]
     args = batch, query[None, None], pages
@@ -136,6 +204,9 @@ def test_two_parent_physical_purchases_with_contraction_on_and_off(cfg):
     model.topology.set_quotient_off(True)
     off = model.forward_preencoded(*args, return_trace=True).route
     assert sorted(off.ids[off.chosen & (off.kind == Kind.LEAF)].tolist()) == [0, 2]
+    control = matched.forward_preencoded(*args, return_trace=True).route
+    for key in ("ids", "kind", "valid", "scores", "chosen", "cost"):
+        assert torch.equal(getattr(control, key), getattr(off, key))
 
 
 def test_physical_argmax_children_leaf_and_losing_anchor_supervision(cfg):
@@ -181,24 +252,16 @@ def test_vanilla_vertical_order_and_off_on_indexed_bank(cfg, portal):
     assert torch.equal(live.ids, tree.propose(bank, edges, frontier, q).ids)
 
 
-@pytest.mark.parametrize("degree", [1, 2])
-def test_weight_preserving_mutual_sham_with_padding_and_edits(cfg, degree):
-    tree = QuotientContractedDirectory(replace(cfg, degree=degree), use_portal=True)
-    pages = torch.randn(3, 12, cfg.state_dim).repeat_interleave(degree + 1, dim=1)
-    complete = torch.ones(pages.shape[:2], dtype=torch.bool)
-    complete[1, 2::5] = False
-    complete[-1] = False
-    pure, _, _ = tree.index(pages, complete)
-    tree.set_sham_quotient(True)
-    sham, edges, _ = tree.index(pages, complete)
+def _assert_weighted_sham(pure, sham):
     assert not torch.equal(pure.peer_ids, sham.peer_ids)
     assert torch.equal(pure.peer_valid, sham.peer_valid)
-    assert torch.equal(pure.peer_weight, sham.peer_weight)
-    assert torch.equal(edges.params["peer_weight"], pure.peer_weight)
-    assert torch.equal(edges.endpoints[..., 0], sham.peer_ids)
-    assert torch.equal(sham.peer_ids, tree.index(pages, complete)[0].peer_ids)
-    assert sham.peer_valid.sum(-1).max() == degree
-    for row in range(len(pages)):
+    assert not torch.equal(pure.peer_weight, sham.peer_weight)
+    rows, u, slot = sham.peer_valid.nonzero(as_tuple=True)
+    v = sham.peer_ids[rows, u, slot]
+    reverse = sham.peer_ids[rows, v] == u[:, None]
+    assert (reverse.sum(-1) == 1).all()
+    assert torch.equal(sham.peer_weight[rows, u, slot], sham.peer_weight[rows, v][reverse])
+    for row in range(len(sham.ids)):
         for level in sham.node_level.unique():
             mask = (sham.node_level == level) & (sham.ids[row] >= 0)
 
@@ -206,12 +269,43 @@ def test_weight_preserving_mutual_sham_with_padding_and_edits(cfg, degree):
                 return sorted(bank.class_id[row, mask].unique(return_counts=True)[1].tolist())
 
             assert sizes(pure) == sizes(sham)
+            assert torch.equal(pure.peer_weight[row, mask].sort(dim=0).values,
+                               sham.peer_weight[row, mask].sort(dim=0).values)
             for node in mask.nonzero().flatten().tolist():
                 members = {node, *sham.peer_ids[row, node, sham.peer_valid[row, node]].tolist()}
                 assert len(members) <= 3 and sham.class_id[row, node] == min(members)
                 for peer in members:
                     assert mask[peer] and sham.class_id[row, peer] == min(members)
                     assert {peer, *sham.peer_ids[row, peer, sham.peer_valid[row, peer]].tolist()} == members
+
+
+def test_weighted_sham_r3_ood_512():
+    model, public = _audit_replay("t4_contract_sham", "r3_compact_ood", 1, 512)
+    with torch.inference_mode():
+        sham = model._prefill(public).archive.bank
+        model.topology.set_sham_quotient(False)
+        pure = model._prefill(public).archive.bank
+    assert sham.peer_valid.sum() == 720
+    _assert_weighted_sham(pure, sham)
+
+
+@pytest.mark.parametrize("degree", [1, 2])
+def test_weight_preserving_mutual_sham_with_padding_and_edits(cfg, degree):
+    tree = QuotientContractedDirectory(replace(cfg, degree=degree), use_portal=True)
+    pages = torch.randn(3, 12, cfg.state_dim).repeat_interleave(degree + 1, dim=1)
+    pages += .05 * torch.randn_like(pages)  # Distinct weights within and across cliques.
+    complete = torch.ones(pages.shape[:2], dtype=torch.bool)
+    complete[1, 2::5] = False
+    complete[-1] = False
+    pure, _, _ = tree.index(pages, complete)
+    tree.set_sham_quotient(True)
+    sham, edges, _ = tree.index(pages, complete)
+    _assert_weighted_sham(pure, sham)
+    assert torch.equal(edges.params["peer_weight"], sham.peer_weight)
+    assert torch.equal(edges.params["peer_valid"], sham.peer_valid)
+    assert torch.equal(edges.endpoints[..., 0], sham.peer_ids)
+    assert torch.equal(sham.peer_ids, tree.index(pages, complete)[0].peer_ids)
+    assert sham.peer_valid.sum(-1).max() == degree
     # Same dataclasses.replace operation as the executor's partial edit hook.
     subset = replace(sham, **{name: value[[1]] for name, value in vars(sham).items()})
     assert subset.node_level is sham.node_level
@@ -355,6 +449,9 @@ def test_two_optimizer_steps_and_separate_eval(arm, regime, monkeypatch):
     assert (metrics["fiber_gate_mean"] > 0) == ("fiber" in arm)
     if arm != "t4_glued_baseline":
         assert metrics["ovr"] == 0
+    if arm == "t4_contract_off_matched":
+        assert metrics["quotient_active_rate"] == metrics["class_contraction_rate"] == 0
+        assert metrics["duplicate_class_prevented_rate"] == metrics["argmax_switch_rate"] == 0
     for key in ("accuracy", "quotient_active_rate", "class_contraction_rate",
                 "duplicate_class_prevented_rate", "argmax_switch_rate", "ovr"):
         assert 0 <= metrics[key] <= 1
@@ -367,6 +464,8 @@ def test_two_optimizer_steps_and_separate_eval(arm, regime, monkeypatch):
 
 def test_protected_paths():
     root = Path(__file__).resolve().parents[2]
+    if not (root / ".git").exists():
+        pytest.skip("Protected-path comparisons require a Git checkout")
 
     def diff(revision, paths):
         return subprocess.check_output(
@@ -378,6 +477,8 @@ def test_protected_paths():
         "hegelkv/train_eval.py", "hegelkv/r6_qwen_adapter.py",
     ]
     assert diff("744ff24", frozen) == ""
-    # Wave 1 files were added after 744ff24. Compare them with the actual
-    # Track 4 branch point so that their addition cannot mask a subsequent edit.
-    assert diff("d308264", ["hegelkv/v4/*track[12356]*.py", "hegelkv/v4/__init__.py"]) == ""
+    # Only the Wave 1 files existed here at the Track 4 branch point.
+    wave1 = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "d308264", "--", "hegelkv/v4/"],
+        cwd=root, text=True).splitlines()
+    assert wave1 and diff("d308264", wave1) == ""
