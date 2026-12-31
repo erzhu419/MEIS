@@ -60,7 +60,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lambda-suff", type=float, default=.25)
     parser.add_argument("--outer-dropout-p", type=float)
     parser.add_argument("--stop-cost", type=float)
-    parser.add_argument("--portal-warmup-steps", type=int)
+    parser.add_argument("--portal-warmup-steps", type=int,
+                        help="updates with portals off (warm arm defaults to half the run, minimum one)")
+    parser.add_argument("--allow-eval-only-portal", action="store_true",
+                        help="allow portal warmup to cover the entire training schedule")
     parser.add_argument("--route-warmup-steps", type=int, default=150)
     parser.add_argument("--model-path", type=Path)
     parser.add_argument("--synthetic", action="store_true")
@@ -96,6 +99,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.steps, args.train_len = steps, args.phases[-1][1]
     if min(steps, args.route_warmup_steps, args.portal_warmup_steps or 0, args.save_every) < 0:
         parser.error("step counts must be nonnegative")
+    if args.arm == "t1_full_asym_portal_warm":
+        if args.portal_warmup_steps is None:
+            args.portal_warmup_steps = max(1, args.steps // 2)
+        if args.portal_warmup_steps >= args.steps and not args.allow_eval_only_portal:
+            parser.error("--portal-warmup-steps must be less than --steps unless "
+                         "--allow-eval-only-portal is set")
     if min(args.train_len, *args.eval_lens, args.batch_pairs, args.eval_pairs) < 1:
         parser.error("lengths and pair counts must be positive")
     if args.outer_dropout_p is not None and not 0 <= args.outer_dropout_p <= 1:
@@ -105,6 +114,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("loss weights and stop cost must be finite and nonnegative")
     if any(not math.isfinite(x) or x <= 0 for x in (args.lr, args.grad_clip)):
         parser.error("learning rate and gradient clip must be finite and positive")
+    if args.regime == "r6_v4" and args.eval_split == "ood":
+        parser.error("r6_v4 does not support --eval-split ood (choose dev or test)")
     if args.regime == "r6_v4" and not args.synthetic:
         if args.model_path is None or not args.model_path.is_dir():
             parser.error("R6 requires an existing local --model-path or --synthetic")
@@ -171,11 +182,16 @@ def _train(
     optimizer = torch.optim.AdamW(modules.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     # The default FP16 scale can overflow a compact R3 route gradient on step one.
     scaler = torch.amp.GradScaler(device.type, init_scale=1024., enabled=amp == "fp16")
+    scale = scaler.get_scale()
     start = te._clock(device)
     stats = {}
     last_loss = grad_norm = None
-    stages = ((length, phase) for count, length, phase in args.phases for _ in range(count))
-    for step, (length, phase) in enumerate(stages):
+    phases = iter(args.phases)
+    step = phase_end = skipped_amp_steps = 0
+    while step < args.steps:
+        if step == phase_end:
+            count, length, phase = next(phases)
+            phase_end += count
         model.set_training_step(step)
         optimizer.zero_grad(set_to_none=True)
         if frontend is None:
@@ -212,15 +228,27 @@ def _train(
         norm = nn.utils.clip_grad_norm_(modules.parameters(), args.grad_clip)
         scaler.step(optimizer)
         scaler.update()
-        done = step + 1
-        if done == 1 or done % 10 == 0 or done == args.steps:
+        # A scale decrease means GradScaler skipped AdamW. Retry this schedule
+        # position and data seed so warmups and checkpoints count real updates.
+        previous_scale, scale = scale, scaler.get_scale()
+        if scale < previous_scale:
+            skipped_amp_steps += 1
+            print(f"AMP skipped update {step + 1} skipped_amp_steps={skipped_amp_steps}", flush=True)
+            if scale == 0:
+                raise FloatingPointError("AMP loss scale underflow")
+            continue
+        step += 1
+        if step == 1 or step % 10 == 0 or step == args.steps:
             last_loss, grad_norm = loss.item(), norm.item()
-            print(f"SCHEDULEURM_PROGRESS step={done}/{args.steps} loss={last_loss:.7g}", flush=True)
-        if args.ckpt_dir and (done == args.steps or (args.save_every and done % args.save_every == 0)):
-            te.save_checkpoint(args.ckpt_dir / "ckpt_latest.pt", modules, optimizer, done,
+            print(f"SCHEDULEURM_PROGRESS step={step}/{args.steps} loss={last_loss:.7g}", flush=True)
+        if args.ckpt_dir and (step == args.steps or (args.save_every and step % args.save_every == 0)):
+            te.save_checkpoint(args.ckpt_dir / "ckpt_latest.pt", modules, optimizer, step,
                                te._clock(device) - start, scaler=scaler)
     model.topology.set_quotient_off(False)
-    return dict(train_sec=te._clock(device) - start, last_loss=last_loss, grad_norm=grad_norm, **stats)
+    if frontend is not None:
+        stats["train_diagnostics"] = {"last_aux_ce": stats.pop("aux_ce", None)}
+    return dict(train_sec=te._clock(device) - start, last_loss=last_loss, grad_norm=grad_norm,
+                optimizer_steps=step, skipped_amp_steps=skipped_amp_steps, **stats)
 
 
 @torch.inference_mode()
@@ -268,8 +296,10 @@ def _evaluate_native(
         for index, branch in enumerate("BEDF"):
             metrics[f"branch_{branch}"] = slices[str(index)]
         off = te._accuracy(torch.cat(replay.columns["hit"]))
+        flip_fields = ("pred_flips", "no_hop_flips", "df_flips", "all_off_flips")
+        drop = metrics.setdefault("physical_edge_drop", dict.fromkeys(flip_fields))
         metrics.update(quotient_off_accuracy=off, quotient_drop=metrics["accuracy"] - off,
-                       df_flips=metrics.get("physical_edge_drop", {}).get("df_flips", 0))
+                       df_flips=drop["df_flips"])
     return metrics
 
 
@@ -305,9 +335,8 @@ def _run(args: argparse.Namespace) -> dict:
         )
         with patch.object(r6, "build_arm", build), patch.object(r6, "_train", _train):
             report = r6._run(options)
-        # Match the adapter's last-step diagnostic across evaluation lengths.
-        report["last_aux_ce"] = report.setdefault("aux_ce", None)
-        report["aux_ce_scope"] = "last_training_step"
+        # forward_preencoded bypasses the inner readout and sufficiency loss.
+        report.update(effective_use_o_inner=False, effective_outer_dropout_p=0.0, mode_scope="route_only")
     else:
         cfg = Config(width=args.width, state_dim=args.state_dim, page=args.page, top_pages=1 if r1 else 4)
         model = build(args.arm, cfg, {}).to(device)
@@ -321,9 +350,7 @@ def _run(args: argparse.Namespace) -> dict:
                       interchange_pairs=0 if r1 else args.eval_pairs,
                       param_count=sum(p.numel() for p in model.parameters()))
     for cell in report["eval_results"].values():
-        if args.native == "r6":
-            cell["aux_ce"] = report["last_aux_ce"]
-        else:
+        if args.native != "r6":
             cell = cell[args.native]
         cell.update(j_rt=cell["joint_route_peak"], ovr=cell["quotient_override_rate"])
         if "quotient_drop" in cell:
@@ -332,6 +359,7 @@ def _run(args: argparse.Namespace) -> dict:
         track="track1", arm=args.arm, regime=args.regime, seed=args.seed, geometry=args.geometry,
         fix_rc5=model.topology.fix_rc5, portal_mode=model.topology.portal_mode,
         use_o_inner=model.use_o_inner, portal_warmup_steps=model.portal_warmup_steps,
+        allow_eval_only_portal=args.allow_eval_only_portal,
         outer_dropout_p=model.outer_dropout_p, stop_cost=args.stop_cost, commit_sha=te._commit_sha(),
         steps=args.steps, phases=args.phases, train_len=args.train_len, eval_lens=args.eval_lens,
         eval_split=args.eval_split, eval_pairs=args.eval_pairs, batch_pairs=args.batch_pairs,
