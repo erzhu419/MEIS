@@ -128,9 +128,8 @@ def _exact(actual, expected):
 
 
 def _assert_cross_seqlen_kv(actual, expected):
-    # Packed and full projections can use different cuBLAS reduction orders.
-    tolerance = 1e-6 if actual[0].is_cuda else 0
-    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+    # Packed and full projections can use different BLAS/cuBLAS reduction orders.
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("name", LAYOUT_NAMES)
