@@ -101,12 +101,12 @@ def _mean(vals: list[float]) -> float:
     return statistics.mean(vals) if vals else float("nan")
 
 
-def _t2a_record_metric(row: dict, suite: str) -> tuple[float, float, float, float, float, int, int, int]:
-    """Return (primary_acc, secondary_acc, recall, recomp_ms, decode_ms, n, pref_len, max_abs_pos)."""
+def _t2a_record_metric(row: dict, suite: str) -> tuple[float, float, float, float, float, float, int, int, int]:
+    """Return (primary_acc, secondary_acc, recall, rebuild_ms, route_ms, decode_ms, n, pref_len, max_abs_pos)."""
     recs = row.get("records", [])
     n = len(recs)
     if n == 0:
-        return (0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
     if suite == "r6_evicted":
         p_acc = _mean([1.0 if r["exact_4digit"] else 0.0 for r in recs])
         s_acc = _mean([1.0 if r.get("unrelated_exact") else 0.0 for r in recs])
@@ -121,11 +121,18 @@ def _t2a_record_metric(row: dict, suite: str) -> tuple[float, float, float, floa
         rec = _mean([r.get("gold_needle_page_recall", 0.0) for r in recs])
     else:
         raise ValueError(suite)
-    recomp_ms = _mean([r.get("recomp_ms", 0.0) for r in recs])
+    rebuild_ms = _mean([
+        r["reprefill_ms"] if r.get("reprefill_ms", 0.0) > 0 else r.get("recomp_ms", 0.0)
+        for r in recs
+    ])
+    route_ms = _mean([
+        r["shared_route_ms"] if r.get("shared_route_ms", 0.0) > 0 else r.get("reprefill_route_ms", 0.0)
+        for r in recs
+    ])
     dec_ms = _mean([r.get("decode_ms_per_tok", 0.0) for r in recs])
     pref_len = int(round(_mean([r.get("compact_prefix_len", r.get("prefix_len", 0)) for r in recs])))
     max_abs = max(int(r.get("max_abs_pos", 0)) for r in recs)
-    return (p_acc, s_acc, rec, recomp_ms, dec_ms, n, pref_len, max_abs)
+    return (p_acc, s_acc, rec, rebuild_ms, route_ms, dec_ms, n, pref_len, max_abs)
 
 
 def section_t2a_votecap(lines: list[str]) -> None:
@@ -141,14 +148,14 @@ def section_t2a_votecap(lines: list[str]) -> None:
         suite = cfg["suite"]
         cap = cfg.get("reprefill_page_cap")
         for r in d.get("recompress", []):
-            p_acc, s_acc, rec, recomp_ms, dec_ms, n, pref_len, max_abs = _t2a_record_metric(r, suite)
-            rows.append((suite, r["method"], cap, p_acc, s_acc, rec, recomp_ms, dec_ms, n, pref_len))
+            p_acc, s_acc, rec, rebuild_ms, route_ms, dec_ms, n, pref_len, max_abs = _t2a_record_metric(r, suite)
+            rows.append((suite, r["method"], cap, p_acc, s_acc, rec, rebuild_ms, route_ms, dec_ms, n, pref_len))
     rows.sort(key=lambda x: (x[0], x[1], x[2]))
-    lines.append("| Suite | Method | Cap | Primary Acc | Secondary Acc | Gold Recall | Refill ms | Decode ms/tok | n | Prefix Len |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for suite, meth, cap, pa, sa, rc, rm, dm, n, pl in rows:
+    lines.append("| Suite | Method | Cap | Primary Acc | Secondary Acc | Gold Recall | Refill ms | Route ms | Decode ms/tok | n | Prefix Len |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for suite, meth, cap, pa, sa, rc, rm, rtm, dm, n, pl in rows:
         lines.append(
-            f"| `{suite}` | `{meth}` | {cap} | {pa*100:.2f}% | {sa*100:.2f}% | {rc*100:.1f}% | {rm:.1f} | {dm:.2f} | {n} | {pl} |"
+            f"| `{suite}` | `{meth}` | {cap} | {pa*100:.2f}% | {sa*100:.2f}% | {rc*100:.1f}% | {rm:.1f} | {rtm:.1f} | {dm:.2f} | {n} | {pl} |"
         )
     lines.append("")
 
@@ -169,8 +176,8 @@ def section_t2a_fourcell(lines: list[str]) -> None:
         ("t2a_fourcell_1p5b_ku_cap16", "LongMemEval-KU 16K cap16 (1.5B)", "longmemeval_ku", "ans_substr / num"),
         ("t2a_fourcell_1p5b_nolima_cap16", "NoLiMa 16K cap16 (1.5B)", "nolima", "contains_ci / em_ci"),
     ]
-    lines.append("| Benchmark | Method | n | A (Phys) | B (RoPE-only) | C (Recontx+Phys) | D (Recontx+Comp) | C−A (pp) | D−C (pp) | B−A (pp) | D−A (pp) | Recall | Pref C/D | MaxPos A/C | MaxPos B/D | Refill ms (C/D) | Dec ms/tok (A/C/D) |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("| Benchmark | Method | n | A (Phys) | B (RoPE-only) | C (Recontx+Phys) | D (Recontx+Comp) | C−A (pp) | D−C (pp) | B−A (pp) | D−A (pp) | Recall | Pref C/D | MaxPos A/C | MaxPos B/D | B Recomp ms | Refill ms (C/D) | Route ms | Dec ms/tok (A/C/D) |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for folder, label, suite, _metric_desc in specs:
         d = _load(W2_DIR / folder / "result.json")
         by_meth: dict[str, dict[str, tuple]] = {}
@@ -183,11 +190,11 @@ def section_t2a_fourcell(lines: list[str]) -> None:
             c = dpol["recomp_reprefill_physical_pos"]
             dd = dpol["recomp_reprefill_selected"]
             lines.append(
-                f"| {label} | `{meth}` | {a[5]} "
+                f"| {label} | `{meth}` | {a[6]} "
                 f"| {a[0]*100:.2f}% | {b[0]*100:.2f}% | **{c[0]*100:.2f}%** | **{dd[0]*100:.2f}%** "
                 f"| {(c[0]-a[0])*100:+.2f} | {(dd[0]-c[0])*100:+.2f} | {(b[0]-a[0])*100:+.2f} | {(dd[0]-a[0])*100:+.2f} "
-                f"| {c[2]*100:.1f}% | {c[6]}/{dd[6]} | {a[7]}/{c[7]} | {b[7]}/{dd[7]} "
-                f"| {c[3]:.1f}/{dd[3]:.1f} | {a[4]:.1f}/{c[4]:.1f}/{dd[4]:.1f} |"
+                f"| {c[2]*100:.1f}% | {c[7]}/{dd[7]} | {a[8]}/{c[8]} | {b[8]}/{dd[8]} "
+                f"| {b[3]:.1f} | {c[3]:.1f}/{dd[3]:.1f} | {c[4]:.1f} | {a[5]:.1f}/{c[5]:.1f}/{dd[5]:.1f} |"
             )
     lines.append("")
     lines.append("### Secondary Metrics (Unrelated / Numeric / EM)")
