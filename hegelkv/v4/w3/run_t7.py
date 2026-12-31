@@ -33,6 +33,11 @@ CROSSED = ("A", "B_static", "C", "D", "X", "Y")
 SERVING = ("raw_archive", "warm_hybrid", "native_full_kv", "retrieved_text_contiguous_prefill",
            "sink_heavy_hitter_eviction", "b_static_packed")
 STATE_CONTROLS = ("native_state", "swapped_state", "stateless_control")
+SERVING_ROUTERS = ("semantic", "lexical", "idf_lexical", "hybrid_idf")
+ROUTER_ARMS = ("legacy_quest_hiertree", "R0_quest_hiertree", "legacy_snapkv", "R0_snapkv",
+               "R1_lexical", "R1_idf_lexical", "R1_hybrid_idf", "R1_semantic",
+               "R2_fixed_8", "R2_fixed_16", "R2_fixed_32", "R2_adaptive", "R2_shuffled")
+DEFAULT_ROUTER_ARMS = tuple(a for a in ROUTER_ARMS if a not in ("R1_idf_lexical", "R1_hybrid_idf"))
 LENGTHS = (16384, 32768, 65536, 131072, 262144)
 SUITES = ("r6_evicted", "r6_retained", "longmemeval_ku", "nolima")
 STAGES = ("3.1_crossed", "3.1_diag256", "3.2_replay", "3.2_router", "3.4_serving")
@@ -40,7 +45,14 @@ SELECTORS = ("quest_hiertree", "snapkv")
 
 
 def _serving_arms(args, suite):
-    return SERVING + (STATE_CONTROLS if args.stateful_evicted_control and suite == "r6_evicted" else ())
+    available = SERVING + (STATE_CONTROLS if args.stateful_evicted_control and suite == "r6_evicted" else ())
+    if args.serving_arms is None:
+        return available
+    requested = set(args.serving_arms)
+    arms = tuple(a for a in available if a in requested)
+    if not arms:
+        raise ValueError(f"no requested serving arms available for {suite}")
+    return arms
 
 
 def require_siblings(*names):
@@ -84,6 +96,11 @@ def parse_args(argv=None):
                    help="cross original and rebuilt remote/tail KV on R6 crossed and replay runs")
     p.add_argument("--stateful-evicted-control", action="store_true",
                    help="add paired causal binding controls to R6 evicted serving")
+    p.add_argument("--serving-router", choices=SERVING_ROUTERS, default="semantic")
+    p.add_argument("--serving-arms", nargs="+", choices=SERVING + STATE_CONTROLS, default=None,
+                   help="optional subset of serving arms")
+    p.add_argument("--router-arms", nargs="+", choices=ROUTER_ARMS, default=None,
+                   help="optional subset of 3.2_router arms")
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--repetitions", type=int, default=3)
     p.add_argument("--eviction-chunk-size", type=int, default=64,
@@ -95,6 +112,9 @@ def parse_args(argv=None):
     p.add_argument("--scout-checkpoint", type=Path, help="frozen scout state_dict from synthetic training")
     p.add_argument("--budget-dev-pairs", type=int, default=192, help="synthetic development pairs for R2")
     args = p.parse_args(argv)
+    if args.serving_arms is not None:
+        requested = set(args.serving_arms)
+        args.serving_arms = [a for a in SERVING + STATE_CONTROLS if a in requested]
     if args.seed is None:
         args.seed = 401 if args.stage in ("3.4_serving", "3.1_diag256") else 1
     defaults = {"3.4_serving": LENGTHS, "3.1_diag256": (4096,)}
@@ -270,7 +290,8 @@ class Job:
                 capture = args.stateful_evicted_control and suite == "r6_evicted"
                 audit["directive_state"] = "stateless_control" if suite == "r6_evicted" else "retained"
                 if capture:
-                    audit.update(directive_state="paired_controls", state_arms=STATE_CONTROLS,
+                    controls = tuple(a for a in _serving_arms(args, suite) if a in STATE_CONTROLS)
+                    audit.update(directive_state="paired_controls", state_arms=controls,
                                  state_timing="one-time capture before post-eviction serving trials")
                 return datasets.load_r6_items(tokenizer, length - 128 if length == 32768 else length,
                                               n_pairs=args.eval_pairs or 128, seed=args.seed,
@@ -506,9 +527,11 @@ def stage_replay(args):
     return job
 
 
-def _scout(job, scout):
-    """Load a frozen adapter or train once on the sibling's disjoint synthetic split."""
+def _scout(job, scout, *, train_adapter: bool = True):
+    """Build the scout and load or train its adapter only for semantic routing."""
     model = scout.SemanticPageScout(job.engine.model.model.embed_tokens)
+    if not train_adapter:
+        return model.eval().requires_grad_(False)
     path = job.args.scout_checkpoint
     if path:
         model.load_state_dict(torch.load(path, map_location=job.engine.device, weights_only=True))
@@ -516,6 +539,19 @@ def _scout(job, scout):
         scenes = scout.build_synthetic_scout_data(2688, seed=job.args.seed)["train"]
         scout.train_scout_adapter(model, scenes, steps=200, device=job.engine.device)
     return model.eval().requires_grad_(False)
+
+
+def _scout_route(scout, model, router, case, index, k):
+    """Dispatch the same single-stage selectors for routing and serving."""
+    if router == "semantic":
+        return model.route(case.question, index, case.eligible, top_k=k)
+    if router == "lexical":
+        return scout.route_lexical_only(case.question, index, case.eligible, top_k=k)
+    if router == "idf_lexical":
+        return scout.route_idf_lexical(case.question, index, case.eligible, top_k=k)
+    if router == "hybrid_idf":
+        return scout.route_hybrid_idf(case.question, index, case.eligible, model, top_k=k)
+    raise ValueError(f"unknown scout router {router!r}")
 
 
 def _coverage(budget, scan, index):
@@ -566,61 +602,104 @@ def _shuffled_budgets(budget, cases, ks, seed):
     return shuffled
 
 
-def _router_cohort(job, cases, geometry, replay, vote, scout, budget, model, controller):
+def _legacy_routes(job, case, vote, active):
     engine, args = job.engine, job.args
-    plans = []
-    for case in cases:
-        if len(case.ids) + len(case.question) > job.limit:
-            raise rt.UnsupportedPosition("legacy routing requires a native physical question")
-        state = engine.prefill_prefix(case.ids, case.excluded)
-        routes = {}
-        for method in SELECTORS:
+    if len(case.ids) + len(case.question) > job.limit:
+        raise rt.UnsupportedPosition("legacy routing requires a native physical question")
+    state = engine.prefill_prefix(case.ids, case.excluded)
+    routes = {}
+    for method in SELECTORS:
+        legacy, r0 = "legacy_" + method, "R0_" + method
+        if legacy in active:
             start = engine._time()
             old = _legacy(engine, state, case.question, method, args)
-            routes["legacy_" + method] = replace(old, route_ms=(engine._time() - start) * 1000)
+            routes[legacy] = replace(old, route_ms=(engine._time() - start) * 1000)
+        if r0 in active:
             start = engine._time()
             gpu = vote.route_question_gpu(engine, state, case.question, method=method,
                                           top_k=args.top_k, page_cap=args.page_cap)
-            routes["R0_" + method] = replace(gpu, route_ms=(engine._time() - start) * 1000)
+            routes[r0] = replace(gpu, route_ms=(engine._time() - start) * 1000)
+        if legacy in routes and r0 in routes:
+            old, gpu = routes[legacy], routes[r0]
             if (old.ranked_page_ids, old.valid_mask) != (gpu.ranked_page_ids, gpu.valid_mask):
                 raise ValueError(f"R0 route parity failure on {case.cohort_id}/{method}")
-        prefill_ms = state.prefill_ms
-        del state
+    return routes, state.prefill_ms
+
+
+def _router_selection(args):
+    active = set(DEFAULT_ROUTER_ARMS if args.router_arms is None else args.router_arms)
+    need_r2 = any(a.startswith("R2_") for a in active)
+    return active, need_r2
+
+
+def _router_cohort(job, cases, geometry, replay, vote, scout, budget, model, controller):
+    engine, args = job.engine, job.args
+    active, need_r2 = _router_selection(args)
+    need_legacy = any(a.startswith(("legacy_", "R0_")) for a in active)
+    need_index = need_r2 or any(a.startswith("R1_") for a in active)
+    k = min(args.top_k, args.page_cap)
+    plans, chosen_ks, shuffle_orders = [], [], []
+    for case in cases:
+        routes, prefill_ms = _legacy_routes(job, case, vote, active) if need_legacy else ({}, 0.)
+        if not need_index:
+            plans.append((routes, prefill_ms, 0.))
+            continue
         archive = case.archive()
         start = engine._time()
         index = archive.build_index(model)
         index_ms = (engine._time() - start) * 1000
-        k = min(args.top_k, args.page_cap)
-        start = engine._time()
-        lexical = scout.route_lexical_only(case.question, index, case.eligible, top_k=k)
-        routes["R1_lexical"] = replace(lexical, route_ms=(engine._time() - start) * 1000)
-        start = engine._time()
-        scan = model.scan(case.question, index, case.eligible)
-        semantic = scan.route(k)
-        routes["R1_semantic"] = replace(semantic, route_ms=(engine._time() - start) * 1000)
-        orders, features = _coverage(budget, scan, index)
-        chosen = controller.choose_budget(features)
-        elapsed = (engine._time() - start) * 1000
-        orders = {k: replace(v, route_ms=elapsed) for k, v in orders.items()}
-        routes.update({f"R2_fixed_{k}": v for k, v in orders.items()})
-        routes["R2_adaptive"] = orders[chosen]
-        plans.append((routes, orders, chosen, prefill_ms, index_ms))
-    ks = [plan[2] for plan in plans]
-    shuffled = _shuffled_budgets(budget, cases, ks, args.seed)
-    for case, (routes, orders, chosen, prefill_ms, index_ms), k in zip(cases, plans, shuffled, strict=True):
-        routes["R2_shuffled"] = orders[k]
-        for arm, route in routes.items():
-            _read(job, case, geometry, replay, route, [(arm, "C", 0)],
-                  selector=arm, ingest_ms=prefill_ms if arm.startswith(("legacy", "R0")) else index_ms,
-                  route_parity=True if arm.startswith("R0") else None)
+        for router in ("lexical", "idf_lexical", "hybrid_idf"):
+            arm = "R1_" + router
+            if arm in active:
+                start = engine._time()
+                route = _scout_route(scout, model, router, case, index, k)
+                routes[arm] = replace(route, route_ms=(engine._time() - start) * 1000)
+        # Share one semantic scan and charge its time to each dependent route.
+        if "R1_semantic" in active or need_r2:
+            start = engine._time()
+            scan = model.scan(case.question, index, case.eligible)
+            if "R1_semantic" in active:
+                semantic = scan.route(k)
+                routes["R1_semantic"] = replace(semantic, route_ms=(engine._time() - start) * 1000)
+        if need_r2:
+            orders, features = _coverage(budget, scan, index)
+            if "R2_adaptive" in active or "R2_shuffled" in active:
+                chosen = controller.choose_budget(features)
+            elapsed = (engine._time() - start) * 1000
+            orders = {size: replace(v, route_ms=elapsed) for size, v in orders.items()}
+            for size, route in orders.items():
+                arm = f"R2_fixed_{size}"
+                if arm in active:
+                    routes[arm] = route
+            if "R2_adaptive" in active:
+                routes["R2_adaptive"] = orders[chosen]
+            if "R2_shuffled" in active:
+                chosen_ks.append(chosen)
+                shuffle_orders.append(orders)
+        plans.append((routes, prefill_ms, index_ms))
+
+    if "R2_shuffled" in active:
+        shuffled = _shuffled_budgets(budget, cases, chosen_ks, args.seed)
+        for (routes, _, _), orders, size in zip(plans, shuffle_orders, shuffled, strict=True):
+            routes["R2_shuffled"] = orders[size]
+    for case, (routes, prefill_ms, index_ms) in zip(cases, plans, strict=True):
+        for arm in ROUTER_ARMS:
+            if arm not in active:
+                continue
+            paired = arm.startswith("R0_") and "legacy_" + arm.removeprefix("R0_") in active
+            _read(job, case, geometry, replay, routes[arm], [(arm, "C", 0)],
+                  selector=arm, ingest_ms=prefill_ms if arm.startswith(("legacy_", "R0_")) else index_ms,
+                  route_parity=True if paired else None)
 
 
 def stage_router(args):
     geometry, replay, vote, scout, budget = require_siblings("layout", "replay", "vote", "scout", "budget")
     job = Job(args)
-    model = _scout(job, scout)
+    active, need_r2 = _router_selection(args)
+    need_semantic = need_r2 or "R1_semantic" in active or "R1_hybrid_idf" in active
+    model = _scout(job, scout, train_adapter=need_semantic)
     with torch.inference_mode():
-        controller = _calibrate(job, model, budget)
+        controller = _calibrate(job, model, budget) if need_r2 else None
         for cases in job.cohorts():
             _router_cohort(job, cases, geometry, replay, vote, scout, budget, model, controller)
     return job
@@ -774,6 +853,8 @@ def _serve_evicted_pairs(job, cases, model, scout_oom):
 
 def _serving_factory(job, case, model, arm, authorized_state=None):
     """Charge each baseline for exactly the state it needs, starting on host."""
+    from hegelkv.v4.w3 import scout
+
     args, engine = job.args, job.engine
     n_online = len(case.question) + 32
     k = min(args.top_k, args.page_cap)
@@ -803,7 +884,7 @@ def _serving_factory(job, case, model, arm, authorized_state=None):
                 if arm in STATE_CONTROLS:
                     route = _binding_route(engine.tokenizer, archive, case.question, case.eligible)
                 else:
-                    route = model.route(case.question, index, case.eligible, top_k=k)
+                    route = _scout_route(scout, model, args.serving_router, case, index, k)
                 route = replace(route, route_ms=(engine._time() - start) * 1000)
                 pages = route.chronological_pages()
                 if not set(pages).issubset(case.eligible):
@@ -822,7 +903,8 @@ def _serving_factory(job, case, model, arm, authorized_state=None):
             counts = archive.byte_counts()
             counts.update(packed_kv_bytes=rt.tensor_bytes(reader.kv), h2d_bytes=0)
             if index is not None:
-                counts["scout_bytes"] = rt.tensor_bytes(list(model.parameters()))
+                counts["scout_bytes"] = (0 if args.serving_router in ("lexical", "idf_lexical")
+                                         else rt.tensor_bytes(list(model.parameters())))
             if arm == "b_static_packed":
                 counts["donor_kv_bytes"] = rt.tensor_bytes(prepared.kv)
             stats = warm.stats() if warm else {}
@@ -920,7 +1002,8 @@ def stage_serving(args):
         return SimpleNamespace(rows=rows, audit=[], limit=None)
     scout_oom = None
     try:
-        model = _scout(job, scout)
+        need_adapter = args.serving_router in ("semantic", "hybrid_idf")
+        model = _scout(job, scout, train_adapter=need_adapter)
     except (RuntimeError, MemoryError) as exc:
         if rt.failure_status(exc) != "OOM":
             raise

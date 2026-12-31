@@ -46,6 +46,22 @@ class ScoutIndex:
         counts.index_add_(0, self.posting_pages, present[self.posting_tokens].int())
         return counts.float() / present.sum().clamp_min(1)
 
+    def idf_lexical_scores(self, question_ids: _Ids) -> Tensor:
+        """Fraction of distinct query IDF weight present on each page."""
+        device = self.page_vectors.device
+        ids = torch.as_tensor(question_ids, device=device, dtype=torch.long).flatten()
+        present = torch.zeros(self.vocab_size, device=device, dtype=torch.bool)
+        present.scatter_(0, ids, True)
+
+        # Each posting already represents a unique (token, page) pair.
+        tokens = self.posting_tokens.long()
+        df = torch.bincount(tokens, minlength=self.vocab_size)
+        n_pages = max(len(self.page_vectors), 1)
+        idf = torch.log((n_pages + 1.0) / (df.float() + 1.0)) + 1.0
+        scores = idf.new_zeros(len(self.page_vectors))
+        scores.index_add_(0, self.posting_pages, idf[tokens] * present[tokens])
+        return (scores / idf[present].sum().clamp_min(1e-6)).clamp_max_(1.0)
+
 
 def _shortlist(scores: Tensor, neighbor_radius: int) -> Tensor:
     """Rank eligible pages, inserting neighbors in distance order before capping."""
@@ -189,6 +205,35 @@ def route_lexical_only(question_ids: _Ids, index: ScoutIndex, eligible_pages: _I
     scores = index.lexical_scores(question_ids)
     scores.masked_fill_(~eligible_page_mask(eligible_pages, len(scores), scores.device), -torch.inf)
     return _route(_shortlist(scores, neighbor_radius), scores, top_k, "unigram", index.posting_bytes)
+
+
+def route_idf_lexical(question_ids: _Ids, index: ScoutIndex, eligible_pages: _Ids,
+                      *, top_k: int = 16, neighbor_radius: int = 0) -> Route:
+    """Rank by IDF-weighted unigram overlap using only the existing postings."""
+    scores = index.idf_lexical_scores(question_ids)
+    scores.masked_fill_(~eligible_page_mask(eligible_pages, len(scores), scores.device), -torch.inf)
+    return _route(_shortlist(scores, neighbor_radius), scores, top_k, "idf_unigram",
+                  index.posting_bytes)
+
+
+def route_hybrid_idf(question_ids: _Ids, index: ScoutIndex, eligible_pages: _Ids,
+                     model: SemanticPageScout, *, top_k: int = 16, neighbor_radius: int = 0,
+                     semantic_weight: float = 0.2) -> Route:
+    """Add the range-normalized semantic channel to IDF-weighted overlap."""
+    scan = model.scan(question_ids, index, eligible_pages, neighbor_radius=0)
+    idf_scores = index.idf_lexical_scores(question_ids)
+    sem = scan.weights @ scan.matches
+    eligible = eligible_page_mask(eligible_pages, len(sem), sem.device) & sem.isfinite()
+    sem_norm = torch.zeros_like(sem)
+    if eligible.any():
+        lo, hi = torch.aminmax(sem[eligible])
+        span = hi - lo
+        if span > 1e-6:
+            sem_norm = ((sem - lo) / span).clamp(0.0, 1.0)
+    scores = idf_scores + semantic_weight * sem_norm
+    scores.masked_fill_(~eligible, -torch.inf)
+    return _route(_shortlist(scores, neighbor_radius), scores, top_k, "hybrid_idf",
+                  index.index_bytes + index.posting_bytes)
 
 
 def route_random_foil(index: ScoutIndex, eligible_pages: _Ids, *, top_k: int = 16,

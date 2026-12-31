@@ -1,6 +1,7 @@
 """CPU parity, resource accounting, and falsification checks for Wave 3 routing."""
 from collections import Counter
 from itertools import combinations
+from math import log
 from statistics import mean
 from unittest.mock import patch
 
@@ -15,7 +16,8 @@ from hegelkv.v4.w3.budget import (
 from hegelkv.v4.w3.contracts import BudgetController, SemanticScout
 from hegelkv.v4.w3.scout import (
     SYNTHETIC_VOCAB_SIZE, SemanticPageScout, build_synthetic_scout_data,
-    route_lexical_only, route_random_foil, train_scout_adapter,
+    route_hybrid_idf, route_idf_lexical, route_lexical_only, route_random_foil,
+    train_scout_adapter,
 )
 from hegelkv.v4.w3.vote import (
     forward_question_hidden_no_lm_head, gpu_vote_pages, route_question_gpu,
@@ -175,6 +177,46 @@ def test_baselines_and_neighbor_pages_spend_real_slots():
     assert foil == route_random_foil(index, eligible, top_k=8)
     assert foil != route_random_foil(index, eligible, top_k=8, seed=402)
     assert foil.charged_physical_reads == 8 and 4 not in foil.chronological_pages()
+
+
+def test_idf_lexical_binary_postings_and_eligibility():
+    index = _scout().build_index([1] * 4 + [1, 1, 2, 2] + [1] * 4, page_size=4)
+    question = torch.tensor([1, 1, 2])
+    scores = index.idf_lexical_scores(question)
+    # Token 1 occurs on all three pages, token 2 on just one.
+    common = 1 / (2 + log(4 / 2))
+    torch.testing.assert_close(scores, torch.tensor([common, 1., common]))
+    assert ((0 <= scores) & (scores <= 1)).all()
+    assert scores[0] < index.lexical_scores(question)[0] < scores[1]
+    torch.testing.assert_close(index.idf_lexical_scores([]), torch.zeros(3))
+    assert route_idf_lexical(question, index, range(3), top_k=1).chronological_pages() == (1,)
+
+    route = route_idf_lexical(question, index, [0, 2], neighbor_radius=1)
+    assert route.chronological_pages() == (0, 2)
+    assert route.selector_name == "idf_unigram"
+    assert route.index_bytes == index.posting_bytes
+
+
+def test_hybrid_idf_normalizes_raw_semantics_over_eligible_pages():
+    # Pages 0 and 1 have identical embeddings but only page 0 matches the query token.
+    scout = SemanticPageScout(torch.tensor([[1., 0.], [1., 0.], [0., 1.], [-1., 0.]]))
+    with torch.no_grad():
+        scout.adapter.weight.copy_(torch.eye(64, 2))
+    index = scout.build_index(torch.arange(4).repeat_interleave(4), page_size=4)
+    route = route_hybrid_idf([0], index, [0, 1, 2], scout)
+    assert route.chronological_pages() == (0, 1, 2)
+    assert route.scores[:3] == pytest.approx((1.2, 0.2, 0.))
+    assert torch.isfinite(torch.tensor(route.scores)).all()
+    assert route.selector_name == "hybrid_idf"
+    assert route.index_bytes == index.index_bytes + index.posting_bytes
+
+    shifted = route_hybrid_idf([0], index, [2, 3], scout, semantic_weight=0.4)
+    assert shifted.chronological_pages() == (2, 3)
+    assert shifted.scores[:2] == pytest.approx((0.4, 0.))
+    constant = route_hybrid_idf([0], index, [0, 1], scout)
+    assert constant.chronological_pages() == (0, 1)
+    assert constant.scores[:2] == pytest.approx((1., 0.))
+    assert not route_hybrid_idf([0], index, [], scout).chronological_pages()
 
 
 def test_disjoint_synthetic_partitions_training_and_held_out_retrieval():

@@ -317,6 +317,32 @@ def _cpu_args(stage, *flags):
                               "--eval-pairs", "1", "--warmup", "0", "--repetitions", "1", *flags])
 
 
+def test_cli_router_defaults_and_arm_selection():
+    args = _cpu_args("3.4_serving")
+    assert (args.serving_router, args.serving_arms, args.router_arms) == ("semantic", None, None)
+    assert run_t7._serving_arms(args, "r6_evicted") == run_t7.SERVING
+    args = _cpu_args("3.4_serving", "--serving-router", "idf_lexical", "--stateful-evicted-control",
+                     "--serving-arms", "native_state", "warm_hybrid", "raw_archive", "warm_hybrid")
+    assert args.serving_router == "idf_lexical"
+    assert args.serving_arms == ["raw_archive", "warm_hybrid", "native_state"]
+    assert run_t7._serving_arms(args, "r6_evicted") == ("raw_archive", "warm_hybrid", "native_state")
+    assert run_t7._serving_arms(args, "r6_retained") == ("raw_archive", "warm_hybrid")
+    args = _cpu_args("3.4_serving", "--serving-arms", "native_state")
+    with pytest.raises(ValueError):
+        run_t7._serving_arms(args, "r6_evicted")
+    args = _cpu_args("3.2_router", "--router-arms", "R1_idf_lexical", "R2_fixed_8")
+    assert tuple(args.router_arms) == ("R1_idf_lexical", "R2_fixed_8")
+
+
+@pytest.mark.parametrize("stage,flag", [
+    ("3.4_serving", "--serving-router"), ("3.4_serving", "--serving-arms"), ("3.2_router", "--router-arms"),
+])
+def test_cli_rejects_unknown_router_or_arm(stage, flag):
+    with pytest.raises(SystemExit) as exc:
+        _cpu_args(stage, flag, "unknown")
+    assert exc.value.code == 2
+
+
 def test_streaming_eviction_does_not_credit_three_non_answer_tokens(monkeypatch):
     # Audit P1-02. Keep the production stream, budget and evaluator for this seed.
     args = _cpu_args("3.4_serving", "--eval-lens", "4099", "--seed", "401")
@@ -361,6 +387,72 @@ def short_decoder(monkeypatch):
         return tokenizer, model
 
     monkeypatch.setattr(run_sota_eval, "_load_model", load_short)
+
+
+@pytest.fixture
+def scout_training_seeds(monkeypatch):
+    """Exercise real adapter training on a small synthetic corpus when requested."""
+    from hegelkv.v4.w3 import scout
+
+    build = scout.build_synthetic_scout_data
+    seeds = []
+
+    def small_corpus(n_scenes, *, seed):
+        seeds.append(seed)
+        return build(8, seed=seed, num_pages=4, page_size=16)
+
+    monkeypatch.setattr(scout, "build_synthetic_scout_data", small_corpus)
+    return seeds
+
+
+@pytest.mark.parametrize("router,selector,needs_adapter", [
+    ("semantic", "semantic_scout", True), ("lexical", "unigram", False),
+    ("idf_lexical", "idf_unigram", False), ("hybrid_idf", "hybrid_idf", True),
+])
+def test_raw_archive_router_selection(router, selector, needs_adapter, short_decoder, scout_training_seeds):
+    args = _cpu_args("3.4_serving", "--eval-lens", "1024", "--dtype", "fp32", "--top-k", "2",
+                     "--serving-router", router, "--serving-arms", "raw_archive")
+    rows = run_t7.stage_serving(args).rows
+    assert scout_training_seeds == ([args.seed] if needs_adapter else [])
+    assert [row["branch"] for row in rows] == ["raw_archive"] * 2
+    for row in rows:
+        assert row["status"] == "ok"
+        assert row["route_diag"]["selector_name"] == selector
+        assert len(row["forced_pages"]) == 2
+        scout_bytes = row["byte_counts"]["scout_bytes"]
+        assert scout_bytes > 0 if needs_adapter else scout_bytes == 0
+
+
+def test_default_router_arms_and_parity(short_decoder, scout_training_seeds):
+    args = _cpu_args("3.2_router", "--eval-lens", "1024", "--dtype", "fp32", "--top-k", "2",
+                     "--budget-dev-pairs", "1")
+    rows = run_t7.stage_router(args).rows
+    expected = ["legacy_quest_hiertree", "R0_quest_hiertree", "legacy_snapkv", "R0_snapkv",
+                "R1_lexical", "R1_semantic", "R2_fixed_8", "R2_fixed_16", "R2_fixed_32",
+                "R2_adaptive", "R2_shuffled"]
+    assert [row["branch"] for row in rows] == expected * 2
+    assert all(row["route_parity"] is True for row in rows if row["branch"].startswith("R0_"))
+
+
+def test_r1_router_subset_skips_legacy_and_budget(short_decoder, scout_training_seeds, monkeypatch):
+    from hegelkv.v4.w3 import scout, vote
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unrequested router ran")
+
+    monkeypatch.setattr(SparseQwenEngine, "prefill_prefix", unexpected)
+    monkeypatch.setattr(vote, "route_question_gpu", unexpected)
+    monkeypatch.setattr(scout.ScoutScan, "route", unexpected)
+    for name in ("_legacy", "_calibrate", "_coverage", "_shuffled_budgets"):
+        monkeypatch.setattr(run_t7, name, unexpected)
+    arms = ["R1_lexical", "R1_idf_lexical", "R1_hybrid_idf"]
+    args = _cpu_args("3.2_router", "--eval-lens", "1024", "--dtype", "fp32", "--top-k", "2",
+                     "--router-arms", *reversed(arms))
+    rows = run_t7.stage_router(args).rows
+    assert scout_training_seeds == [args.seed]
+    assert [row["branch"] for row in rows] == arms * 2
+    assert [row["route_diag"]["selector_name"] for row in rows] == ["unigram", "idf_unigram", "hybrid_idf"] * 2
+    assert all(row["status"] == "ok" and row["ingest_ms"] >= 0 for row in rows)
 
 
 @pytest.mark.parametrize("stage,suite", [("3.1_crossed", "r6_retained"), ("3.2_replay", "r6_evicted")])
@@ -416,8 +508,8 @@ def test_stateful_evicted_control_swaps_only_authorized_state(short_decoder, mon
     from hegelkv.v4.w3 import scout
 
     # The paired binding control is independent of semantic scout training.
-    monkeypatch.setattr(run_t7, "_scout",
-                        lambda job, _: scout.SemanticPageScout(job.engine.model.model.embed_tokens))
+    monkeypatch.setattr(run_t7, "_scout", lambda job, _, *, train_adapter=True:
+                        scout.SemanticPageScout(job.engine.model.model.embed_tokens))
     args = _cpu_args("3.4_serving", "--eval-lens", "1024", "--stateful-evicted-control", "--dtype", "fp32")
     job = run_t7.stage_serving(args)
     assert len(job.rows) == 2 * (len(run_t7.SERVING) + 3)
