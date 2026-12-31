@@ -249,7 +249,9 @@ class Report:
 # Keep selector nulls explicit. Shuffling the shortlist order is not a semantic null.
 SHUFFLED = {
     "A4_bge": "A4_bge_shuf",
+    "A4_bge_nohalo": "A4_bge_shuf",
     "A5_bm25_bge_rrf": "A5_bge_shuf",
+    "A6_8lex_8bge": "A5_bge_shuf",
     "A7_assoc_expand": "A8_assoc_shuf",
     "A9_shortlist_maxsim": "A9_query_shuf",
 }

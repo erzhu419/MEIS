@@ -457,3 +457,42 @@ def test_geometry_uncertainty_and_reversed_replication(tmp_path):
     write(tmp_path, "geom", dict(mode="geometry", rows=rows))
     assert w4.aggregate(tmp_path)["gates"]["geometry"]["status"] == "FAIL"
 
+
+def test_nohalo_and_8lex_8bge_resolve_existing_shuffled_nulls(tmp_path):
+    rows = [
+        dict(
+            branch=arm, status="ok", length=16384, cohort_id=f"nolima/{i}",
+            timings=dict(ingest_ms=100, route_ms=10),
+            metrics={
+                "exp_id": i // 2, "book_idx": i % 2, "test_id": str(i),
+                "any_page_hit@16": i < (6 if arm in ("A4_bge_nohalo", "A6_8lex_8bge") else 2),
+                "hit@64": i < 8, "full_needle_coverage@16": i < 5,
+                "contains_ci": i < 2,
+            },
+        )
+        for arm in ("A4_bge_nohalo", "A4_bge_shuf", "A6_8lex_8bge", "A5_bge_shuf")
+        for i in range(10)
+    ]
+    write(tmp_path, "nolima", dict(
+        path="A", suite="nolima", stage="confirm_fresh", reader_layout="Gsafe",
+        split_kind="placement_replication", rows=rows,
+    ))
+    ku = [
+        dict(branch=arm, length=16384, status="ok", metrics=dict(
+            question_id=f"id{i}", evidence_cohort="complete", ans_substr=True,
+        ))
+        for i in range(78)
+        for arm in ("A2_idf", "A4_bge_nohalo", "A6_8lex_8bge")
+    ]
+    write(tmp_path, "ku", dict(
+        path="A", suite="longmemeval_ku", reader_layout="Gsafe",
+        ku_policy="fixed_pack", rows=ku,
+    ))
+    summary = w4.aggregate(tmp_path)
+    assert summary["gates"]["path_a"]["status"] == "PASS"
+    metrics = [c["metric"] for c in summary["gates"]["path_a"]["checks"]]
+    assert "semantic gain vs A4_bge_shuf" in metrics
+    assert "semantic gain vs A5_bge_shuf" in metrics
+    assert "semantic gain vs A4_bge_nohalo_shuf" not in metrics
+    assert "semantic gain vs A6_8lex_8bge_shuf" not in metrics
+
