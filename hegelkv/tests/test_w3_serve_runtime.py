@@ -1,12 +1,15 @@
 """Standalone CPU checks for the Wave 3 serving runtime and T7 command line."""
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -194,6 +197,8 @@ def test_cpu_streaming_eviction_and_benchmark(tiny):
     for name, result in results.items():
         assert counts[name] >= 3
         assert result["status"] == "ok"
+        for sample in result["samples"]:
+            assert sample["process_peak_cpu_mb"] == sample["peak_cpu_mb"] > 0
         times = result["timings_ms"]
         assert 0 < times["warm_ttft_ms"] <= times["total_8tok_ms"] <= times["total_32tok_ms"]
         assert times["cold_ttft_ms"] > 0 and times["itl_ms"] > 0
@@ -305,3 +310,168 @@ def test_dry_run_lists_lengths_without_producing_benchmarks(capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["rows"] == [] and report["status"] == "dry_run"
     assert report["config"]["eval_lens"] == [16384, 32768, 65536, 131072, 262144]
+
+
+def _cpu_args(stage, *flags):
+    return run_t7.parse_args(["--stage", stage, "--model-path", "tiny", "--device", "cpu",
+                              "--eval-pairs", "1", "--warmup", "0", "--repetitions", "1", *flags])
+
+
+def test_streaming_eviction_does_not_credit_three_non_answer_tokens(monkeypatch):
+    # Audit P1-02. Keep the production stream, budget and evaluator for this seed.
+    args = _cpu_args("3.4_serving", "--eval-lens", "4099", "--seed", "401")
+    job = run_t7.Job(args)
+    case = next(job.cohorts())[0]
+    assert (case.item.gold_page, case.item.gold_answer) == (25, "2527")
+    assert job.engine.tokenizer.decode(case.ids[1606:1610]) == "2527"
+    retained = []
+
+    def observe(*args, **kwargs):
+        reader = sink_heavy_hitter_eviction(*args, **kwargs)
+        retained.extend(i for i in reader.layout.physical_token_indices if i // 64 == 25)
+        return reader
+
+    monkeypatch.setattr(run_t7.rt, "sink_heavy_hitter_eviction", observe)
+    arm = "sink_heavy_hitter_eviction"
+    output = run_t7._serving_factory(job, case, None, arm)()(None)
+    row = job.record(case, arm, result=output, info=output["info"])
+    assert retained == [1600, 1601, 1602]
+    assert row["touched_page_recall"] == 1.
+    assert row["full_page_recall"] == row["answer_token_recall"] == row["gold_page_recall_late"] == 0.
+    assert case.retention(job.engine.tokenizer, [1606, 1608])["answer_token_recall"] == .5
+    assert case.retention(job.engine.tokenizer, range(1600, 1664))["full_page_recall"] == 1.
+
+
+def test_retention_short_final_page_and_unknown_answer():
+    recall = run_t7.rt.retention_recall([0, 4, 5], {0, 1}, prefix_len=6, page_size=4)
+    assert recall == dict(touched_page_recall=1., full_page_recall=.5, answer_token_recall=None)
+
+
+@pytest.fixture
+def short_decoder(monkeypatch):
+    """Keep real Qwen2 projections, tokenization and decoding with four blocks for speed."""
+    from hegelkv.sota_bench import run_sota_eval
+
+    load = run_sota_eval._load_model
+
+    def load_short(*args):
+        tokenizer, model = load(*args)
+        model.model.layers = model.model.layers[:4]
+        model.config.num_hidden_layers = 4
+        return tokenizer, model
+
+    monkeypatch.setattr(run_sota_eval, "_load_model", load_short)
+
+
+@pytest.mark.parametrize("stage,suite", [("3.1_crossed", "r6_retained"), ("3.2_replay", "r6_evicted")])
+def test_tail_swap_reuses_physical_bundles_and_route(stage, suite, short_decoder, monkeypatch):
+    from hegelkv.v4.w3 import replay
+
+    args = _cpu_args(stage, "--suite", suite, "--eval-lens", "1027", "--include-tail-swap", "--dtype", "fp32")
+    build, swap = replay.reconstruct_prefix_kv, replay.swap_remote_tail_kv
+    online = run_t7.rt._PackedOnline
+    builds = Counter()
+    swaps, buffers = [], []
+
+    def track_build(model, layout, **kwargs):
+        if not kwargs["layer_boundary"]:
+            builds[layout.layout_name] += 1
+        return build(model, layout, **kwargs)
+
+    def track_swap(a, c, remote, tail):
+        assert (a["layout"].layout_name, c["layout"].layout_name) == ("A", "C")
+        indices = a["layout"].physical_token_indices
+        assert [i for i, keep in zip(indices, tail) if keep] == list(range(512, 1027))
+        assert [i for i, keep in zip(indices, remote) if keep] == list(indices[64:128])
+        swaps.append(a["layout"].survivor_hash)
+        return swap(a, c, remote, tail)
+
+    def track_online(reader, reserve):
+        run = online(reader, reserve)
+        buffers.append(run.kv[0][0])
+        return run
+
+    monkeypatch.setattr(replay, "reconstruct_prefix_kv", track_build)
+    monkeypatch.setattr(replay, "swap_remote_tail_kv", track_swap)
+    monkeypatch.setattr(run_t7.rt, "_PackedOnline", track_online)
+    job = (run_t7.stage_crossed if stage == "3.1_crossed" else run_t7.stage_replay)(args)
+    cohorts = {row["cohort_id"] for row in job.rows}
+    assert builds["A"] == builds["C"] == len(swaps) == len(cohorts) == 4
+    assert len({t.data_ptr() for t in buffers}) == len(job.rows)
+    base = run_t7.CROSSED if stage == "3.1_crossed" else ("A", "C", "suffix_2", "suffix_3")
+    for cohort in cohorts:
+        rows = {r["branch"]: r for r in job.rows if r["cohort_id"] == cohort}
+        assert set(base) <= rows.keys()
+        for remote in ("orig", "rebuilt"):
+            for tail in ("orig", "rebuilt"):
+                row = rows[f"swap_{remote}_{tail}"]
+                assert (row["remote_source"], row["tail_source"]) == (remote, tail)
+                assert row["hashes"] == rows["A"]["hashes"] == rows["C"]["hashes"]
+                assert row["route_hash"] == row["route_diag"]["route_hash"]
+        assert rows["swap_orig_orig"]["token_ids"] == rows["A"]["token_ids"]
+        assert rows["swap_rebuilt_rebuilt"]["token_ids"] == rows["C"]["token_ids"]
+
+
+def test_stateful_evicted_control_swaps_only_authorized_state(short_decoder, monkeypatch):
+    from hegelkv.v4.w3 import scout
+
+    # The paired binding control is independent of semantic scout training.
+    monkeypatch.setattr(run_t7, "_scout",
+                        lambda job, _: scout.SemanticPageScout(job.engine.model.model.embed_tokens))
+    args = _cpu_args("3.4_serving", "--eval-lens", "1024", "--stateful-evicted-control", "--dtype", "fp32")
+    job = run_t7.stage_serving(args)
+    assert len(job.rows) == 2 * (len(run_t7.SERVING) + 3)
+    assert all(r["status"] == "ok" and r["process_peak_cpu_mb"] == r["peak_cpu_mb"] > 0 for r in job.rows)
+    rows = {(r["world"], r["branch"]): r for r in job.rows if r["branch"] in run_t7.STATE_CONTROLS}
+    assert len(rows) == 6
+    items = run_t7.datasets.load_r6_items(job.engine.tokenizer, 1024, n_pairs=1, seed=args.seed, evicted=True)
+    page = items[0].directive_page
+    visible = [v for i, v in enumerate(items[0].prefix_ids) if i // 64 != page]
+    assert {r["visible_token_hash"] for r in rows.values()} == {run_t7.hash_int_seq(visible)}
+    assert len({r["question_hash"] for r in rows.values()}) == 1
+    assert all(r["excluded_pages"] == [page] and page not in r["forced_pages"] for r in rows.values())
+    for world in (0, 1):
+        native, swapped, missing = (rows[world, arm] for arm in run_t7.STATE_CONTROLS)
+        other = rows[1 - world, "native_state"]
+        assert native["forced_pages"] == [items[world].gold_page]
+        assert swapped["forced_pages"] == other["forced_pages"] != native["forced_pages"]
+        assert swapped["authorized_state_hash"] == other["authorized_state_hash"]
+        assert swapped["authorized_state_hash"] != native["authorized_state_hash"]
+        assert missing["authorized_state_hash"] is None
+        assert missing["route_hash"] == rows[1 - world, "stateless_control"]["route_hash"]
+        state_bytes = swapped["byte_counts"]["authorized_state_bytes"]
+        assert state_bytes == other["byte_counts"]["authorized_state_bytes"] > 0
+        assert missing["byte_counts"]["authorized_state_bytes"] == 0
+    with pytest.raises(ValueError, match="visible directive"):
+        run_t7._capture_and_evict(job.engine.tokenizer, run_t7.Case("r6_evicted", 1024, 0, items[0]))
+
+
+def test_budget_shuffle_respects_realized_length(monkeypatch):
+    from hegelkv.v4.w3 import budget
+
+    cases = [SimpleNamespace(length=4096, ids=range(n)) for n in (901, 902)]
+    assert run_t7._shuffled_budgets(budget, cases, [8, 16], seed=1) == [8, 16]
+    monkeypatch.setattr(budget, "shuffled_budget_control", lambda ks, lengths, seed: ks[::-1])
+    with pytest.raises(ValueError, match="within-length"):
+        run_t7._shuffled_budgets(budget, cases, [8, 16], seed=1)
+
+
+def test_qwen_preflight_requires_compatible_rotary_heads_and_cuda_bf16(tiny, monkeypatch):
+    model, cpu = tiny.model, torch.device("cpu")
+    run_t7._preflight_qwen(model, cpu, "bf16")
+    with monkeypatch.context() as patch:
+        patch.setattr(model.model.rotary_emb, "forward", lambda x: x)
+        with pytest.raises(RuntimeError, match="rotary_emb"):
+            run_t7._preflight_qwen(model, cpu, "fp32")
+    with monkeypatch.context() as patch:
+        patch.delattr(model.model.layers[-1].self_attn, "head_dim")
+        with pytest.raises(RuntimeError, match="head_dim"):
+            run_t7._preflight_qwen(model, cpu, "fp32")
+    with monkeypatch.context() as patch:
+        patch.setattr(model.config, "num_key_value_heads", 3)
+        with pytest.raises(RuntimeError, match="divisible"):
+            run_t7._preflight_qwen(model, cpu, "fp32")
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    with pytest.raises(RuntimeError, match="--dtype fp16"):
+        run_t7._preflight_qwen(model, torch.device("cuda:1"), "bf16")

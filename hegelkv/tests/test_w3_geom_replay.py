@@ -127,6 +127,12 @@ def _exact(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def _assert_cross_seqlen_kv(actual, expected):
+    # Packed and full projections can use different cuBLAS reduction orders.
+    tolerance = 1e-6 if actual[0].is_cuda else 0
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
 @pytest.mark.parametrize("name", LAYOUT_NAMES)
 def test_eager_logits_and_greedy_decode(name):
     model = _tiny()
@@ -287,7 +293,8 @@ def test_replay_from_pre_block_residual(depth, b, name):
     torch.testing.assert_close(actual["kv"], _gather(lower, kept) + suffix, rtol=0, atol=1e-4)
     if name == "C":
         packed = _gather(donor["kv"], kept)
-        _exact(actual["kv"][:b + 1], packed[:b + 1])
+        _exact(actual["kv"][:b], packed[:b])
+        _assert_cross_seqlen_kv(actual["kv"][b], packed[b])
         assert not torch.equal(actual["kv"][b + 1][1], packed[b + 1][1])
     size = len(kept) * 2 * 2 * 8 * 4
     assert actual["byte_counts"]["lower_kv"] == b * size
@@ -311,7 +318,7 @@ def test_full_rebuild_discards_hidden_information_and_endpoint_recovers_a():
     donor = donors[0]
     a = build_layout("A", _KEPT, _PREFIX, len(_PREFIX))
     original = reconstruct_prefix_kv(model, a, donor_state=donor)["kv"]
-    _exact(full[0][0], original[0])
+    _assert_cross_seqlen_kv(full[0][0], original[0])
     assert not torch.equal(full[0][1][1], original[1][1])
     endpoint = reconstruct_prefix_kv(model, layout, donor_state=donor, layer_boundary=4)
     _exact(endpoint["kv"], original)
