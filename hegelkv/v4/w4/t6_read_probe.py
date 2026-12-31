@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 from typing import NamedTuple
+from uuid import uuid4
 
 import torch
 from torch import Tensor
@@ -207,7 +208,8 @@ def run(args: argparse.Namespace) -> dict:
         "--batch-size", str(args.batch_size), "--eval-episodes", str(args.eval_episodes),
         "--seed", str(args.seed), "--device", args.device, "--eval-lens", *map(str, args.eval_lens),
     ])
-    report = dict(probe="t6_read_probe", checkpoint=CHECKPOINT, seed=args.seed, device=args.device,
+    report = dict(probe="t6_read_probe", run_id=uuid4().hex, checkpoint=CHECKPOINT,
+                  seed=args.seed, device=args.device,
                   steps=args.steps, batch_size=args.batch_size, train_len=options.train_len,
                   lr=options.lr, eval_episodes=args.eval_episodes, eval_lens=args.eval_lens,
                   split="dev", status="dry_run" if args.dry_run else "ok", eval_results={})
@@ -247,7 +249,8 @@ def main(argv: list[str] | None = None) -> None:
         print(data, end="")
     else:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(data, encoding="utf-8")
+        with args.output_json.open("x", encoding="utf-8") as stream:
+            stream.write(data)
 
 
 if __name__ == "__main__":

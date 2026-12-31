@@ -358,6 +358,51 @@ def test_w3_control_matches_frozen_eviction_and_idf(tok):
             assert result[runner.B0, k].pages == ref.ranked_page_ids[:k]
 
 
+@pytest.mark.parametrize("arm", (runner.B1, runner.B3))
+def test_masked_idf_excludes_digit_four_from_normalizer(tok, monkeypatch, arm):
+    pair = make_pair(tok, 16384, "test", 511, index=0)
+    query = contracts.strip_prompt_wrappers(pair.control_doc.question, "r6")
+    four, = tok.encode("4")
+    assert four in tok.encode(query)
+    without_four = [t for t in tok.encode(query) if t != four]
+    route_idf = runner.SparsePostingStore.route_idf
+    calls = []
+
+    def checked(store, query_ids, **kwargs):
+        assert four not in query_ids
+        pages, info = route_idf(store, query_ids, **kwargs)
+        expected, reference = route_idf(store, without_four, **kwargs)
+        assert (pages, info["scores"]) == (expected, reference["scores"])
+        calls.append(query_ids)
+        return pages, info
+
+    monkeypatch.setattr(runner.SparsePostingStore, "route_idf", checked)
+    args = runner._arguments(["--arms", arm, "--k-values", "16"])
+    views, _ = runner._trial(pair, tok, args, seed=9)
+    assert calls == [without_four, without_four]
+    assert all(view.question == pair.control_doc.question_ids for view in views)
+
+
+@pytest.mark.parametrize("suite", ("w3_r6_retained", "heldout_wording"))
+def test_random_record_budget_matches_binding(suite):
+    args = runner._arguments(["--suite", suite, "--eval-lens", "16384", "--eval-pairs", "1",
+                              "--route-only", "--arms", runner.B2, runner.B3])
+    tok, _ = runner._load(args)
+    pair = runner._pair(args, tok, 16384, 32, 0)
+    records = {p // runner.PAGE for p in pair.payload_positions}
+    rows = {(r["arm"], r["k"], r["world"]): r for r in runner.run(args)["rows"]}
+    for world in (0, 1):
+        for k in (1, 16):
+            null = rows[runner.B2, k, world]
+            bound = rows[runner.B3, k, world]
+            count = len(records.intersection(bound["physical_read_ids"]))
+            assert len(null["physical_read_ids"]) == k
+            assert len(records.intersection(null["physical_read_ids"])) == count
+            assert null["metrics"]["matched_record_count"] == count
+            if k == 16:
+                assert 0 < count < k
+
+
 @pytest.mark.parametrize("suite", ("w3_r6_retained", "w3_r6_evicted", "load_evicted", "heldout_wording"))
 def test_cli_tiny_route_only(tmp_path, suite):
     out = tmp_path / "result.json"

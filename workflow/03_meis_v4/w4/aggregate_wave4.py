@@ -204,7 +204,8 @@ class Report:
                     continue
             a.append(x[key])
             b.append(y[key])
-            ids.append(x[cluster])
+            # NoLiMa inversions are distinct items in the same bootstrap family.
+            ids.append(re.sub(r"Inv$", "", str(x[cluster])) if cluster == "exp_id" else x[cluster])
             books.append(x.get("book_idx"))
         result = paired_bootstrap(a, b, ids, **self.bootstrap)
         if cluster == "exp_id" and a:
@@ -269,9 +270,10 @@ def observe(report, label, rows, keys, **details):
     metrics = {}
     for key in keys:
         if any(key in r for r in valid):
+            sample = both_worlds(valid) if key == "both_world_exact" else valid
             fn = median if key.endswith("_ms") else fmean
-            raw = None if fn is median or key.endswith("_changes") else counts(valid, key)
-            metrics[key] = dict(value=rate(valid, key, fn), raw=raw)
+            raw = None if fn is median or key.endswith("_changes") else counts(sample, key)
+            metrics[key] = dict(value=rate(sample, key, fn), raw=raw)
     report.cohorts.append(dict(context=label, n=len(rows), ok=len(valid), metrics=metrics, **details))
 
 
@@ -534,6 +536,7 @@ def read_probe(report, rows):
 
 
 SERVING_PANEL = (*COMMON, "suite", "ku_policy", "length", "mode", "gpu_uuid", "layer_boundary")
+NATIVE_LIMIT = 32768
 QUALITY = {"longmemeval_ku": ("ans_substr", "question_id"), "nolima": ("contains_ci", "exp_id")}
 
 
@@ -601,6 +604,13 @@ def serving(report, rows):
         baseline = "fresh" if donor else "native_full_kv"
         arms = arms_by_name(panel)
         stats = {arm: serving_arm(report, arm, data, metric) for arm, data in arms.items()}
+        if not donor and config["length"] > NATIVE_LIMIT:
+            for control in ("idf_D", "sink_heavy_hitter_eviction", "local_block_layer2_adapt"):
+                if "idf_Gsafe" in arms and control in arms:
+                    label = stats["idf_Gsafe"]["context"] + " vs " + control
+                    cmp = report.compare(label, arms["idf_Gsafe"], arms[control], metric, cluster)
+                    cmp["section"] = "long_context"
+            continue
         ref = stats.get(baseline, {})
         if set(arms) == {baseline}:
             report.check(section, ref["context"], "candidate arm count", None, ">=", 1)
@@ -710,7 +720,8 @@ def audit_panel(report, name, config, rows):
         report.issues.append(f"{name} {panel} expected {expected} rows, found {actual}")
         if expected > actual:
             report.statuses["missing"] += expected - actual
-        report.check(section, f"{name} {panel}", "row count", actual, "==", expected, incomplete=True)
+        if section is not None:
+            report.check(section, f"{name} {panel}", "row count", actual, "==", expected, incomplete=True)
 
     if config.get("probe") == "t6_read_probe":
         lengths = Counter(r["length"] for r in rows)
@@ -740,7 +751,8 @@ def audit_panel(report, name, config, rows):
         for audit in config.get("audit", []):
             for arm in arms:
                 length = audit["length"]
-                expect(section, f"{arm} length={length}", counts[length, arm], audit["n_items"])
+                gate = None if mode == "serving" and length > NATIVE_LIMIT else section
+                expect(gate, f"{arm} length={length}", counts[length, arm], audit["n_items"])
 
 
 def load_rows(report, path, name):
@@ -848,19 +860,25 @@ def markdown(summary):
         table(("Panel", "Metric", "Observed", "k/n", "Threshold", "Unit", "Decision"), checks)
 
     lines.extend(["## Paired contrasts", ""])
-    contrasts = []
+    contrasts, long_context = [], []
     for cmp in summary["comparisons"]:
+        rows = long_context if cmp.get("section") == "long_context" else contrasts
+
         def add(stats, unit):
             n = stats["n"]
             raw = f"{stats['candidate_k']}/{n} vs {stats['reference_k']}/{n}" if "candidate_k" in stats else None
-            contrasts.append((cmp["context"], cmp["metric"], unit, stats["n_clusters"], n, raw,
-                              stats["mean_diff"], stats["ci_lo"], stats["ci_hi"], stats["net_fixes"],
-                              stats["net_regressions"], "matched" if cmp["complete"] else "INCOMPLETE"))
+            rows.append((cmp["context"], cmp["metric"], unit, stats["n_clusters"], n, raw,
+                         stats["mean_diff"], stats["ci_lo"], stats["ci_hi"], stats["net_fixes"],
+                         stats["net_regressions"], "matched" if cmp["complete"] else "INCOMPLETE"))
         add(cmp, cmp["cluster"])
         if "book_sensitivity" in cmp:
             add(cmp["book_sensitivity"], "book_idx")
-    table(("Contrast", "Metric", "Unit", "Clusters", "n", "k/n", "Mean diff", "CI low", "CI high",
-           "Fixes", "Regressions", "Join"), contrasts)
+    headers = ("Contrast", "Metric", "Unit", "Clusters", "n", "k/n", "Mean diff", "CI low", "CI high",
+               "Fixes", "Regressions", "Join")
+    table(headers, contrasts)
+    if long_context:
+        lines.extend(["## Long-context serving contrasts", ""])
+        table(headers, long_context)
 
     if summary["serving"]:
         lines.extend(["## Latency and amortization (ms)", ""])

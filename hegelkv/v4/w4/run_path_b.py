@@ -178,7 +178,9 @@ def _public_routes(view, tokenizer, captured, donor, control, arms, ks, seed):
         store = SparsePostingStore.build(view.ids, tokenizer=tokenizer, visible_spans=view.spans,
                                          mask_r6_payloads=True, strip_wrappers=True, suite="r6")
         start = perf_counter()
-        query_ids = tokenizer.encode(query, add_special_tokens=False)
+        # Filter after encoding so the adjacent terms keep their original token boundaries.
+        four, = tokenizer.encode("4", add_special_tokens=False)
+        query_ids = [t for t in tokenizer.encode(query, add_special_tokens=False) if t != four]
         rank, _ = store.route_idf(query_ids, eligible_pages=view.eligible, top_k=max(ks))
         masked = _Route(tuple(rank), store.ingest_ms, _ms(start), store.posting_bytes)
         if B1 in arms:
@@ -187,7 +189,8 @@ def _public_routes(view, tokenizer, captured, donor, control, arms, ks, seed):
                                         route_ms=masked.route_ms + query_ms)
 
     allowed = set(view.eligible)
-    for arm in arms:
+    # Match B2 to the final B3 selection regardless of the requested arm order.
+    for arm in sorted(arms, key=lambda a: a == B2):
         if arm in (B0, B1):
             continue
         if arm == B5:
@@ -206,12 +209,16 @@ def _public_routes(view, tokenizer, captured, donor, control, arms, ks, seed):
             pool = frozenset(p for links in state.D.values() for p in links if p in allowed)
             ingest += _ms(start)
             if arm == B2:
-                start = perf_counter()
-                rank = random.Random(seed).sample(sorted(pool), min(max(ks), len(pool)))
-                null = _Route(tuple(rank), ingest, _ms(start), state_bytes=4 * len(pool),
-                              record_pages=pool)
                 for k in ks:
-                    routes[arm, k] = replace(null, pages=null.pages[:k])
+                    start = perf_counter()
+                    n_rec = (len(pool.intersection(routes[B3, k].pages))
+                             if B3 in arms else min(k, len(pool)))
+                    rng = random.Random(seed)
+                    rank = rng.sample(sorted(pool), n_rec)
+                    if n_rec < k:
+                        rank.extend(rng.sample(sorted(allowed - pool), k - n_rec))
+                    routes[arm, k] = _Route(tuple(rank), ingest, _ms(start),
+                                            state_bytes=4 * len(pool), record_pages=pool)
                 continue
             start = perf_counter()
             link = state.resolve(query)
@@ -363,6 +370,8 @@ def _evaluate(pair, index, n, args, tokenizer, engine, metadata):
             layout, answer, kv_bytes, replay = _read(engine, archive, view, route.pages,
                                                      metadata["max_pos"])
             metrics = _score(doc, initial_page, route, answer, changes[world, (arm, k)])
+            if arm == B2:
+                metrics["matched_record_count"] = len(route.record_pages.intersection(route.pages))
             indices = layout.physical_token_indices
             reads = tuple(sorted({i // PAGE for i in indices if PAGE <= i < length - TAIL}))
             if reads != tuple(sorted(route.pages)):

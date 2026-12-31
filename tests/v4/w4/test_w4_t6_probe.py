@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+from uuid import UUID
 
 import pytest
 import torch
@@ -59,6 +60,19 @@ def test_dry_run_defaults(capsys):
     assert plan["steps"] == 300 and plan["batch_size"] == 2 and plan["seed"] == 401
     assert plan["eval_lens"] == [4096, 16384] and plan["eval_episodes"] == 128
     assert plan["train_len"] == 4096 and plan["lr"] == 0.0003
+
+
+def test_output_json_is_exclusive_and_run_ids_are_unique(tmp_path):
+    path = tmp_path / "probe.json"
+    args = ["--dry-run", "--device", "cpu", "--output-json", str(path)]
+    probe.main(args)
+    original = path.read_bytes()
+    run_id = json.loads(original)["run_id"]
+    assert UUID(run_id).version == 4
+    assert probe.run(probe.parse_args(args))["run_id"] != run_id
+    with pytest.raises(FileExistsError):
+        probe.main(args)
+    assert path.read_bytes() == original
 
 
 @torch.inference_mode()

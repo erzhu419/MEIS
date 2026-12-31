@@ -92,6 +92,18 @@ def test_path_a(tmp_path):
     assert w4.aggregate(tmp_path)["gates"]["path_a"]["status"] == "INCOMPLETE"
 
 
+def test_nolima_pairs_by_experiment_and_bootstraps_by_family(tmp_path):
+    # All other item keys coincide, so collapsing Inv before the join would lose pairs.
+    rows = [dict(branch=arm, status="ok", length=16384, exp_id=family + suffix,
+                 book_idx=0, test_id="same", metrics={"hit@16": (arm == "A4_bge") == bool(suffix)})
+            for family in ("0401", "0402", "0405", "0408", "0409")
+            for suffix in ("", "Inv") for arm in ("A4_bge", "A4_bge_shuf")]
+    write(tmp_path, "nolima", dict(path="A", suite="nolima", rows=rows))
+    cmp, = w4.aggregate(tmp_path)["comparisons"]
+    assert cmp["complete"] and (cmp["n"], cmp["n_clusters"]) == (10, 5)
+    assert (cmp["ci_lo"], cmp["ci_hi"]) == (0, 0)
+
+
 def geometry_rows():
     return [dict(branch=arm, length=length, status="ok", pair_id=i, world=world,
                  prefix_hash=f"prefix{i}-{world}", question_hash=f"q{i}",
@@ -189,6 +201,31 @@ def test_binding_fixed_transfer_and_live_controls(tmp_path):
     assert w4.aggregate(tmp_path)["gates"]["path_b"]["status"] == "INCOMPLETE"
 
 
+def test_binding_runner_counts_both_world_exact_once_per_pair(tmp_path):
+    from hegelkv.v4.w4 import run_path_b as runner
+
+    run = runner.run(runner._arguments([
+        "--suite", "w3_r6_retained", "--arms", runner.B3, "--k-values", "1",
+        "--eval-lens", "16384", "--eval-pairs", "2", "--model-path", "tiny",
+        "--device", "cpu", "--dtype", "fp32",
+    ]))
+    write(tmp_path, "binding", run)
+    summary = w4.aggregate(tmp_path)
+    metrics = summary["cohorts"][0]["metrics"]
+    check = gate(summary, "path_b", "both_world_exact")
+    successes = sum(r["metrics"]["both_world_exact"] for r in run["rows"] if r["world"] == 0)
+    assert metrics["both_world_exact"]["raw"] == check["raw"] == f"{successes}/2"
+    assert metrics["both_world_exact"]["value"] == check["observed"] == successes / 2
+    for key in ("exact", "live_hit", "initial_hit"):
+        assert metrics[key]["raw"].endswith("/4")
+
+    run["rows"].pop()
+    write(tmp_path, "binding", run)
+    summary = w4.aggregate(tmp_path)
+    assert summary["cohorts"][0]["metrics"]["both_world_exact"] == dict(value=None, raw=None)
+    assert gate(summary, "path_b", "both_world_exact")["observed"] is None
+
+
 def serve(tmp_path, arm, ttft, total, q8, *, p95=40, length=16384, status="ok",
           accuracy=True, gpu="GPU-1", mode="serving", suppressed=False):
     byte_table = dict(token_id_bytes=512, host_ram_bytes=2000, h2d_bytes=180, pinned_donor_bytes=300,
@@ -235,6 +272,38 @@ def test_unsupported_and_suppressed_p95(tmp_path):
     assert full["quality"] is None and full["cold_ttft_ms"] is None
     assert all(v is None for v in full["amortized_ms"].values())
     assert all(c["observed"] is None for c in summary["gates"]["serving"]["checks"])
+
+
+def test_long_context_contrasts_are_separate_from_native_promotion(tmp_path):
+    serve(tmp_path, "native_full_kv", 90, 300, 120, p95=100)
+    serve(tmp_path, "idf_Gsafe", 30, 200, 100)
+    native_gate = w4.aggregate(tmp_path)["gates"]["serving"]
+    assert native_gate["status"] == "PASS"
+    for length in (65536, 262144):
+        panel = tmp_path / str(length)
+        serve(panel, "idf_Gsafe", 50, 200, 100, length=length)
+        serve(panel, "idf_D", 55, 210, 110, length=length)
+        serve(panel, "sink_heavy_hitter_eviction", 80, 300, 120, length=length,
+              suppressed=length == 262144)
+    serve(tmp_path / "65536", "local_block_layer2_adapt", 60, 230, 90, length=65536)
+    summary = w4.aggregate(tmp_path)
+    assert summary["gates"]["serving"] == native_gate
+    long = [c for c in summary["comparisons"] if c.get("section") == "long_context"]
+    assert len(long) == 5 and all(c["complete"] for c in long)
+    section = w4.markdown(summary).split("## Long-context serving contrasts\n")[1].split("## ")[0]
+    for arm in ("idf_D", "sink_heavy_hitter_eviction", "local_block_layer2_adapt"):
+        assert f"idf_Gsafe vs {arm}" in section
+    assert "native_full_kv" not in section
+
+    # Missing long-context rows must still be visible in the audit.
+    panel = tmp_path / "262144"
+    data = json.loads((panel / "idf_D.json").read_text())
+    data["audit"] = [dict(length=262144, n_items=4)]
+    data["rows"].pop()
+    write(panel, "idf_D", data)
+    summary = w4.aggregate(tmp_path)
+    assert summary["statuses"]["missing"] == 1
+    assert summary["gates"]["serving"] == native_gate
 
 
 def test_optional_suffix_18(tmp_path):

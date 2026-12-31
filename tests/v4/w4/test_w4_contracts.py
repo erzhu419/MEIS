@@ -320,7 +320,8 @@ def test_ku_policy_cuts_are_blind_to_annotations(tmp_path):
         ("newest_complete_chronological", sessions[2:], ["absent", "partial", "complete", "absent"]),
         ("full_authorized_history", sessions, ["complete", "complete", "complete", "absent"]),
     ):
-        items = w4.load_ku_w4_items(path, tok, seq_len=limit + 128, policy=policy, page_size=8)
+        seq_len = limit + 128 if policy == "newest_complete_chronological" else limit
+        items = w4.load_ku_w4_items(path, tok, seq_len=seq_len, policy=policy, page_size=8)
         assert [x.evidence_cohort for x in items] == cohorts
         for x in items:
             assert x.policy == policy and x.total_sessions == 4 and x.kept_sessions == len(kept)
@@ -332,10 +333,16 @@ def test_ku_policy_cuts_are_blind_to_annotations(tmp_path):
         assert paired.kept_evidence_sessions == (2 if len(kept) == 4 else 1)
         assert bool(paired.latest_evidence_pages) == (sessions[3] in kept)
         assert bool(paired.earlier_evidence_pages) == (sessions[0] in kept)
-    clipped, = w4.load_ku_w4_items(path, tok, seq_len=limit + 130, policy="oldest_first", max_items=1)
+    clipped, = w4.load_ku_w4_items(path, tok, seq_len=limit + 2, policy="oldest_first", max_items=1)
     assert clipped.prefix_ids == history[:limit + 2]
     assert w4.load_ku_fixed_pack_items(path, tok, seq_len=1024) == datasets.load_longmemeval_ku_items(
         path, tok, seq_len=1024)
+
+
+@pytest.mark.parametrize("seq_len,budget", [(16384, 16384), (32768, 32640), (65536, 65536)])
+def test_ku_oldest_first_budget(seq_len, budget):
+    prefix, _, _ = w4._pack_ku_ids([1], [[2] * seq_len], [0], seq_len, "oldest_first")
+    assert len(prefix) == budget
 
 
 def test_ku_clipped_turns_match_w3_and_newest_skips_oversized_session(tmp_path):
@@ -352,9 +359,9 @@ def test_ku_clipped_turns_match_w3_and_newest_skips_oversized_session(tmp_path):
     )
     path = tmp_path / "ku.json"
     path.write_text(json.dumps([row]))
-    cap = 300
-    kwargs = dict(seq_len=cap + 128, prompt_mode="chat", page_size=8)
-    ref, = pack_ku_chronological_blind([row], tok, cap, page_size=8).items
+    seq_len = 384
+    kwargs = dict(seq_len=seq_len, prompt_mode="chat", page_size=8)
+    ref, = pack_ku_chronological_blind([row], tok, seq_len, page_size=8).items
     oldest, = w4.load_ku_w4_items(path, tok, policy="oldest_first", **kwargs)
     assert all(getattr(oldest, k) == v for k, v in vars(ref).items())
     assert oldest.evidence_cohort == "partial" and len(oldest.evidence_spans) == 1

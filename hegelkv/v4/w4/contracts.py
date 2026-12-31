@@ -484,7 +484,14 @@ class W4KUItem(datasets.LongMemEvalItem):
 def _pack_ku_ids(header, sessions, order, seq_len, policy):
     """Choose the cut from public token IDs and chronological order alone."""
     full_length = len(header) + sum(map(len, sessions))
-    limit = full_length if policy == "full_authorized_history" else max(0, seq_len - 128)
+    if policy == "full_authorized_history":
+        limit = full_length
+    elif policy == "oldest_first":
+        # W3 reserves prompt and decode space only for the native 32K control.
+        limit = seq_len - 128 if seq_len == 32768 else seq_len
+    else:
+        limit = seq_len - 128
+    limit = max(0, limit)
     prefix = header[:limit]
     if policy == "newest_complete_chronological":
         remaining = limit - len(prefix)
