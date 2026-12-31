@@ -1,6 +1,9 @@
 """Numerical checks for frozen-prefix RoPE packing, sparse decode and KV offload."""
+from collections import Counter
+from dataclasses import replace
 import json
 from pathlib import Path
+from statistics import fmean
 import sys
 from unittest.mock import Mock
 
@@ -116,26 +119,33 @@ def test_forced_page_budget_after_filtering(tiny, top_k, expected):
 @_CUDA
 def test_decode_peak_excludes_prior_allocations():
     engine = SparseQwenEngine(_tiny(1).model.cuda(), page_size=4, local_window=8)
-    state = engine.prefill_prefix(list(range(39)))
+    prefix = list(range(39))
+    state = engine.prefill_prefix(prefix)
     reader = RecompressedSparseQwenEngine(engine)
     for method, policy in [("full_kv", "baseline_physical_pos"),
-                           ("forced_pages", "recomp_contiguous_all")]:
+                           ("forced_pages", "recomp_contiguous_all"),
+                           ("forced_pages", "recomp_reprefill_selected")]:
         scratch = torch.empty(32 * 2**20, device=engine.device, dtype=torch.uint8)
         previous_peak = torch.cuda.max_memory_allocated(engine.device) / 2**20
         del scratch
         resident = torch.cuda.memory_allocated(engine.device) / 2**20
         result = reader.generate_recompressed(
             state, [1, 2], method=method, policy=policy, forced_pages=[1], max_new_tokens=2,
+            prefix_ids=prefix,
         )
-        assert result["prefill_alloc_mb"] == resident
-        assert 0 < resident <= result["decode_peak_vram_mb"] < previous_peak
+        if policy == "recomp_reprefill_selected":
+            assert result["prefill_alloc_mb"] > resident  # Original and compact KV coexist.
+        else:
+            assert result["prefill_alloc_mb"] == resident
+        assert 0 < resident <= result["prefill_alloc_mb"] <= result["decode_peak_vram_mb"] < previous_peak
         assert result["decode_peak_vram_mb"] == result["peak_vram_mb"]
 
 
 @pytest.mark.parametrize("method", ["forced_pages", "snapkv", "quest_hiertree"])
 def test_prefix_state_digest_immutable(tiny, method):
     engine = RecompressedSparseQwenEngine(tiny)
-    state = tiny.prefill_prefix(list(range(71)), excluded_pages={4, 10})
+    prefix = list(range(71))
+    state = tiny.prefill_prefix(prefix, excluded_pages={4, 10})
     before = prefix_digest(state)
     options = dict(method=method, top_k=2, dense_early_layers=0)
     if method == "forced_pages":
@@ -144,7 +154,7 @@ def test_prefix_state_digest_immutable(tiny, method):
     generate = dict(max_new_tokens=3, stop_token_ids=[], **options)
     baseline = tiny.generate(state, question, **generate)
     for policy in POLICIES:
-        result = engine.generate_recompressed(state, question, policy=policy, **generate)
+        result = engine.generate_recompressed(state, question, prefix_ids=prefix, policy=policy, **generate)
         assert prefix_digest(state) == before
         assert len(result["token_ids"]) == 3
         assert 0 <= result["recomp_ms"] <= result["decode_ms_per_tok"] * 3
@@ -158,8 +168,77 @@ def test_prefix_state_digest_immutable(tiny, method):
             for key in ("token_ids", "selected_pages_last", "selected_pages_union", "j_rt"):
                 assert result[key] == getattr(baseline, key)
         if method == "forced_pages":
-            start = 23 if policy in ("recomp_contiguous_all", "recomp_head_adaptive") else 71
+            start = 71 if policy in ("baseline_physical_pos", "recomp_remote_pack_to_tail") else 23
             assert result["max_rel_pos"] == result["max_abs_pos"] == start + len(question) + 1
+
+
+@pytest.mark.parametrize("method,cap", [
+    ("forced_pages", None), ("snapkv", None), ("quest_hiertree", None),
+    ("quest_hiertree", 2), ("snapkv", 0), ("streaming_llm", None),
+])
+def test_reprefill_selected_immutable_and_chronological(tiny, monkeypatch, method, cap):
+    # Physical positions and raw token IDs run in opposite directions.
+    prefix, question = torch.arange(70, -1, -1)[None], [42, 8, 18, 93]
+    state = tiny.prefill_prefix(prefix, excluded_pages={4, 10})
+    before = prefix_digest(state)
+    options = dict(method=method, top_k=2, dense_early_layers=0)
+    if method == "forced_pages":
+        options["forced_pages"] = [4, 7, 7, 0, 10, -1, 15, 3, 1]
+        selected = [3, 7]  # Cap in selector order, then pack chronologically.
+    elif method == "streaming_llm":
+        selected = []
+    else:
+        # A one-token generation sees only the original prefix and question.
+        routes = tiny.generate(state, question, max_new_tokens=1, **options).selected_pages_last
+        votes = Counter(p for heads in routes.values() for head in heads for p in head)
+        ranked = sorted(votes, key=lambda p: (-votes[p], p))
+        selected = sorted(ranked[:4 if cap is None else cap])
+    positions = [*range(4), *(4 * p + j for p in selected for j in range(4)), *range(60, 71)]
+    kept = prefix[0, positions].tolist()
+    compact = tiny.prefill_prefix(kept)
+    logits = tiny.forward_logits(compact, question, method="full_kv")
+    greedy = tiny.generate(compact, question, method="full_kv", max_new_tokens=3, stop_token_ids=[])
+
+    prefill = SparseQwenEngine.prefill_prefix
+    calls = []
+
+    def capture(engine, prefix_ids, *args, **kwargs):
+        calls.append((engine.local_window, torch.as_tensor(prefix_ids).flatten().tolist()))
+        return prefill(engine, prefix_ids, *args, **kwargs)
+
+    monkeypatch.setattr(SparseQwenEngine, "prefill_prefix", capture)
+    reader = RecompressedSparseQwenEngine(tiny)
+    options.update(prefix_ids=prefix, policy="recomp_reprefill_selected", reprefill_page_cap=cap)
+    forward = reader.forward_logits_recompressed(state, question, **options)
+    generated = reader.generate_recompressed(state, question, max_new_tokens=3, stop_token_ids=[], **options)
+    assert calls == [(len(kept), kept)] * 2
+    assert prefix_digest(state) == before
+    assert tiny.local_window == 8
+    for result in (forward, generated):
+        assert result["selected_pages_union"] == dict.fromkeys(range(len(state.layers)), selected)
+        assert result["compact_prefix_len"] == 4 + len(selected) * 4 + 11
+        assert result["reprefill_ms"] > 0
+    torch.testing.assert_close(forward["logits"], logits)
+    assert generated["token_ids"] == greedy.token_ids
+
+
+def test_reprefill_missing_prefix_raises(tiny):
+    state = tiny.prefill_prefix(list(range(17)))
+    reader = RecompressedSparseQwenEngine(tiny)
+    for call in (reader.forward_logits_recompressed, reader.generate_recompressed):
+        with pytest.raises(ValueError, match="prefix_ids"):
+            call(state, [42], policy="recomp_reprefill_selected", prefix_ids=None)
+
+
+def test_reprefill_rejects_excluded_selector_output(tiny):
+    prefix = list(range(39))
+    state = tiny.prefill_prefix(prefix, excluded_pages={4})
+    # Simulate stale selector metadata. Assembly must still enforce the exclusion.
+    stale = replace(state, eligible_page_ids=torch.tensor([4]))
+    with pytest.raises(ValueError, match="excluded"):
+        RecompressedSparseQwenEngine(tiny).forward_logits_recompressed(
+            stale, [42], policy="recomp_reprefill_selected", prefix_ids=prefix, method="snapkv",
+        )
 
 
 @pytest.mark.parametrize("policy", POLICIES)
@@ -251,17 +330,21 @@ def test_recompress_cli_r6_evicted(monkeypatch):
     run_track2.main([
         "--part", "recompress", "--suite", "r6_evicted", "--model-path", "tiny", "--device", "cpu",
         "--methods", "oracle_page", "--policies", "baseline_physical_pos", "recomp_contiguous_all",
+        "recomp_reprefill_selected",
         "--eval-lens", "1024", "--eval-pairs", "1", "--max-new-tokens", "1",
         "--output-json", "in-memory.json",
     ])
     json.dumps(report, allow_nan=False)
-    assert len(report["recompress"]) == 2
+    assert len(report["recompress"]) == 3
     for cohort in report["recompress"]:
         assert cohort["prefix_count"] == 1
         assert [row["world"] for row in cohort["records"]] == [0, 1]
         assert "paired_both_worlds_exact" in cohort["summary"]
         assert cohort["summary"]["max_decode_peak_vram_mb"] == 0
         assert cohort["summary"]["max_prefill_alloc_mb"] == 0
+        if cohort["policy"] == "recomp_reprefill_selected":
+            for field in ("reprefill_route_ms", "reprefill_ms", "compact_prefix_len"):
+                assert cohort["summary"]["mean_" + field] == fmean(r[field] for r in cohort["records"])
         for row in cohort["records"]:
             for prediction in (row, row["unrelated"]):
                 assert prediction["effective_top_k"] == 1
@@ -270,16 +353,28 @@ def test_recompress_cli_r6_evicted(monkeypatch):
 
 def test_no_eligible_remote_pages(tiny):
     # Sink plus a partial tail already cover the entire prefix.
-    state = tiny.prefill_prefix(list(range(13)))
+    prefix = list(range(13))
+    state = tiny.prefill_prefix(prefix)
     assert state.n_eligible_remote == 0
     question = [42, 77, 4]
     expected = tiny.forward_logits(state, question)
     for policy in POLICIES[1:]:
         actual = RecompressedSparseQwenEngine(tiny).forward_logits_recompressed(
-            state, question, policy=policy, method="quest_hiertree", dense_early_layers=0,
+            state, question, prefix_ids=prefix, policy=policy, method="quest_hiertree", dense_early_layers=0,
         )
         torch.testing.assert_close(actual["logits"], expected)
         assert actual["max_abs_pos"] == 15
+
+
+def test_reprefill_overlapping_sink_and_excluded_tail(tiny):
+    prefix = list(range(7))
+    state = tiny.prefill_prefix(prefix, excluded_pages={1})
+    assert state.n_remote == 0
+    result = RecompressedSparseQwenEngine(tiny).forward_logits_recompressed(
+        state, [42], policy="recomp_reprefill_selected", prefix_ids=prefix, method="streaming_llm",
+    )
+    assert result["compact_prefix_len"] == 4
+    torch.testing.assert_close(result["logits"], tiny.forward_logits(tiny.prefill_prefix(prefix[:4]), [42]))
 
 
 def test_saved_route_provenance():
@@ -418,6 +513,60 @@ def test_triton_paged_gqa_decode_parity(heads, kv_heads, dim, dtype, tolerance):
 
 
 @_CUDA
+@pytest.mark.parametrize("heads", [12, 16])
+@pytest.mark.parametrize("dtype,tolerance", [(torch.float32, 1e-4), (torch.bfloat16, 5e-3)])
+def test_splitk_decode_parity_and_guards(heads, dtype, tolerance):
+    pytest.importorskip("triton")
+    torch.manual_seed(123)
+    q = torch.randn(1, heads, 1, 128, dtype=dtype, device="cuda")
+    k, v = torch.randn(2, 2, 577, 128, dtype=dtype, device="cuda")
+    kr, vr = torch.randn(2, 2, 11, 64, 128, dtype=dtype, device="cuda")
+    slots = torch.randint(1, 11, (heads, 8), device="cuda", dtype=torch.int64)
+    kr[:, 0] = vr[:, 0] = torch.nan  # An int32 wraparound would read this page.
+    slots[:, 0], slots[:, 1], slots[:, 2] = 1 << 32, -(1 << 32), -1
+    slots[0, 3:] = 11
+    slots[1, 3:-1] = -1
+    for fixed in (0, 577):
+        inputs = k[:, :fixed], v[:, :fixed], kr, vr, slots
+        expected = pytorch_paged_gqa_decode(q, *inputs)
+        for splits in (1, 4, 8, None):
+            actual = triton_paged_gqa_decode(q, *inputs, num_splits=splits)
+            assert (actual.float() - expected.float()).abs().max() < tolerance
+            if not fixed:
+                assert actual[0, 0].eq(0).all()
+            with pytest.raises(ValueError, match="single query"):
+                triton_paged_gqa_decode(q.expand(-1, -1, 2, -1), *inputs, num_splits=splits)
+    with pytest.raises(ValueError, match="num_splits"):
+        triton_paged_gqa_decode(q, *inputs, num_splits=3)
+
+
+@_CUDA
+@pytest.mark.parametrize("dtype,heads", [(torch.float32, 12), (torch.bfloat16, 16)])
+def test_cuda_graph_gpu_decode_parity(dtype, heads):
+    pytest.importorskip("triton")
+    from hegelkv.v4.track2_triton_offload import _SparseDecodeGraph, _tree
+
+    torch.manual_seed(79)
+    layers, fixed, pages, top_k = 3, 576, 65, 8
+    kv = torch.randn(layers, 2, 2, fixed + pages * 64, 128, device="cuda", dtype=dtype)
+    remote = kv[:, :, :, fixed:].unflatten(3, (pages, 64))
+    trees = [_tree(k) for k in remote[:, 0]]
+    queries = torch.randn(3, layers, heads, 128, device="cuda", dtype=dtype)
+    graph = _SparseDecodeGraph(queries[0], trees, top_k, kv, fixed)
+    # A capture that reuses the warmup query will fail on both subsequent tokens.
+    for step in queries[1:]:
+        routes, result = graph.replay(step)
+        for i, q in enumerate(step):
+            expected_pages, _ = triton_hiertree_beam_route(q, trees[i], top_k)
+            assert torch.equal(routes[i], expected_pages)
+            expected = triton_paged_gqa_decode(q, *kv[i, :, :, :fixed], *remote[i], expected_pages)
+            if dtype == torch.float32:
+                assert torch.equal(result[i], expected)
+            else:
+                assert (result[i].float() - expected.float()).abs().max() < 1e-3
+
+
+@_CUDA
 def test_triton_envelope_masked_candidates():
     pytest.importorskip("triton")
     torch.manual_seed(8)
@@ -441,12 +590,16 @@ def test_triton_hiertree_beam_parity(pages, beam):
     torch.manual_seed(13)
     q = torch.randn(1, 12, 3, 128, device="cuda")
     bounds = torch.randn(1, 2, 2 * pages, 2, 128, device="cuda")
-    ids = torch.arange(1, 2 * pages, 2, device="cuda")
+    ids = torch.arange(2 * pages, device="cuda")[1::2]  # Non-contiguous physical page map.
     tree = build_quest_hiertree(bounds.amin(-2), bounds.amax(-2), ids)
     expected, nodes = _beam_search(q, tree, 8, beam)
     actual, count = triton_hiertree_beam_route(q, tree, 8, beam)
     assert torch.equal(actual, expected)
     assert torch.equal(count, nodes)
+    out = torch.empty_like(expected)
+    fast, count = triton_hiertree_beam_route(q, tree, 8, beam, track_count=False, out=out)
+    assert count is None and fast is out
+    assert torch.equal(fast, expected)
 
 
 @_CUDA
@@ -523,8 +676,10 @@ def test_systems_locality_and_oom(monkeypatch):
     json.dumps(rows, allow_nan=False)
     assert len(rows) == 6
     assert all(row["status"] == "OOM" for row in rows[:3])
+    assert all(row["use_cuda_graph"] is False for row in rows[:3])
     for row, target in zip(rows[3:], (0., .75, .90)):
         assert row["status"] == "OK"
+        assert row["use_cuda_graph"] is True and row["cuda_step_ms"] > 0
         assert row["hit_rate"] == target
         assert row["lru_hits"] + row["lru_misses"] == 2 * 16 * 5
         assert row["pcie_bytes"] == row["lru_misses"] * 65536
