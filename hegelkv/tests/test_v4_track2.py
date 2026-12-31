@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -74,6 +75,61 @@ def test_rope_delta_rotation_exact(dtype, tolerance):
         shifted = rotate_keys_delta(cached, delta, inv_freq)
         assert shifted.dtype == dtype
         assert (shifted.float() - rope(new)).abs().max() < tolerance
+
+
+@pytest.mark.parametrize("dtype,tolerance", [(torch.float32, 1e-4), (torch.bfloat16, .05)])
+def test_qwen2_rope_delta_at_16k(dtype, tolerance):
+    torch.manual_seed(44)
+    dim, theta = 128, 1_000_000.
+    inv_freq = 1. / theta ** (torch.arange(0, dim, 2).float() / dim)
+    keys = torch.randn(2, 64, dim, dtype=torch.float64)
+    pairs = torch.complex(*keys.chunk(2, -1))
+
+    def direct(pos):
+        # Use the model's stored frequencies and form both absolute phases in FP64.
+        rotated = pairs * torch.exp(1j * (pos[:, None] * inv_freq.double()))
+        return torch.cat((rotated.real, rotated.imag), -1)
+
+    old, new = torch.arange(15744, 15808), torch.arange(64, 128)
+    # Quantizing the physical cache to BF16 irreversibly loses information.
+    # Compare both dtypes to the same unquantized direct rotation.
+    cached = direct(old).to(dtype)
+    shifted = rotate_keys_delta(cached, new - old, inv_freq)
+    assert shifted.dtype == dtype
+    assert (shifted.double() - direct(new)).abs().max() < tolerance
+
+
+@pytest.mark.parametrize("top_k,expected", [(0, []), (2, [7, 1])])
+def test_forced_page_budget_after_filtering(tiny, top_k, expected):
+    state = tiny.prefill_prefix(list(range(71)), excluded_pages={4})
+    reader = RecompressedSparseQwenEngine(tiny)
+    for policy in ("baseline_physical_pos", "recomp_contiguous_all"):
+        result = reader.generate_recompressed(
+            state, [9, 8], policy=policy, top_k=top_k, max_new_tokens=1,
+            forced_pages=[4, 7, 7, 0, 1, 6],
+        )
+        assert result["forced_pages"] == expected
+        assert result["effective_top_k"] == len(expected)
+        assert all(ids == sorted(expected) for ids in result["selected_pages_union"].values())
+
+
+@_CUDA
+def test_decode_peak_excludes_prior_allocations():
+    engine = SparseQwenEngine(_tiny(1).model.cuda(), page_size=4, local_window=8)
+    state = engine.prefill_prefix(list(range(39)))
+    reader = RecompressedSparseQwenEngine(engine)
+    for method, policy in [("full_kv", "baseline_physical_pos"),
+                           ("forced_pages", "recomp_contiguous_all")]:
+        scratch = torch.empty(32 * 2**20, device=engine.device, dtype=torch.uint8)
+        previous_peak = torch.cuda.max_memory_allocated(engine.device) / 2**20
+        del scratch
+        resident = torch.cuda.memory_allocated(engine.device) / 2**20
+        result = reader.generate_recompressed(
+            state, [1, 2], method=method, policy=policy, forced_pages=[1], max_new_tokens=2,
+        )
+        assert result["prefill_alloc_mb"] == resident
+        assert 0 < resident <= result["decode_peak_vram_mb"] < previous_peak
+        assert result["decode_peak_vram_mb"] == result["peak_vram_mb"]
 
 
 @pytest.mark.parametrize("method", ["forced_pages", "snapkv", "quest_hiertree"])
@@ -204,6 +260,12 @@ def test_recompress_cli_r6_evicted(monkeypatch):
         assert cohort["prefix_count"] == 1
         assert [row["world"] for row in cohort["records"]] == [0, 1]
         assert "paired_both_worlds_exact" in cohort["summary"]
+        assert cohort["summary"]["max_decode_peak_vram_mb"] == 0
+        assert cohort["summary"]["max_prefill_alloc_mb"] == 0
+        for row in cohort["records"]:
+            for prediction in (row, row["unrelated"]):
+                assert prediction["effective_top_k"] == 1
+                assert prediction["prefill_alloc_mb"] == prediction["decode_peak_vram_mb"] == 0
 
 
 def test_no_eligible_remote_pages(tiny):
@@ -220,6 +282,39 @@ def test_no_eligible_remote_pages(tiny):
         assert actual["max_abs_pos"] == 15
 
 
+def test_saved_route_provenance():
+    from hegelkv.v4.run_track2 import _digests, _load_routes
+
+    path = Mock(spec=Path)
+    row = dict(benchmark="r6_evicted", length=1024, arm="b1_symtree", seed=3,
+               pair_id=0, world=0, selected_page=1, **_digests([12], [34]))
+    report = dict(split="test", seed=1, details=[row])
+    key = ("r6_evicted", 1024, "b1_symtree", 3)  # Writer and dataset seeds differ.
+    path.read_text.return_value = json.dumps(report)
+    assert _load_routes(path, 1)[key][0, 0] == row
+
+    for field in ("split", "seed", "prefix_sha256", "question_sha256"):
+        incomplete = dict(report, details=[row.copy()])
+        source = incomplete if field in report else incomplete["details"][0]
+        del source[field]
+        path.read_text.return_value = json.dumps(incomplete)
+        with pytest.raises(ValueError, match=field):
+            _load_routes(path, 1)
+        assert key in _load_routes(path, 1, allow_unverified_routes=True)
+        source[field] = None  # The override permits omissions only.
+        path.read_text.return_value = json.dumps(incomplete)
+        with pytest.raises(ValueError, match=field):
+            _load_routes(path, 1, allow_unverified_routes=True)
+    path.read_text.return_value = json.dumps([row])
+    with pytest.raises(ValueError, match="split"):
+        _load_routes(path, 1)
+    assert key in _load_routes(path, 1, allow_unverified_routes=True)
+    for mismatch in (dict(split="dev"), dict(seed=2), dict(seed=True)):
+        path.read_text.return_value = json.dumps({**report, **mismatch})
+        with pytest.raises(ValueError, match="mismatch"):
+            _load_routes(path, 1, allow_unverified_routes=True)
+
+
 def test_frozen_r6_route_replay():
     from hegelkv.sota_bench.datasets import load_r6_items
     from hegelkv.sota_bench.run_sota_eval import _load_model
@@ -234,8 +329,56 @@ def test_frozen_r6_route_replay():
     assert _forced(item, state, "m4_vanilla", dict(row, selected_page=-1)) == []
     with pytest.raises(ValueError, match="ineligible"):
         _forced(item, state, "b1_symtree", dict(row, selected_page=item.directive_page))
-    with pytest.raises(ValueError, match="question_sha256"):
-        _forced(item, state, "m4_vanilla", dict(row, question_sha256="wrong"))
+    for field in ("prefix_sha256", "question_sha256"):
+        missing = row.copy()
+        del missing[field]
+        with pytest.raises(ValueError, match=field):
+            _forced(item, state, "m4_vanilla", missing)
+        assert _forced(item, state, "m4_vanilla", missing, allow_unverified_routes=True) == [page]
+        mismatch = {**row, field: "wrong", "selected_page": -1}
+        for allow in (False, True):
+            with pytest.raises(ValueError, match=field):
+                _forced(item, state, "m4_vanilla", mismatch, allow_unverified_routes=allow)
+
+
+@pytest.mark.parametrize("decode", [pytorch_paged_gqa_decode, triton_paged_gqa_decode])
+@pytest.mark.parametrize("length", [0, 2])
+def test_paged_decode_requires_one_query(decode, length):
+    q = torch.ones(1, 2, length, 64)
+    fixed = torch.ones(1, 2, 64)
+    remote = torch.ones(1, 1, 2, 64)
+    with pytest.raises(ValueError, match="single query"):
+        decode(q, fixed, fixed, remote, remote, torch.tensor([[0], [0]]))
+
+
+@pytest.mark.parametrize("device,decode", [
+    ("cpu", pytorch_paged_gqa_decode),
+    pytest.param("cuda", triton_paged_gqa_decode, marks=_CUDA),
+])
+def test_paged_decode_int64_slots_and_empty_rows(device, decode):
+    if device == "cuda":
+        pytest.importorskip("triton")
+    q = torch.ones(1, 4, 1, 64, device=device)
+    fixed = q.new_empty(1, 0, 64)
+    keys = q.new_zeros(1, 2, 8, 64)
+    values = torch.ones_like(keys)
+    values[:, 1] = 2.
+    slots = torch.tensor([[2**32, -1], [-(2**32), 2], [2**32, 1], [-1, 0]],
+                         device=device, dtype=torch.int64)
+    actual = decode(q, fixed, fixed, keys, values, slots)
+    expected = q.new_tensor([0., 0., 2., 1.]).view(1, 4, 1, 1)
+    torch.testing.assert_close(actual, expected.expand_as(q))
+
+
+def test_pytorch_paged_decode_surfaces_nonfinite_scores():
+    q = torch.ones(4, 64)
+    fixed = torch.empty(1, 0, 64)
+    keys = torch.zeros(1, 3, 2, 64)
+    keys[0, :, 0, 0] = torch.tensor([torch.nan, torch.inf, -torch.inf])
+    slots = torch.tensor([[0], [1], [2], [-1]])
+    actual = pytorch_paged_gqa_decode(q, fixed, fixed, keys, torch.ones_like(keys), slots)
+    assert actual[:3].isnan().all()
+    assert actual[3].eq(0).all()
 
 
 def test_pytorch_paged_gqa_masked_slots():
@@ -353,11 +496,13 @@ def test_offloaded_decode_with_distinct_head_routes():
     torch.manual_seed(33)
     fixed = torch.randn(2, 2, 39, 64, device="cuda")
     k, v = torch.randn(2, 2, 64, 16, 64, device="cuda")
-    q = torch.randn(1, 12, 2, 64, device="cuda")
+    q = torch.randn(1, 12, 1, 64, device="cuda")
     for capacity in (4, 64):
         store = OffloadedPagedKVStore(1, 64, page_size=16, fixed_tokens=39, head_dim=64,
                                       hot_cache_slots=capacity, dtype=torch.float32)
         store.load_layer(0, k, v, fixed=fixed)
+        with pytest.raises(ValueError, match="single query"):
+            store.decode_layer(0, q.expand(-1, -1, 2, -1), 4)
         pages, _ = _beam_search(q, store.trees[0], 4, 8)
         assert pages.unique().numel() > 4
         expected = pytorch_paged_gqa_decode(q, *fixed, k, v, pages)
