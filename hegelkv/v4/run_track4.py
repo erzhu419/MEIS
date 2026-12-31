@@ -21,7 +21,10 @@ from hegelkv.v4.track4_quotient_fiber import TRACK4_ARMS, build_track4_arm
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arm", choices=TRACK4_ARMS, required=True)
+    parser.add_argument(
+        "--arm", choices=TRACK4_ARMS, required=True,
+        help="Compare t4_contract_only with t4_contract_off_matched to isolate contraction.",
+    )
     parser.add_argument("--regime", choices=("r3_compact_ood", "r4"), required=True)
     parser.add_argument("--train-len", type=int, default=512)
     parser.add_argument("--eval-lens", type=int, nargs="+")
