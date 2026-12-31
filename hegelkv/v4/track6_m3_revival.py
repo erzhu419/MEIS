@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from hegelkv.executor import HegelKVExecutor, _DeltaMemory
 from hegelkv.interface import Config
 from hegelkv.modules.m3_hegel import FourStageCUSUMTrigger, _decision_relevance
-from remapkv.benchmark import Context, D_CTX, _Q_CTX, _SURFACES
+from remapkv.benchmark import Context, D_CTX, _SURFACES, _basis
 from remapkv.core import (
     deadzone_gate, diagonal_support, gram_support_cholesky, guarded_directional_innovation,
     signed_norm,
@@ -25,6 +25,17 @@ SLICES = (
     "cond7_quoted_hyp_rej", "noise_1000_to_1", "sustained_vs_spike",
     "correlated_keys_contradiction",
 )
+
+
+class NativeTrace(NamedTuple):
+    """Per-event scores from the actual native write recurrence."""
+
+    direct: Tensor
+    commit: Tensor
+    alpha: Tensor
+    waiting: Tensor
+    three: Tensor
+    persistence: Tensor
 
 
 class RevivedM3CUSUMTrigger(FourStageCUSUMTrigger):
@@ -44,12 +55,15 @@ class RevivedM3CUSUMTrigger(FourStageCUSUMTrigger):
             raise ValueError("expected 0 <= tau_dz < 1 and positive eps")
         self.use_diag_gram, self.disable_deadzone = use_diag_gram, disable_deadzone
         self.tau_dz, self.eps = tau_dz, eps
+        self.pending_threshold = tau_dz
         d = cfg.state_dim
         self.elig_net = nn.Sequential(nn.Linear(d + 3, 32), nn.GELU(), nn.Linear(32, 1))
         # Both polarities of a strong utterance are direct candidates. Weak
         # observations need persistence. The cue strength is learned jointly
         # with probe relevance and the signed context coordinates.
         self.direct_net = nn.Linear(d + 2, 1)
+        self.native_steps: list[NativeTrace] | None = None
+        self.zero_persistence = False
         with torch.no_grad():
             self.elig_net[-1].bias.fill_(1.0)
             self.direct_net.weight.zero_()
@@ -75,9 +89,10 @@ class RevivedM3CUSUMTrigger(FourStageCUSUMTrigger):
 
     def _page(
         self, state: Mapping[str, Tensor], k: Tensor, direction: Tensor, z: Tensor,
-    ) -> tuple[Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         if self.disable_cusum:
-            return torch.zeros_like(z), torch.ones_like(z)
+            empty = torch.zeros_like(z, dtype=torch.bool)
+            return torch.zeros_like(z), torch.ones_like(z), empty, empty
         d = k.size(-1)
         keys, values, shocks = state["trigger.pending"].split((d, d, 1), dim=-1)
         # Require the same address AND direction. Replaying at most two
@@ -91,7 +106,7 @@ class RevivedM3CUSUMTrigger(FourStageCUSUMTrigger):
                 cusum = torch.where(include, F.relu(cusum + shocks[:, i, 0] - self.kappa), cusum)
         s = F.relu(cusum + z - self.kappa)
         persistence = three * torch.sigmoid((s - self.h_thr) / self.temperature)
-        return s, persistence
+        return s, persistence, last, three
 
     def _step(
         self, event_k: Tensor, event_v: Tensor, event_ctx: Tensor, state: Mapping[str, Tensor],
@@ -123,7 +138,9 @@ class RevivedM3CUSUMTrigger(FourStageCUSUMTrigger):
             weight = 0.5 + 0.5 * (r_local / (r_core + self.eps)).clamp_max(1)
             # 2. Use lagged noise only and bound each Page contribution.
             z = weight * (r_core / noise.clamp_min(self.eps)).clamp_max(3)
-            s, persistence = self._page(state, k, direction, z)
+            s, persistence, last, three = self._page(state, k, direction, z)
+            if self.zero_persistence:
+                persistence = torch.zeros_like(persistence)
             # 3. Simulate the rank-one edit on prefix probes, including winner reversals.
             impact = torch.zeros_like(z)
             if not self.disable_decision_rel and probes.size(1):
@@ -152,8 +169,13 @@ class RevivedM3CUSUMTrigger(FourStageCUSUMTrigger):
 
         noop = alpha == 0
         candidate = torch.cat((k, direction, z[:, None]), -1)
-        pending = torch.stack((state["trigger.pending"][:, 1], candidate), dim=1)
-        waiting = valid_k & valid_v & (raw.sigmoid() > self.tau_dz) & (logits.sigmoid() <= self.tau_dz)
+        # A mismatch starts a fresh run of one. In particular B,A must
+        # discard B immediately, even before the next observation arrives.
+        previous = torch.where(last[:, None], state["trigger.pending"][:, 1], 0.0)
+        pending = torch.stack((previous, candidate), dim=1)
+        waiting = valid_k & valid_v & (raw.sigmoid() > self.pending_threshold) & (logits.sigmoid() <= self.tau_dz)
+        if self.native_steps is not None:
+            self.native_steps.append(NativeTrace(direct, logits, alpha, waiting, three, persistence))
         updated = {
             "trigger.pending": torch.where(waiting[:, None, None], pending, 0.0),
             "trigger.has_pred": state["trigger.has_pred"] | ~noop,
@@ -191,12 +213,62 @@ class _MaskedDeltaMemory(_DeltaMemory):
         return out, aux, diag
 
 
+class _NativeR2(HegelKVExecutor):
+    def _event_stream(self, batch, h_ctrl, cut):
+        # Preserve the native event schedule and value features. Give the
+        # key and cue projections their own causal taps instead of projecting
+        # the endpoint three times. All events use the same redacted vectors.
+        (_, v, _), pos, counts, resets = super()._event_stream(batch, h_ctrl, cut)
+        rows = torch.arange(len(pos), device=pos.device)[:, None]
+        d = self.cfg.state_dim
+
+        def lagged(lag: int, head: int) -> Tensor:
+            x = h_ctrl[rows, (pos - lag).clamp_min(0)]
+            block = slice(head * d, (head + 1) * d)
+            return F.linear(x, self.events.weight[block], self.events.bias[block]).masked_fill(
+                (pos < lag)[..., None], 0)
+
+        # Compare innovations on the same unit scale as the synthetic
+        # observations. A symbol's projected norm must not set its authority.
+        return (lagged(1, 0), F.normalize(v, dim=-1, eps=1e-6), lagged(2, 2)), pos, counts, resets
+
+    def scored_forward(self, public, *, return_trace=False, zero_persistence=False):
+        """Scope optional scores and counterfactual to one public-only forward."""
+        trigger = self.trigger
+        if not isinstance(trigger, RevivedM3CUSUMTrigger):
+            return self(public, return_trace=return_trace), None
+        steps = []
+        trigger.native_steps = None if zero_persistence else steps
+        trigger.zero_persistence = zero_persistence
+        try:
+            result = self(public, return_trace=return_trace)
+        finally:
+            trigger.native_steps = None
+            trigger.zero_persistence = False
+        trace = NativeTrace(*(torch.stack(col, 1) for col in zip(*steps))) if steps else None
+        return result, trace
+
+
 def build_r2_model(arm: str, cfg: Config) -> HegelKVExecutor:
     # A different number of trigger parameters must not change the initial
     # weights of the shared frontend, directory or answer heads.
     with torch.random.fork_rng(devices=[]):
         trigger = build_trigger(arm, cfg)
-    return HegelKVExecutor(cfg, trigger=trigger, memory=_MaskedDeltaMemory(cfg))
+        if isinstance(trigger, RevivedM3CUSUMTrigger):
+            # Native projected feature norm carries no authority. Give
+            # the causal context projection a gradient from the first step.
+            with torch.no_grad():
+                trigger.direct_net.weight[0, :-2].normal_(std=0.1)
+                trigger.direct_net.weight[0, -2:].zero_()
+                trigger.direct_net.bias.fill_(-2.0)
+                trigger.elig_net[-1].bias.zero_()
+            # Native churn raises the lagged noise scale to roughly one
+            # residual. Require one net unit of Page evidence across the run.
+            trigger.h_thr = 1.0
+            # A below-majority candidate cannot support a durable write
+            # even with perfect confidence. Exclude it from Page replay.
+            trigger.pending_threshold = (1 + trigger.tau_dz) / 2
+    return _NativeR2(cfg, trigger=trigger, memory=_MaskedDeltaMemory(cfg))
 
 
 class StreamInputs(NamedTuple):
@@ -272,7 +344,15 @@ def sample_stream(
     noise = torch.randn(*context.shape, D_CTX, generator=rng)
     noise[..., :2] *= 0.12
     noise[..., 2:] *= 0.35
-    cues = (_SURFACES[context, template] + noise) @ _Q_CTX.T
+    # Each scene has its own orthogonal frame, shared across worlds and time.
+    # Mix the two latent channels with a nuisance pair using the same 2D
+    # rotation. This preserves the dot product of the two columns, while no
+    # coordinate projects onto their sum or difference. Remix the rest freely.
+    frame_rng = torch.Generator().manual_seed(3 * seed + ("train", "test", "ood").index(split))
+    latent = _SURFACES[context, template] + noise
+    pair = _basis(b, 2, frame_rng)[:, None, None] @ latent[..., :4].unflatten(-1, (2, 2))
+    nuisance = latent[..., 4:] @ _basis(b, D_CTX - 4, frame_rng)[:, None]
+    cues = torch.cat((pair.flatten(-2), nuisance), dim=-1)
     if slice_name == "sustained_vs_spike":
         # Weak observations carry no authority to revise on their own. The
         # two histories have identical cues at ALL positions.
