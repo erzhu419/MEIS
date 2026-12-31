@@ -4,11 +4,15 @@ With the tail anchored, sink keys stay at zero and remote keys move up to the
 tail. Relative query-to-remote and query-to-local gaps then match contiguous
 packing for an intact tail. A common translation cancels in R(q)^T R(k), so
 this tests the effect of retaining large absolute positions and the original
-sink distance. It does not undo contextualization during physical prefill.
+sink distance. Only recomp_reprefill_selected recomputes contextualized KV
+from the raw sink, selected remote pages and local tail.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass
+from operator import index
 from time import perf_counter
 from typing import Any, Literal, Sequence, get_args
 
@@ -21,7 +25,8 @@ from ..sota_bench.sparse_qwen import (
 
 
 Policy = Literal["baseline_physical_pos", "recomp_contiguous_all",
-                 "recomp_remote_pack_to_tail", "recomp_head_adaptive"]
+                 "recomp_remote_pack_to_tail", "recomp_head_adaptive",
+                 "recomp_reprefill_selected"]
 POLICIES = get_args(Policy)
 _Ids = Sequence[int] | Tensor
 
@@ -229,6 +234,80 @@ class _RecompressedOnline(_Online):
         return result.unsqueeze(0).to(q.dtype)
 
 
+class _QuestionSelector(_Online):
+    def attend(self, i: int, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        # Quest-decode uses a dense multi-token prompt. Probe its final query
+        # without ever feeding a generated token into the physical selector.
+        if self.method == "quest_decode" and i >= self.early and q.size(2) > 1:
+            self.record(i, self.select(i, q[:, :, -1:], prompt=True), prompt=True)
+        return super().attend(i, q, k, v)
+
+
+def _reprefill_pages(
+    engine: SparseQwenEngine, state: PrefixState, question_ids: _Ids, method: str, top_k: int,
+    forced_pages: Sequence[int] | None, beam_width: int | None, dense_early_layers: int | None,
+    obs_window: int, page_cap: int | None,
+) -> tuple[list[int], float]:
+    """Select one chronological route using only the original prefix and question."""
+    cap = 2 * top_k if page_cap is None else page_cap
+    if top_k < 0 or cap < 0:
+        raise ValueError("top_k and reprefill_page_cap must be nonnegative")
+    if method == "streaming_llm":
+        return [], 0.
+    if method == "forced_pages":
+        # Filter before consuming budget. Avoid materializing all L/P eligible IDs.
+        pages: set[int] = set()
+        for raw in (forced_pages if forced_pages is not None else ()):
+            if len(pages) == top_k:
+                break
+            # Scalar tensor indices must compare by value in both sets.
+            page = index(raw)
+            if engine.sink_pages <= page < state.n_remote and page not in state.excluded_pages:
+                pages.add(page)
+        return sorted(pages), 0.
+    if method == "full_kv":
+        # All eligible pages tie, so take the earliest ones within the same cap.
+        return state.eligible_page_ids[:cap].tolist(), float(state.n_eligible_remote)
+
+    selector = _QuestionSelector(state, engine.heads, method, top_k, None, beam_width,
+                                 dense_early_layers, obs_window)
+    ids, pos = engine._inputs(question_ids, None, state.next_position)
+    engine._forward(selector, ids, pos, last_only=True)
+    # Each (layer, head) votes once per page on the final question query.
+    # SnapKV supplies the frozen observation-window route, dense layers abstain.
+    routes = torch.cat([row.flatten() for row in selector.last.values()]).tolist()
+    votes = Counter(p for p in routes if p >= 0)
+    ranked = sorted(votes, key=lambda p: (-votes[p], p))
+    return sorted(ranked[:cap]), selector.j_rt()
+
+
+def _compact_prefix_ids(
+    state: PrefixState, prefix_ids: _Ids, selected_pages: Sequence[int], sink_pages: int,
+) -> _Ids:
+    """Gather by physical position, keeping repeated token values intact."""
+    if isinstance(prefix_ids, Tensor):
+        if prefix_ids.ndim == 2 and prefix_ids.size(0) == 1:
+            prefix_ids = prefix_ids[0]
+        if prefix_ids.ndim != 1:
+            raise ValueError("expected prefix_ids with shape [T] or [1,T]")
+    if len(prefix_ids) != state.prefix_len:
+        raise ValueError("prefix_ids length must match the physical prefix")
+    if state.excluded_pages.intersection(selected_pages):
+        raise ValueError("selected pages include an excluded page")
+    if any(page < sink_pages or page >= state.n_remote for page in selected_pages):
+        raise ValueError("selected page outside the remote region")
+    # fixed_tokens already omits exclusions in either boundary and counts
+    # overlapping sink and tail positions only once, even for short prefixes.
+    fixed = state.fixed_tokens.tolist()
+    p = state.page_size
+    cut = bisect_left(fixed, state.n_remote * p)
+    remote = [page * p + offset for page in selected_pages for offset in range(p)]
+    indices = fixed[:cut] + remote + fixed[cut:]
+    if isinstance(prefix_ids, Tensor):
+        return prefix_ids.index_select(0, prefix_ids.new_tensor(indices, dtype=torch.long))
+    return [prefix_ids[i] for i in indices]
+
+
 class RecompressedSparseQwenEngine:
     """Reuse the frozen projections, routing and prefix. Each call owns its online state.
 
@@ -244,10 +323,12 @@ class RecompressedSparseQwenEngine:
         policy: Policy = "baseline_physical_pos", method: str = "forced_pages",
         top_k: int = 4, forced_pages: Sequence[int] | None = None, beam_width: int | None = None,
         dense_early_layers: int | None = None, obs_window: int = 32, position_ids: _Ids | None = None,
+        prefix_ids: _Ids | None = None, reprefill_page_cap: int | None = None,
     ) -> dict[str, Any]:
         """Return all causal question logits and the generation diagnostics."""
         return self._run(prefix_state, question_ids, policy, method, top_k, forced_pages,
-                         beam_width, dense_early_layers, obs_window, position_ids, 0, ())
+                         beam_width, dense_early_layers, obs_window, position_ids, 0, (),
+                         prefix_ids, reprefill_page_cap)
 
     def generate_recompressed(
         self, prefix_state: PrefixState, question_ids: _Ids, *,
@@ -255,12 +336,15 @@ class RecompressedSparseQwenEngine:
         top_k: int = 4, max_new_tokens: int = 16, forced_pages: Sequence[int] | None = None,
         beam_width: int | None = None, dense_early_layers: int | None = None,
         stop_token_ids: Sequence[int] | None = None, obs_window: int = 32,
-        position_ids: _Ids | None = None,
+        position_ids: _Ids | None = None, prefix_ids: _Ids | None = None,
+        reprefill_page_cap: int | None = None,
     ) -> dict[str, Any]:
         """Greedy decoding with per-call CUDA memory measurements in MiB.
 
-        prefill_alloc_mb includes the resident model and prefix. decode_peak_vram_mb
-        is the absolute peak during this question and its generated tokens.
+        prefill_alloc_mb includes the resident model and both prefixes when
+        re-prefilling. decode_peak_vram_mb is the absolute peak during the
+        online question and greedy steps. Re-prefill reports physical page IDs,
+        with separate timings for route extraction and compact prefix creation.
         """
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
@@ -271,17 +355,54 @@ class RecompressedSparseQwenEngine:
             stop_token_ids = [eos] if isinstance(eos, int) else eos or ()
         return self._run(prefix_state, question_ids, policy, method, top_k, forced_pages,
                          beam_width, dense_early_layers, obs_window, position_ids, max_new_tokens,
-                         stop_token_ids)
+                         stop_token_ids, prefix_ids, reprefill_page_cap)
+
+    def _reprefill(
+        self, state: PrefixState, prefix_ids: _Ids, question_ids: _Ids, method: str, top_k: int,
+        forced_pages: Sequence[int] | None, beam_width: int | None, dense_early_layers: int | None,
+        obs_window: int, page_cap: int | None,
+    ) -> tuple[SparseQwenEngine, PrefixState, dict[str, Any]]:
+        engine = self.engine
+        start = engine._time()
+        pages, j_rt = _reprefill_pages(engine, state, question_ids, method, top_k, forced_pages,
+                                       beam_width, dense_early_layers, obs_window, page_cap)
+        routed = engine._time()
+        tokens = _compact_prefix_ids(state, prefix_ids, pages, engine.sink_pages)
+        reader = SparseQwenEngine(engine.model, engine.tokenizer, page_size=state.page_size,
+                                  sink_pages=engine.sink_pages, local_window=len(tokens))
+        compact = reader.prefill_prefix(tokens)
+        elapsed = (reader._time() - routed) * 1000
+        # Every compact head now attends to the same original physical pages.
+        heads = {i: [pages.copy() for _ in range(engine.heads)] for i in range(len(state.layers))}
+        diagnostics = dict(
+            reprefill_route_ms=(routed - start) * 1000, reprefill_ms=elapsed,
+            compact_prefix_len=compact.prefix_len, prefill_ms=state.prefill_ms,
+            selected_pages_last=heads, selected_pages_union={i: pages.copy() for i in heads},
+            late_layer_query_pages={i: rows for i, rows in heads.items() if 20 <= i <= 27},
+            forced_pages=pages if method == "forced_pages" else None,
+            effective_top_k=len(pages), n_eligible_remote=state.n_eligible_remote, j_rt=j_rt,
+        )
+        return reader, compact, diagnostics
 
     @torch.inference_mode()
     def _run(self, state: PrefixState, question_ids: _Ids, policy: Policy,
              method: str, top_k: int, forced_pages: Sequence[int] | None, beam_width: int | None,
              dense_early_layers: int | None, obs_window: int, position_ids: _Ids | None,
-             limit: int, stops: Sequence[int]) -> dict[str, Any]:
+             limit: int, stops: Sequence[int], prefix_ids: _Ids | None,
+             reprefill_page_cap: int | None) -> dict[str, Any]:
         engine = self.engine
         if policy != "baseline_physical_pos" and (
                 position_ids is not None or state.next_position.item() != state.prefix_len):
             raise ValueError("recompression requires standard physical position IDs")
+        diagnostics = {}
+        if policy == "recomp_reprefill_selected":
+            if prefix_ids is None:
+                raise ValueError("recomp_reprefill_selected requires prefix_ids")
+            engine, state, diagnostics = self._reprefill(
+                state, prefix_ids, question_ids, method, top_k, forced_pages, beam_width,
+                dense_early_layers, obs_window, reprefill_page_cap,
+            )
+            method = "full_kv"
         prefill_alloc = 0
         if engine.device.type == "cuda":
             torch.cuda.synchronize(engine.device)
@@ -334,6 +455,7 @@ class RecompressedSparseQwenEngine:
             recomp_ms=run.ms + sum(a.elapsed_time(b) for a, b in run.events),
             max_abs_pos=absolute, max_rel_pos=relative,
         )
+        result.update(diagnostics)
         if not limit:
             result["logits"] = logits
         return result

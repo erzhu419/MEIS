@@ -1,4 +1,4 @@
-"""Evaluate selected-page RoPE layouts or benchmark all-layer sparse decode.
+"""Evaluate selected-page RoPE layouts and re-prefill or benchmark all-layer sparse decode.
 
 Run with python -m hegelkv.v4.run_track2. Saved R6 routes use the T5 report's
 dataset split and seed, with prefix_sha256 and question_sha256 on each details
@@ -124,11 +124,12 @@ def _forced(item: _Item, state: PrefixState, method: str, route: _Row | None, *,
 
 def _record(reader: RecompressedSparseQwenEngine, state: PrefixState, item: _Item,
             method: str, policy: Policy, forced: list[int] | None, top_k: int,
-            max_new_tokens: int) -> _Row:
+            max_new_tokens: int, reprefill_page_cap: int | None = None) -> _Row:
     def generate(ids: list[int], pages: list[int] | None) -> _Row:
         result = reader.generate_recompressed(
             state, ids, policy=policy, method="forced_pages" if pages is not None else method,
             forced_pages=pages, top_k=top_k, max_new_tokens=max_new_tokens,
+            prefix_ids=item.prefix_ids, reprefill_page_cap=reprefill_page_cap,
         )
         union = result.pop("selected_pages_union")
         result.pop("selected_pages_last")
@@ -211,7 +212,8 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
                 for policy in args.policies:
                     # generate_recompressed resets the CUDA peak for each live and control call.
                     records[method, seed, policy].append(
-                        _record(reader, state, item, method, policy, forced, args.top_k, n_tokens)
+                        _record(reader, state, item, method, policy, forced, args.top_k, n_tokens,
+                                args.reprefill_page_cap)
                     )
         del state
     reports = []
@@ -224,6 +226,10 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
         else:
             summary = _summary(suite, rows)
         summary.update(mean_recomp_ms=fmean(r["recomp_ms"] for r in rows),
+                       mean_reprefill_route_ms=fmean(r.get("reprefill_route_ms", 0.) for r in rows),
+                       mean_reprefill_ms=fmean(r.get("reprefill_ms", 0.) for r in rows),
+                       mean_compact_prefix_len=(fmean(r["compact_prefix_len"] for r in rows)
+                                                if policy == "recomp_reprefill_selected" else None),
                        max_decode_peak_vram_mb=summary["max_peak_vram_mb"],
                        max_prefill_alloc_mb=max(r["prefill_alloc_mb"] for r in rows),
                        max_rel_pos=max(r["max_rel_pos"] for r in rows),
@@ -272,6 +278,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--allow-unverified-routes", action="store_true",
                         help="accept missing split, dataset seed or token digests in legacy R6 routes")
     parser.add_argument("--top-k", type=int, default=16)
+    parser.add_argument("--reprefill-page-cap", type=int,
+                        help="maximum voted remote pages for re-prefill (default twice --top-k)")
     parser.add_argument("--max-new-tokens", type=int)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--data-dir", type=Path, help="data root, cleaned KU JSON or NoLiMa directory")
@@ -303,6 +311,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.eval_pairs is not None and (args.eval_pairs < 0 or
                                             (args.eval_pairs == 0 and args.suite != "longmemeval_ku")):
             parser.error("use a positive --eval-pairs or 0 for all KU items")
+        if args.reprefill_page_cap is not None and args.reprefill_page_cap < 0:
+            parser.error("--reprefill-page-cap must be nonnegative")
         if args.top_k < 0 or min(args.eval_lens or [1]) < 1 or (
                 args.max_new_tokens is not None and args.max_new_tokens < 1):
             parser.error("invalid page budget or sequence length")

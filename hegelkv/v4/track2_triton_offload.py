@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
 import gc
 import os
 from pathlib import Path
@@ -13,7 +15,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..sota_bench.sparse_qwen import QuestTree, _beam_search, build_quest_hiertree
+from ..sota_bench.sparse_qwen import QuestLevel, QuestTree, _beam_search, build_quest_hiertree
 
 try:
     import triton
@@ -29,12 +31,14 @@ def _require_triton() -> None:
 
 if triton is not None:
     @triton.jit
-    def _paged_decode(
+    def _paged_decode_splitk(
         Q, KF, VF, KR, VR, SLOTS, OUT, group, n_fixed, n_slots, budget,
         kfh, kfn, kfd, vfh, vfn, vfd, krh, krs, krp, krd, vrh, vrs, vrp, vrd,
         SCALE: tl.constexpr, D: tl.constexpr, P: tl.constexpr, BLOCK_N: tl.constexpr,
+        SPLITS: tl.constexpr,
     ):
         row = tl.program_id(0)
+        split = tl.program_id(1)
         h = row // group
         d = tl.arange(0, D)
         q = tl.load(Q + row * D + d).to(tl.float32)
@@ -43,7 +47,7 @@ if triton is not None:
         z = 0.0
         nf = tl.cdiv(n_fixed, BLOCK_N)
         np = tl.cdiv(P, BLOCK_N)
-        for block in range(0, nf + budget * np):
+        for block in range(split, nf + budget * np, SPLITS):
             if block < nf:
                 t = block * BLOCK_N + tl.arange(0, BLOCK_N)
                 valid = t < n_fixed
@@ -69,7 +73,29 @@ if triton is not None:
             acc = acc * alpha + tl.sum(prob[:, None] * v, 0)
             z = z * alpha + tl.sum(prob, 0)
             m = new_m
-        tl.store(OUT + row * D + d, acc / tl.where(z > 0., z, 1.))
+        if SPLITS == 1:
+            tl.store(OUT + row * D + d, acc / tl.where(z > 0., z, 1.))
+        else:
+            # One aligned FP32 record per split. Empty partitions have m=-inf, z=0.
+            base = OUT + (row * SPLITS + split) * (D + 4)
+            tl.store(base + d, acc)
+            tl.store(base + D, m)
+            tl.store(base + D + 1, z)
+
+    @triton.jit
+    def _paged_decode_reduce(PARTIAL, OUT, D: tl.constexpr, SPLITS: tl.constexpr):
+        row = tl.program_id(0)
+        d = tl.arange(0, D)
+        base = PARTIAL + (row * SPLITS + tl.arange(0, SPLITS)) * (D + 4)
+        m = tl.load(base + D)
+        z = tl.load(base + D + 1)
+        acc = tl.load(base[:, None] + d[None, :])
+        # Rescale each unnormalized numerator and denominator to the row maximum.
+        row_max = tl.max(m, 0)
+        scale = tl.exp(m - tl.where(row_max == -float("inf"), 0., row_max))
+        mass = tl.sum(z * scale, 0)
+        value = tl.sum(acc * scale[:, None], 0)
+        tl.store(OUT + row * D + d, value / tl.where(mass > 0., mass, 1.))
 
     @triton.jit
     def _quest_sum(x, M: tl.constexpr, D: tl.constexpr, SMALL: tl.constexpr):
@@ -111,6 +137,15 @@ if triton is not None:
                      valid[:, None], other=0.).to(tl.float32)
         scores = _quest_sum(tl.maximum(q[None, :] * lo, q[None, :] * hi), BLOCK_M, D, SMALL)
         tl.store(OUT + row * width + m, tl.where(valid, scores, -float("inf")), m < width)
+
+    @triton.jit
+    def _quest_pages(CANDIDATES, RANK, IDS, OUT, size, width, k, nodes, stride, BLOCK: tl.constexpr):
+        # Fuse the leaf gather, physical lookup and narrow-beam padding.
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        rank = tl.load(RANK + i, i < size, other=0)
+        idx = tl.load(CANDIDATES + i // k * width + rank, i < size, other=-1)
+        page = tl.load(IDS + idx * stride, (idx >= 0) & (idx < nodes), other=-1)
+        tl.store(OUT + i, page, i < size)
 
 
 def _group_size(q: Tensor, kv_heads: int) -> int:
@@ -187,23 +222,34 @@ def pytorch_paged_gqa_decode(
 
 def triton_paged_gqa_decode(
     q: Tensor, k_fixed: Tensor, v_fixed: Tensor, k_remote_cache: Tensor, v_remote_cache: Tensor,
-    page_slots: Tensor,
+    page_slots: Tensor, num_splits: int | None = None,
 ) -> Tensor:
-    """Single-kernel GQA. Each row sees its fixed KV and valid slots, with no causal mask."""
+    """Single-query GQA with Split-K online softmax over fixed KV and valid slots."""
     group, slots = _decode_inputs(q, k_fixed, v_fixed, k_remote_cache, v_remote_cache, page_slots)
+    tokens = k_fixed.size(1) + slots.size(-1) * k_remote_cache.size(2)
+    if num_splits is None:
+        num_splits = 1 if tokens < 128 else 4 if tokens < 1024 else 8
+    if type(num_splits) is not int or num_splits not in (1, 4, 8):
+        raise ValueError("num_splits must be 1, 4 or 8")
     _require_triton()
     d = q.size(-1)
     if not q.is_cuda or d not in (64, 128):
         raise ValueError("expected CUDA queries with D=64 or 128")
     q = q.contiguous()
     out = torch.empty_like(q)
+    rows = q.numel() // d
+    partial = out if num_splits == 1 else torch.empty(
+        (rows, num_splits, d + 4), device=q.device, dtype=torch.float32,
+    )
     with torch.cuda.device(q.device):
-        _paged_decode[(q.numel() // d,)](
-            q, k_fixed, v_fixed, k_remote_cache, v_remote_cache, slots, out, group,
+        _paged_decode_splitk[(rows, num_splits)](
+            q, k_fixed, v_fixed, k_remote_cache, v_remote_cache, slots, partial, group,
             k_fixed.size(1), k_remote_cache.size(1), slots.size(-1),
             *k_fixed.stride(), *v_fixed.stride(), *k_remote_cache.stride(), *v_remote_cache.stride(),
-            d ** -0.5, d, k_remote_cache.size(2), 32, num_warps=4, num_stages=1,
+            d ** -0.5, d, k_remote_cache.size(2), 32, num_splits, num_warps=4, num_stages=1,
         )
+        if num_splits > 1:
+            _paged_decode_reduce[(rows,)](partial, out, d, num_splits, num_warps=4)
     return out
 
 
@@ -232,33 +278,94 @@ def triton_quest_envelope_candidates(
     return out_scores
 
 
+@dataclass
+class _BeamLevel:
+    candidates: Tensor
+    scores: Tensor
+    values: Tensor
+    rank: Tensor
+    parents: Tensor | None
+
+
+class _RouteScratch:
+    """One set of exact-width buffers for all layers with the same tree geometry."""
+
+    def __init__(self, device: torch.device, fanout: int, nodes: tuple[int, ...],
+                 shape: tuple[int, ...], top_k: int, beam: int):
+        self.geometry = device, fanout, nodes, shape, top_k, beam
+        self.offsets = torch.arange(fanout, device=device)
+        self.levels: list[_BeamLevel] = []
+        width = nodes[-1]
+        for depth in reversed(range(len(nodes))):
+            k = min(beam if depth else top_k, nodes[depth], width)
+            if not self.levels:
+                candidates = torch.arange(width, device=device).expand(*shape, width).contiguous()
+            else:
+                candidates = torch.empty(*shape, width, device=device, dtype=torch.long)
+            scores = torch.empty_like(candidates, dtype=torch.float32)
+            rank = torch.empty(*shape, k, device=device, dtype=torch.long)
+            values = torch.empty_like(rank, dtype=torch.float32)
+            self.levels.append(_BeamLevel(candidates, scores, values, rank,
+                                          torch.empty_like(rank) if depth else None))
+            width = k * fanout
+
+
+@lru_cache(maxsize=16)
+@torch.inference_mode(False)
+def _cached_route_scratch(device, stream, fanout, nodes, shape, top_k, beam):
+    # Include the stream in the key so concurrent eager calls never share writable buffers.
+    return _RouteScratch(device, fanout, nodes, shape, top_k, beam)
+
+
 def triton_hiertree_beam_route(
     q: Tensor, tree: QuestTree, top_k: int, beam_width: int | None = None,
-) -> tuple[Tensor, Tensor]:
-    """Match _beam_search ordering, physical IDs, padding and on-device node count."""
+    *, track_count: bool = True, out: Tensor | None = None, scratch: _RouteScratch | None = None,
+) -> tuple[Tensor, Tensor | None]:
+    """Match _beam_search. Skip count reductions and return None when track_count is false."""
     _require_triton()
     beam = max(4, 2 * top_k) if beam_width is None else beam_width
     if top_k < 0 or beam < 1:
         raise ValueError("require top_k >= 0 and beam_width >= 1")
-    count = q.new_zeros((), dtype=torch.long)
-    offsets = torch.arange(tree.fanout, device=q.device)
-    parents = None
-    for depth in reversed(range(len(tree.levels))):
-        level = tree.levels[depth]
-        n = level.k_min.size(-2)
-        if parents is None:
-            candidates = torch.arange(n, device=q.device).expand(*q.shape[:-1], n)
-            count += candidates.numel()
+    if not q.is_cuda:
+        raise ValueError("expected CUDA queries")
+    nodes = tuple(level.k_min.size(-2) for level in tree.levels)
+    layout = tree.fanout, nodes, q.shape[:-1], top_k, beam
+    if scratch is None:
+        # A caller capturing directly must not depend on evictable eager buffers.
+        if torch.cuda.is_current_stream_capturing():
+            scratch = _RouteScratch(q.device, *layout)
         else:
-            candidates = (parents[..., None] * tree.fanout + offsets).flatten(-2)
-            count += (candidates < n).sum()
-        scores = triton_quest_envelope_candidates(q, level.k_min[0], level.k_max[0], candidates)
-        rank = scores.topk(min(beam if depth else top_k, n, scores.size(-1)), dim=-1).indices
-        parents = candidates.gather(-1, rank)
-    if not tree.page_ids.numel():
-        return parents, count
-    pages = tree.page_ids[parents.clamp_max(n - 1)]
-    return pages.masked_fill(parents >= n, -1), count
+            scratch = _cached_route_scratch(q.device, torch.cuda.current_stream(q.device), *layout)
+    elif scratch.geometry != (q.device, *layout):
+        raise ValueError("routing scratch does not match the query and tree")
+    leaf = scratch.levels[-1].rank
+    if out is None:
+        out = torch.empty_like(leaf)  # Results must survive subsequent uses of this scratch.
+    if (out.shape != leaf.shape or out.device != q.device or out.dtype != torch.long
+            or not out.is_contiguous() or tree.page_ids.device != q.device
+            or tree.page_ids.numel() != nodes[0]):
+        raise ValueError("invalid page IDs or output buffer for the tree")
+    count = q.new_zeros((), dtype=torch.long) if track_count else None
+    q = q.contiguous()
+    parents = None
+    for level, buf in zip(reversed(tree.levels), scratch.levels):
+        candidates = buf.candidates
+        if parents is not None:
+            torch.add(scratch.offsets, parents.unsqueeze(-1), alpha=tree.fanout,
+                      out=candidates.unflatten(-1, (parents.size(-1), tree.fanout)))
+        if track_count:
+            count += candidates.numel() if parents is None else (candidates < level.k_min.size(-2)).sum()
+        triton_quest_envelope_candidates(q, level.k_min[0], level.k_max[0], candidates, buf.scores)
+        torch.topk(buf.scores, buf.rank.size(-1), dim=-1, out=(buf.values, buf.rank))
+        if buf.parents is not None:
+            parents = torch.gather(candidates, -1, buf.rank, out=buf.parents)
+    if out.numel():
+        with torch.cuda.device(q.device):
+            _quest_pages[(triton.cdiv(out.numel(), 128),)](
+                candidates, leaf, tree.page_ids, out, out.numel(), candidates.size(-1),
+                leaf.size(-1), nodes[0], tree.page_ids.stride(0), 128,
+            )
+    return out, count
 
 
 _MIB = 2**20
@@ -418,34 +525,38 @@ class OffloadedPagedKVStore:
         stream = torch.cuda.current_stream(self.device)
         with self.timers.measure("total_ms", stream):
             with self.timers.measure("route_ms", stream):
-                pages, _ = triton_hiertree_beam_route(q, self.trees[layer_idx], top_k)
-            # The default beam reaches K real leaves or all available pages.
-            ids = pages.flatten().tolist()
-            fixed = self.fixed[layer_idx]
-            k, v = self.k_cache[layer_idx], self.v_cache[layer_idx]
-            if len(set(ids)) <= self.hot_cache_slots:
-                slots = self.fetch_pages(layer_idx, ids).view_as(pages)
-                with self.timers.measure("attn_ms", stream):
-                    return triton_paged_gqa_decode(q, *fixed, k, v, slots)
+                pages, _ = triton_hiertree_beam_route(q, self.trees[layer_idx], top_k,
+                                                      track_count=False)
+            return self._decode_pages(layer_idx, q, pages.flatten().tolist(), pages.size(-1))
 
-            # Independent queries can collectively exceed capacity. Split
-            # within KV groups so each row still sees its full K-page softmax.
-            width = pages.size(-1)
-            if width > self.hot_cache_slots:
-                raise ValueError("a single query must fit in hot_cache_slots")
-            group = _group_size(q, k.size(0))
-            results = []
-            for g, queries in enumerate(q.reshape(-1, q.size(-1)).split(group)):
-                start = g * group * width
-                for block in queries.split(self.hot_cache_slots // width):
-                    stop = start + len(block) * width
-                    slots = self.fetch_pages(layer_idx, ids[start:stop]).view(-1, width)
-                    with self.timers.measure("attn_ms", stream):
-                        results.append(triton_paged_gqa_decode(
-                            block, *fixed[:, g:g+1], k[g:g+1], v[g:g+1], slots,
-                        ))
-                    start = stop
-            return torch.cat(results).view_as(q)
+    def _decode_pages(self, layer_idx: int, q: Tensor, ids: list[int], width: int) -> Tensor:
+        """Consume a real route from either the layer selector or the all-layer graph."""
+        _require_single_query(q)
+        stream = torch.cuda.current_stream(self.device)
+        fixed = self.fixed[layer_idx]
+        k, v = self.k_cache[layer_idx], self.v_cache[layer_idx]
+        if len(set(ids)) <= self.hot_cache_slots:
+            slots = self.fetch_pages(layer_idx, ids).view(*q.shape[:-1], width)
+            with self.timers.measure("attn_ms", stream):
+                return triton_paged_gqa_decode(q, *fixed, k, v, slots)
+
+        # Independent queries can collectively exceed capacity. Split
+        # within KV groups so each row still sees its full K-page softmax.
+        if width > self.hot_cache_slots:
+            raise ValueError("a single query must fit in hot_cache_slots")
+        group = _group_size(q, k.size(0))
+        results = []
+        for g, queries in enumerate(q.reshape(-1, q.size(-1)).split(group)):
+            start = g * group * width
+            for block in queries.split(self.hot_cache_slots // width):
+                stop = start + len(block) * width
+                slots = self.fetch_pages(layer_idx, ids[start:stop]).view(-1, width)
+                with self.timers.measure("attn_ms", stream):
+                    results.append(triton_paged_gqa_decode(
+                        block, *fixed[:, g:g+1], k[g:g+1], v[g:g+1], slots,
+                    ))
+                start = stop
+        return torch.cat(results).view_as(q)
 
     def stats(self) -> dict[str, float | int]:
         torch.cuda.synchronize(self.device)
@@ -465,6 +576,91 @@ _SHAPES = {"qwen1.5b": (28, 12), "qwen3b": (36, 16)}
 _METHODS = ("dense_sdpa", "pytorch_eager_sparse", "triton_sparse_gpu",
             "triton_sparse_cpu_offload_cold", "triton_sparse_cpu_offload_75",
             "triton_sparse_cpu_offload_90")
+
+
+def _stack_trees(trees: Sequence[QuestTree]) -> QuestTree:
+    """Fold layers into KV heads. Each head still searches its own bounds."""
+    first = trees[0]
+    if (any(t.fanout != first.fanout or len(t.levels) != len(first.levels) for t in trees)
+            or not torch.equal(torch.stack([t.page_ids for t in trees]),
+                               first.page_ids.expand(len(trees), -1))):
+        raise ValueError("batched routing requires the same tree layout and physical page IDs")
+    levels = [QuestLevel(torch.cat([level.k_min for level in group], dim=1),
+                         torch.cat([level.k_max for level in group], dim=1))
+              for group in zip(*(t.levels for t in trees))]
+    return QuestTree(levels, first.page_ids, first.fanout)
+
+
+class _SparseDecodeGraph:
+    """Capture all layer routes and, for resident KV, all layer attention kernels.
+
+    This synthetic workload supplies every layer's query up front. Batch the
+    independent searches across layers, then mark their end on each replay.
+    """
+
+    def __init__(self, q: Tensor, trees: Sequence[QuestTree], top_k: int,
+                 resident: Tensor | None = None, fixed_tokens: int = 576):
+        if q.ndim != 3 or len(trees) != len(q) or not trees:
+            raise ValueError("expected one [heads, dim] query per tree")
+        if resident is not None and len(resident) != len(q):
+            raise ValueError("resident KV must cover every query layer")
+        self.q = q.clone(memory_format=torch.contiguous_format)
+        self.tree = _stack_trees(trees)
+        self.resident = resident
+        self.fixed = fixed_tokens
+        self.top_k = top_k
+        nodes = tuple(level.k_min.size(-2) for level in self.tree.levels)
+        beam = max(4, 2 * top_k)
+        self.scratch = _RouteScratch(q.device, self.tree.fanout, nodes, (len(q) * q.size(1),),
+                                     top_k, beam)
+        self.pages = torch.empty_like(self.scratch.levels[-1].rank).view(*q.shape[:-1], -1)
+        self.routed = torch.cuda.Event(enable_timing=True, external=True)
+        self.graph = torch.cuda.CUDAGraph()
+        capture = torch.cuda.Stream(device=q.device)
+        capture.wait_stream(torch.cuda.current_stream(q.device))
+        with torch.cuda.stream(capture):
+            # Compile and warm every launch before capture, even with --warmup 0.
+            reference = _RouteScratch(q.device, self.tree.fanout, nodes, (q.size(1),), top_k, beam)
+            expected_pages = torch.stack([
+                triton_hiertree_beam_route(query, tree, top_k, track_count=False, scratch=reference)[0]
+                for query, tree in zip(self.q, trees)
+            ])
+            self._route()
+            expected = self._attend(expected_pages)
+        with torch.cuda.graph(self.graph, stream=capture):
+            self._route()
+            self.routed.record()
+            self.output = self._attend(self.pages)
+        self.replay(q)
+        if not torch.equal(self.pages, expected_pages):
+            raise RuntimeError("CUDA graph routes differ from eager Triton")
+        if expected is not None and not torch.equal(self.output, expected):
+            raise RuntimeError("CUDA graph attention differs from eager Triton")
+
+    def _route(self) -> None:
+        triton_hiertree_beam_route(
+            self.q.flatten(0, 1), self.tree, self.top_k, track_count=False,
+            scratch=self.scratch, out=self.pages.flatten(0, 1),
+        )
+
+    def _attend(self, pages: Tensor) -> Tensor | None:
+        if self.resident is None:
+            return None  # CPU offload must resolve actual LRU misses after replay.
+        outputs = []
+        n_pages = self.tree.page_ids.numel()
+        for q, (k, v), slots in zip(self.q, self.resident, pages):
+            outputs.append(triton_paged_gqa_decode(
+                q, k[:, :self.fixed], v[:, :self.fixed],
+                k[:, self.fixed:].unflatten(1, (n_pages, -1)),
+                v[:, self.fixed:].unflatten(1, (n_pages, -1)), slots,
+            ))
+        return torch.stack(outputs)
+
+    def replay(self, q: Tensor) -> tuple[Tensor, Tensor | None]:
+        """Returned tensors are valid until the next replay."""
+        self.q.copy_(q)
+        self.graph.replay()
+        return self.pages, self.output
 
 
 def _workload(
@@ -531,30 +727,45 @@ def _systems_case(
 
     stream = torch.cuda.current_stream()
     timers = _Timers()
+    graph = None
+    if offload:
+        graph = _SparseDecodeGraph(queries[0], list(store.trees.values()), top_k)
+        # The store and graph share the same envelopes. Release the original
+        # per-layer allocations before measuring the resident footprint.
+        kv_heads = store.k_cache.size(1)
+        for i in range(layers):
+            heads_i = slice(kv_heads * i, kv_heads * (i + 1))
+            levels = [QuestLevel(level.k_min[:, heads_i], level.k_max[:, heads_i])
+                      for level in graph.tree.levels]
+            store.trees[i] = QuestTree(levels, store.trees[i].page_ids, graph.tree.fanout)
+    elif method == "triton_sparse_gpu":
+        graph = _SparseDecodeGraph(queries[0], trees, top_k, resident, fixed)
+        trees = [graph.tree]
 
     def token(step: int) -> None:
         if cold:
             store.flush()
-        for i, q in enumerate(queries[step]):
+        if graph is not None:
+            routes, _ = graph.replay(queries[step])
             if offload:
-                store.decode_layer(i, q, top_k)
-                continue
+                # One device-to-host synchronization for the whole batch of layer routes.
+                ids = routes.flatten(1).tolist()
+                for i, q in enumerate(queries[step]):
+                    store._decode_pages(i, q, ids[i], routes.size(-1))
+            return
+        for i, q in enumerate(queries[step]):
             k, v = resident[i]
             if method == "dense_sdpa":
                 with timers.measure("attn_ms", stream):
                     F.scaled_dot_product_attention(q[None, :, None], k[None], v[None], enable_gqa=True)
                 continue
-            eager = method == "pytorch_eager_sparse"
             with timers.measure("route_ms", stream):
-                if eager:
-                    pages, _ = _beam_search(q[None, :, None], trees[i], top_k, max(4, 2 * top_k))
-                    pages = pages[0, :, 0]
-                else:
-                    pages, _ = triton_hiertree_beam_route(q, trees[i], top_k)
+                pages, _ = _beam_search(q[None, :, None], trees[i], top_k, max(4, 2 * top_k))
             with timers.measure("attn_ms", stream):
-                decode = pytorch_paged_gqa_decode if eager else triton_paged_gqa_decode
-                decode(q, k[:, :fixed], v[:, :fixed], k[:, fixed:].unflatten(1, (n_pages, p)),
-                       v[:, fixed:].unflatten(1, (n_pages, p)), pages)
+                pytorch_paged_gqa_decode(
+                    q, k[:, :fixed], v[:, :fixed], k[:, fixed:].unflatten(1, (n_pages, p)),
+                    v[:, fixed:].unflatten(1, (n_pages, p)), pages[0, :, 0],
+                )
 
     for step in range(warmup):
         token(step)
@@ -563,11 +774,22 @@ def _systems_case(
         store.reset_metrics()
     timers = _Timers()
     torch.cuda.reset_peak_memory_stats()
-    start = perf_counter()
+    begin = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    elapsed = step_ms = route_ms = attn_ms = 0.
     for step in range(warmup, warmup + steps):
+        start = perf_counter()
+        begin.record(stream)
         token(step)
+        end.record(stream)
         torch.cuda.synchronize()
-    elapsed = (perf_counter() - start) * 1000
+        elapsed += (perf_counter() - start) * 1000
+        step_ms += begin.elapsed_time(end)
+        if graph is not None:
+            # The event inside the graph is overwritten on the next replay.
+            route_ms += begin.elapsed_time(graph.routed)
+            if not offload:
+                attn_ms += graph.routed.elapsed_time(end)
     if offload:
         result = store.stats()
     else:
@@ -578,9 +800,12 @@ def _systems_case(
             gpu_peak_mb=torch.cuda.max_memory_allocated() / _MIB,
             lru_hits=0, lru_misses=0, pcie_bytes=0, hit_rate=None, **timers.elapsed(),
         )
+    result["route_ms"] += route_ms
+    result["attn_ms"] += attn_ms
     for field in ("route_ms", "pcie_ms", "attn_ms"):
         result[field] /= steps
-    result.update(total_ms=elapsed / steps, pcie_bytes_per_tok=result["pcie_bytes"] / steps,
+    result.update(total_ms=elapsed / steps, cuda_step_ms=step_ms / steps, use_cuda_graph=graph is not None,
+                  pcie_bytes_per_tok=result["pcie_bytes"] / steps,
                   target_hit_rate=(0. if cold else locality) if offload else None)
     return result
 
@@ -598,6 +823,8 @@ def benchmark_systems(
     to every method. Latencies are ms per token, counters span measured
     steps, and memory fields are MiB. Cold runs invalidate every layer's LRU
     before each token. The other offload rows report measured locality.
+    total_ms includes host work and synchronization, cuda_step_ms spans
+    the full step on the compute stream. Graph routing includes the query copy.
     """
     _require_triton()
     if (not shapes or any(s not in _SHAPES for s in shapes) or not lengths or not top_ks
@@ -615,7 +842,8 @@ def benchmark_systems(
                     row = dict(method=method, shape=shape, n_layers=layers, h_q=heads, h_kv=2,
                                length=length, n_pages=length // 64, fixed_tokens=576,
                                top_k=k, hot_slots=hot_slots, dtype=str(dtype),
-                               warmup=warmup, steps=steps, gpu=torch.cuda.get_device_name())
+                               warmup=warmup, steps=steps, gpu=torch.cuda.get_device_name(),
+                               use_cuda_graph=False)
                     try:
                         stats = _systems_case(method, layers, heads, length, k, hot_slots,
                                               warmup, steps, dtype)
