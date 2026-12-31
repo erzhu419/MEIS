@@ -27,6 +27,8 @@ from hegelkv.v4.track2_triton_offload import (
 
 
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+_REPREFILL = ("recomp_reprefill_physical_pos", "recomp_reprefill_selected")
+_PHYSICAL = ("baseline_physical_pos", "recomp_reprefill_physical_pos")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -124,6 +126,7 @@ def test_decode_peak_excludes_prior_allocations():
     reader = RecompressedSparseQwenEngine(engine)
     for method, policy in [("full_kv", "baseline_physical_pos"),
                            ("forced_pages", "recomp_contiguous_all"),
+                           ("forced_pages", "recomp_reprefill_physical_pos"),
                            ("forced_pages", "recomp_reprefill_selected")]:
         scratch = torch.empty(32 * 2**20, device=engine.device, dtype=torch.uint8)
         previous_peak = torch.cuda.max_memory_allocated(engine.device) / 2**20
@@ -133,7 +136,7 @@ def test_decode_peak_excludes_prior_allocations():
             state, [1, 2], method=method, policy=policy, forced_pages=[1], max_new_tokens=2,
             prefix_ids=prefix,
         )
-        if policy == "recomp_reprefill_selected":
+        if policy in _REPREFILL:
             assert result["prefill_alloc_mb"] > resident  # Original and compact KV coexist.
         else:
             assert result["prefill_alloc_mb"] == resident
@@ -168,15 +171,16 @@ def test_prefix_state_digest_immutable(tiny, method):
             for key in ("token_ids", "selected_pages_last", "selected_pages_union", "j_rt"):
                 assert result[key] == getattr(baseline, key)
         if method == "forced_pages":
-            start = 71 if policy in ("baseline_physical_pos", "recomp_remote_pack_to_tail") else 23
+            start = 71 if policy in _PHYSICAL or policy == "recomp_remote_pack_to_tail" else 23
             assert result["max_rel_pos"] == result["max_abs_pos"] == start + len(question) + 1
 
 
+@pytest.mark.parametrize("policy", _REPREFILL)
 @pytest.mark.parametrize("method,cap", [
     ("forced_pages", None), ("snapkv", None), ("quest_hiertree", None),
     ("quest_hiertree", 2), ("snapkv", 0), ("streaming_llm", None),
 ])
-def test_reprefill_selected_immutable_and_chronological(tiny, monkeypatch, method, cap):
+def test_reprefill_selected_immutable_and_chronological(tiny, monkeypatch, method, cap, policy):
     # Physical positions and raw token IDs run in opposite directions.
     prefix, question = torch.arange(70, -1, -1)[None], [42, 8, 18, 93]
     state = tiny.prefill_prefix(prefix, excluded_pages={4, 10})
@@ -195,7 +199,7 @@ def test_reprefill_selected_immutable_and_chronological(tiny, monkeypatch, metho
         selected = sorted(ranked[:4 if cap is None else cap])
     positions = [*range(4), *(4 * p + j for p in selected for j in range(4)), *range(60, 71)]
     kept = prefix[0, positions].tolist()
-    compact = tiny.prefill_prefix(kept)
+    compact = tiny.prefill_prefix(kept, position_ids=positions if policy in _PHYSICAL else None)
     logits = tiny.forward_logits(compact, question, method="full_kv")
     greedy = tiny.generate(compact, question, method="full_kv", max_new_tokens=3, stop_token_ids=[])
 
@@ -208,7 +212,7 @@ def test_reprefill_selected_immutable_and_chronological(tiny, monkeypatch, metho
 
     monkeypatch.setattr(SparseQwenEngine, "prefill_prefix", capture)
     reader = RecompressedSparseQwenEngine(tiny)
-    options.update(prefix_ids=prefix, policy="recomp_reprefill_selected", reprefill_page_cap=cap)
+    options.update(prefix_ids=prefix, policy=policy, reprefill_page_cap=cap)
     forward = reader.forward_logits_recompressed(state, question, **options)
     generated = reader.generate_recompressed(state, question, max_new_tokens=3, stop_token_ids=[], **options)
     assert calls == [(len(kept), kept)] * 2
@@ -217,27 +221,69 @@ def test_reprefill_selected_immutable_and_chronological(tiny, monkeypatch, metho
     for result in (forward, generated):
         assert result["selected_pages_union"] == dict.fromkeys(range(len(state.layers)), selected)
         assert result["compact_prefix_len"] == 4 + len(selected) * 4 + 11
+        assert result["reprefill_route_ms"] >= 0
         assert result["reprefill_ms"] > 0
     torch.testing.assert_close(forward["logits"], logits)
     assert generated["token_ids"] == greedy.token_ids
 
 
-def test_reprefill_missing_prefix_raises(tiny):
+def test_reprefill_physical_reconstructs_remote_kv(tiny, monkeypatch):
+    prefix = [i % 17 for i in range(71)]
+    state = tiny.prefill_prefix(prefix, excluded_pages={4})
+    before = prefix_digest(state)
+    positions = [*range(4), *range(12, 16), *range(28, 32), *range(60, 71)]
+    kept = [prefix[i] for i in positions]
+    prefill = SparseQwenEngine.prefill_prefix
+    rebuilt = []
+
+    def capture(engine, prefix_ids, *args, **kwargs):
+        assert torch.as_tensor(prefix_ids).flatten().tolist() == kept
+        assert engine.local_window == len(kept)
+        compact = prefill(engine, prefix_ids, *args, **kwargs)
+        rebuilt.append(compact)
+        return compact
+
+    monkeypatch.setattr(SparseQwenEngine, "prefill_prefix", capture)
+    reader = RecompressedSparseQwenEngine(tiny)
+    for policy in _REPREFILL:
+        result = reader.generate_recompressed(
+            state, [42, 8, 18], policy=policy, prefix_ids=prefix, forced_pages=[7, 4, 3, 7],
+            max_new_tokens=3, stop_token_ids=[],
+        )
+        assert result["compact_prefix_len"] == len(kept)
+        assert prefix_digest(state) == before
+
+    physical, compact = rebuilt
+    remote = positions[4:12]
+    # The first projection sees only embeddings and RoPE. Later values also
+    # distinguish rebuilding the context from rotating the original keys.
+    torch.testing.assert_close(physical.layers[0].k, state.layers[0].k[:, :, positions])
+    torch.testing.assert_close(physical.layers[0].v, compact.layers[0].v)
+    assert not torch.allclose(physical.layers[0].k[:, :, 4:12], compact.layers[0].k[:, :, 4:12])
+    for field in ("k", "v"):
+        reconstructed = getattr(physical.layers[-1], field)[:, :, 4:12]
+        assert not torch.allclose(reconstructed, getattr(state.layers[-1], field)[:, :, remote])
+        assert not torch.allclose(reconstructed, getattr(compact.layers[-1], field)[:, :, 4:12])
+
+
+@pytest.mark.parametrize("policy", _REPREFILL)
+def test_reprefill_missing_prefix_raises(tiny, policy):
     state = tiny.prefill_prefix(list(range(17)))
     reader = RecompressedSparseQwenEngine(tiny)
     for call in (reader.forward_logits_recompressed, reader.generate_recompressed):
         with pytest.raises(ValueError, match="prefix_ids"):
-            call(state, [42], policy="recomp_reprefill_selected", prefix_ids=None)
+            call(state, [42], policy=policy, prefix_ids=None)
 
 
-def test_reprefill_rejects_excluded_selector_output(tiny):
+@pytest.mark.parametrize("policy", _REPREFILL)
+def test_reprefill_rejects_excluded_selector_output(tiny, policy):
     prefix = list(range(39))
     state = tiny.prefill_prefix(prefix, excluded_pages={4})
     # Simulate stale selector metadata. Assembly must still enforce the exclusion.
     stale = replace(state, eligible_page_ids=torch.tensor([4]))
     with pytest.raises(ValueError, match="excluded"):
         RecompressedSparseQwenEngine(tiny).forward_logits_recompressed(
-            stale, [42], policy="recomp_reprefill_selected", prefix_ids=prefix, method="snapkv",
+            stale, [42], policy=policy, prefix_ids=prefix, method="snapkv",
         )
 
 
@@ -250,7 +296,7 @@ def test_recompress_contiguous_vs_tail_positions(policy):
     for head, pages in enumerate(([1, 7], [12], [])):
         assert plan.pages[head].tolist() == pages + [-1] * (4 - len(pages))
         tail = 60
-        if policy == "baseline_physical_pos":
+        if policy in _PHYSICAL:
             starts = [4 * p for p in pages]
         elif policy == "recomp_remote_pack_to_tail":
             starts = list(range(60 - 4 * len(pages), 60, 4))
@@ -266,7 +312,7 @@ def test_recompress_contiguous_vs_tail_positions(policy):
         expected += [p + offset for p in starts for offset in range(4)]
         expected += list(range(tail + 11, tail + 14))
         assert positions.tolist() == expected
-        if policy != "baseline_physical_pos":
+        if policy not in _PHYSICAL:
             gaps = q[-1] - positions[4:]
             assert gaps[:11].tolist() == list(range(13, 2, -1))
             assert gaps[11:-3].tolist() == list(range(13 + 4 * len(pages), 13, -1))
@@ -322,32 +368,59 @@ def test_head_adaptive_ragged_beam_logits():
     torch.testing.assert_close(actual["logits"], expected, rtol=1e-5, atol=1e-6)
 
 
-def test_recompress_cli_r6_evicted(monkeypatch):
+@pytest.mark.parametrize("method", ["oracle_page", "snapkv"])
+def test_recompress_cli_r6_evicted(monkeypatch, method):
+    from hegelkv.sota_bench.run_sota_eval import _TinyTokenizer
     from hegelkv.v4 import run_track2
 
+    policies = ["baseline_physical_pos", "recomp_contiguous_all", *_REPREFILL]
+    items = run_track2.load_r6_items(_TinyTokenizer(), 1024, n_pairs=1)
     report = {}
     monkeypatch.setattr(run_track2, "_write_json", lambda path, data: report.update(data))
     run_track2.main([
         "--part", "recompress", "--suite", "r6_evicted", "--model-path", "tiny", "--device", "cpu",
-        "--methods", "oracle_page", "--policies", "baseline_physical_pos", "recomp_contiguous_all",
-        "recomp_reprefill_selected",
-        "--eval-lens", "1024", "--eval-pairs", "1", "--max-new-tokens", "1",
+        "--methods", method, "--policies", *policies, "--top-k", "1",
+        "--eval-lens", "1024", "--eval-pairs", "1", "--max-new-tokens", "3",
         "--output-json", "in-memory.json",
     ])
     json.dumps(report, allow_nan=False)
-    assert len(report["recompress"]) == 3
+    assert [cohort["policy"] for cohort in report["recompress"]] == policies
+    baseline = report["recompress"][0]["records"]
     for cohort in report["recompress"]:
+        policy = cohort["policy"]
         assert cohort["prefix_count"] == 1
         assert [row["world"] for row in cohort["records"]] == [0, 1]
         assert "paired_both_worlds_exact" in cohort["summary"]
         assert cohort["summary"]["max_decode_peak_vram_mb"] == 0
         assert cohort["summary"]["max_prefill_alloc_mb"] == 0
-        if cohort["policy"] == "recomp_reprefill_selected":
+        if policy in _REPREFILL:
             for field in ("reprefill_route_ms", "reprefill_ms", "compact_prefix_len"):
                 assert cohort["summary"]["mean_" + field] == fmean(r[field] for r in cohort["records"])
-        for row in cohort["records"]:
-            for prediction in (row, row["unrelated"]):
-                assert prediction["effective_top_k"] == 1
+        else:
+            assert cohort["summary"]["mean_compact_prefix_len"] is None
+        for row, base, item in zip(cohort["records"], baseline, items):
+            for prediction, reference, question in (
+                (row, base, item.question_ids),
+                (row["unrelated"], base["unrelated"], item.unrelated_question_ids),
+            ):
+                pages = reference["forced_pages"]
+                assert prediction["late_layer_union_pages"] == prediction["forced_pages"] == pages
+                assert prediction["effective_top_k"] == len(pages)
+                if method == "oracle_page":
+                    assert pages == [prediction["gold_page"]]
+                else:
+                    assert len(pages) == 2  # The shared vote exceeds the per-head budget of one.
+                    assert prediction["shared_route_ms"] == reference["shared_route_ms"] > 0
+                    assert prediction["j_rt"] == reference["j_rt"] > 0
+                    if policy in _REPREFILL:
+                        assert prediction["reprefill_route_ms"] >= prediction["shared_route_ms"]
+                compact_len = 64 + 64 * len(pages) + 512
+                if policy in _REPREFILL:
+                    assert prediction["compact_prefix_len"] == compact_len
+                start = len(item.prefix_ids) if policy in _PHYSICAL else compact_len
+                # The final sampled token is never fed back through the decoder.
+                last = start + len(question) + len(prediction["token_ids"]) - 2
+                assert prediction["max_abs_pos"] == prediction["max_rel_pos"] == last
                 assert prediction["prefill_alloc_mb"] == prediction["decode_peak_vram_mb"] == 0
 
 
@@ -366,15 +439,45 @@ def test_no_eligible_remote_pages(tiny):
         assert actual["max_abs_pos"] == 15
 
 
-def test_reprefill_overlapping_sink_and_excluded_tail(tiny):
+@pytest.mark.parametrize("excluded,kept", [({1}, [0, 1, 2, 3]), ({0}, [4, 5, 6]), ({0, 1}, [])])
+def test_reprefill_excluded_boundaries(tiny, excluded, kept):
     prefix = list(range(7))
-    state = tiny.prefill_prefix(prefix, excluded_pages={1})
+    state = tiny.prefill_prefix(prefix, excluded_pages=excluded)
     assert state.n_remote == 0
-    result = RecompressedSparseQwenEngine(tiny).forward_logits_recompressed(
-        state, [42], policy="recomp_reprefill_selected", prefix_ids=prefix, method="streaming_llm",
-    )
-    assert result["compact_prefix_len"] == 4
-    torch.testing.assert_close(result["logits"], tiny.forward_logits(tiny.prefill_prefix(prefix[:4]), [42]))
+    reader = RecompressedSparseQwenEngine(tiny)
+    for policy in _REPREFILL:
+        result = reader.forward_logits_recompressed(
+            state, [42, 8], policy=policy, prefix_ids=prefix, method="streaming_llm",
+        )
+        expected = state if policy in _PHYSICAL else tiny.prefill_prefix(kept)
+        torch.testing.assert_close(result["logits"], tiny.forward_logits(expected, [42, 8]))
+        first = min(kept, default=len(prefix)) if policy in _PHYSICAL else 0
+        assert result["compact_prefix_len"] == len(kept)
+        assert result["max_abs_pos"] == expected.next_position.item() + 1
+        assert result["max_rel_pos"] == result["max_abs_pos"] - first
+
+
+def test_four_cells_skip_excluded_sink_and_partial_tail():
+    # With one layer, the two cells in each coordinate system must agree
+    # because there is no prior attention layer to contextualize prefix KV.
+    engine = _tiny(1)
+    reader = RecompressedSparseQwenEngine(engine)
+    prefix = list(range(71))
+    state = engine.prefill_prefix(prefix, excluded_pages={0, 17})
+    kept = [*range(28, 32), *range(60, 68)]
+    for physical in (True, False):
+        positions = kept if physical else None
+        start = len(prefix) if physical else len(kept)
+        expected = engine.forward_logits(engine.prefill_prefix(kept, position_ids=positions),
+                                         [42, 8], position_ids=[start, start + 1])
+        policies = _PHYSICAL if physical else ("recomp_contiguous_all", "recomp_reprefill_selected")
+        for policy in policies:
+            result = reader.forward_logits_recompressed(
+                state, [42, 8], policy=policy, prefix_ids=prefix, forced_pages=[7],
+            )
+            torch.testing.assert_close(result["logits"], expected, rtol=1e-5, atol=1e-6)
+            assert result["max_abs_pos"] == start + 1
+            assert result["max_rel_pos"] == start + 1 - (kept[0] if physical else 0)
 
 
 def test_saved_route_provenance():

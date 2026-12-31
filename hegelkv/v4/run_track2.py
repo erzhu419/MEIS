@@ -3,6 +3,8 @@
 Run with python -m hegelkv.v4.run_track2. Saved R6 routes use the T5 report's
 dataset split and seed, with prefix_sha256 and question_sha256 on each details
 row. Each writer seed is evaluated separately. No writer or optimizer is loaded.
+When A/B/C/D are requested together, all four replay one physical page set
+per question, including for methods that normally route per head or step.
 """
 from __future__ import annotations
 
@@ -29,18 +31,22 @@ from hegelkv.sota_bench.run_sota_eval import _load_model, _summary
 from hegelkv.sota_bench.run_t5_matrix import _digests
 from hegelkv.sota_bench.sparse_qwen import METHOD_NAMES, PrefixState, SparseQwenEngine
 from hegelkv.train_eval import _write_json
-from hegelkv.v4.track2_recompress import POLICIES, Policy, RecompressedSparseQwenEngine
+from hegelkv.v4.track2_recompress import (
+    POLICIES, REPREFILL_POLICIES, Policy, RecompressedSparseQwenEngine, _reprefill_pages,
+)
 
 
 _R6 = ("r6_evicted", "r6_retained")
 _SUITES = (*_R6, "longmemeval_ku", "nolima")
 _SAVED = ("b1_symtree", "m4_vanilla")
 _METHODS = ("oracle_page", *_SAVED, *(m for m in METHOD_NAMES if m != "forced_pages"))
+_FOUR_CELLS = {"baseline_physical_pos", "recomp_contiguous_all", *REPREFILL_POLICIES}
 _SHAPES = ("qwen1.5b", "qwen3b")
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 _Item = R6EvalItem | LongMemEvalItem | NoLiMaItem
 _Row = dict[str, Any]
 _Routes = dict[tuple[str, int, str, int], dict[tuple[int, int], _Row]]
+_QuestionRoutes = dict[tuple[int, ...], tuple[list[int], float, float]]
 
 
 def _load_routes(path: Path | None, seed: int, *, allow_unverified_routes: bool = False) -> _Routes:
@@ -124,13 +130,32 @@ def _forced(item: _Item, state: PrefixState, method: str, route: _Row | None, *,
 
 def _record(reader: RecompressedSparseQwenEngine, state: PrefixState, item: _Item,
             method: str, policy: Policy, forced: list[int] | None, top_k: int,
-            max_new_tokens: int, reprefill_page_cap: int | None = None) -> _Row:
+            max_new_tokens: int, reprefill_page_cap: int | None = None,
+            shared_routes: _QuestionRoutes | None = None) -> _Row:
     def generate(ids: list[int], pages: list[int] | None) -> _Row:
+        budget = top_k
+        if shared_routes is not None:
+            # Vote on the original question only. Live and control queries have
+            # separate routes, fixed across layers, heads and greedy steps.
+            key = tuple(ids)
+            if key not in shared_routes:
+                engine = reader.engine
+                start = engine._time()
+                selected, j_rt = _reprefill_pages(
+                    engine, state, ids, method, top_k, page_cap=reprefill_page_cap,
+                )
+                shared_routes[key] = selected, j_rt, (engine._time() - start) * 1000
+            pages, j_rt, route_ms = shared_routes[key]
+            budget = len(pages)  # The voted union may exceed the per-head top_k.
         result = reader.generate_recompressed(
             state, ids, policy=policy, method="forced_pages" if pages is not None else method,
-            forced_pages=pages, top_k=top_k, max_new_tokens=max_new_tokens,
+            forced_pages=pages, top_k=budget, max_new_tokens=max_new_tokens,
             prefix_ids=item.prefix_ids, reprefill_page_cap=reprefill_page_cap,
         )
+        if shared_routes is not None:
+            result.update(j_rt=j_rt, shared_route_ms=route_ms)
+            if policy in REPREFILL_POLICIES:
+                result["reprefill_route_ms"] += route_ms
         union = result.pop("selected_pages_union")
         result.pop("selected_pages_last")
         result["late_layer_union_pages"] = sorted({p for i, ps in union.items()
@@ -193,6 +218,7 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
         raise ValueError(f"no applicable methods for {suite}")
     records: defaultdict[tuple[str, int | None, Policy], list[_Row]] = defaultdict(list)
     n_tokens = args.max_new_tokens or (12 if suite in _R6 else 32)
+    four_cell = _FOUR_CELLS.issubset(args.policies)
     # Evicted worlds share one exact prefix. Every generation owns fresh online KV.
     stride = 2 if suite == "r6_evicted" else 1
     prefixes = range(0, len(items), stride)
@@ -209,11 +235,13 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
                         raise ValueError(f"missing route {key} for pair {item.pair_id} world {item.world}")
                 forced = _forced(item, state, method, route,
                                  allow_unverified_routes=args.allow_unverified_routes)
+                # Oracle and saved pages are already frozen. Streaming has no remote pages.
+                shared = {} if four_cell and forced is None and method != "streaming_llm" else None
                 for policy in args.policies:
                     # generate_recompressed resets the CUDA peak for each live and control call.
                     records[method, seed, policy].append(
                         _record(reader, state, item, method, policy, forced, args.top_k, n_tokens,
-                                args.reprefill_page_cap)
+                                args.reprefill_page_cap, shared if policy in _FOUR_CELLS else None)
                     )
         del state
     reports = []
@@ -229,7 +257,7 @@ def _cohort(args: argparse.Namespace, engine: SparseQwenEngine, routes: _Routes,
                        mean_reprefill_route_ms=fmean(r.get("reprefill_route_ms", 0.) for r in rows),
                        mean_reprefill_ms=fmean(r.get("reprefill_ms", 0.) for r in rows),
                        mean_compact_prefix_len=(fmean(r["compact_prefix_len"] for r in rows)
-                                                if policy == "recomp_reprefill_selected" else None),
+                                                if policy in REPREFILL_POLICIES else None),
                        max_decode_peak_vram_mb=summary["max_peak_vram_mb"],
                        max_prefill_alloc_mb=max(r["prefill_alloc_mb"] for r in rows),
                        max_rel_pos=max(r["max_rel_pos"] for r in rows),
