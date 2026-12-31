@@ -435,13 +435,15 @@ def test_protected_paths_unchanged():
         "hegelkv/modules", "hegelkv/quotient", "hegelkv/sota_bench", "hegelkv/executor.py",
         "hegelkv/train_eval.py", "hegelkv/r6_qwen_adapter.py",
     ]
-    # The branch point contains only Wave 1. Enumerating those paths leaves
-    # independently added Wave 2 siblings outside this auxiliary comparison.
+    # Compare the two authorized Cell C files against 9727a15 and remaining Wave 1 files against d308264.
+    cell_c = {"hegelkv/v4/run_track2.py", "hegelkv/v4/track2_recompress.py"}
     siblings = subprocess.check_output(
         ["git", "ls-tree", "-r", "--name-only", "d308264", "--", "hegelkv/v4"],
         text=True, cwd=ROOT,
     ).splitlines()
-    for base, paths in (("744ff24", original), ("d308264", siblings)):
+    other_siblings = [p for p in siblings if p not in cell_c]
+    cell_c_files = [p for p in siblings if p in cell_c]
+    for base, paths in (("744ff24", original), ("d308264", other_siblings), ("9727a15", cell_c_files)):
         for flags in ([], ["--cached"]):
             subprocess.run(["git", "diff", "--exit-code", *flags, base, "--", *paths],
                            check=True, cwd=ROOT)

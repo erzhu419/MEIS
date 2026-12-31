@@ -389,9 +389,14 @@ def test_protected_paths_against_baseline():
     protected = ["remapkv", "paper*", "phase*", "hegelkv/interface.py", "hegelkv/__init__.py",
                  "hegelkv/modules", "hegelkv/quotient", "hegelkv/sota_bench", "hegelkv/executor.py",
                  "hegelkv/train_eval.py", "hegelkv/r6_qwen_adapter.py"]
-    # Wave 1 files were added after 744ff24. Check those against the actual
-    # Wave 2 starting tree as well, including staged and working tree edits.
-    tracks = ["hegelkv/v4/track[1-3]*", "hegelkv/v4/run_track[1-3]*", "hegelkv/v4/__init__.py"]
-    for base, paths in (("744ff24", protected), ("d308264", tracks)):
+    # Compare the two authorized Cell C files against 9727a15 and remaining Wave 1 files against d308264.
+    cell_c = {"hegelkv/v4/run_track2.py", "hegelkv/v4/track2_recompress.py"}
+    wave1 = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "d308264", "--", "hegelkv/v4"],
+        cwd=root, text=True,
+    ).splitlines()
+    other_tracks = [p for p in wave1 if p not in cell_c]
+    cell_c_tracks = [p for p in wave1 if p in cell_c]
+    for base, paths in (("744ff24", protected), ("d308264", other_tracks), ("9727a15", cell_c_tracks)):
         for flags in ([], ["--cached"]):
             subprocess.run(["git", "diff", "--exit-code", *flags, base, "--", *paths], cwd=root, check=True)
