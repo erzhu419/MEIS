@@ -297,6 +297,12 @@ class JointBloomSketch(nn.Module):
         return F.binary_cross_entropy_with_logits(12 * (containment - 0.875), labels)
 
 
+@dataclass(kw_only=True)
+class _JointRead(_BloomRead):
+    requests: Tensor
+    goals: Tensor
+
+
 @dataclass
 class _ReadContext:
     sequence: Tensor
@@ -497,16 +503,19 @@ class JointBloomExecutor(HegelKVExecutor):
             return result
         finally:
             if conditional:
-                self._base = self._base_epoch = self._read_goals = None
+                self._base = self._base_epoch = None
                 self.views.context = None
 
     def _route(self, batch, archive, state, requests, q, prompt, telemetry, rounds,
                corrections, history, pricing):
         sequence, groups = pricing[:2]
+        goals = batch.goal_id.flatten()[requests]
+        extra = telemetry.extra
+        if "paid_pages" in extra and "base_available_to_g2" not in extra:
+            extra["base_available_to_g2"] = batch.valid.new_zeros(batch.cut.shape)
         if isinstance(self.views, ConditionalAllocator):
             views = self.views
             seq, group = sequence[requests], groups[requests]
-            goals = batch.goal_id.flatten()[requests]
             sequences = torch.zeros_like(groups)
             sequences[group] = seq
             local_override = torch.zeros_like(groups, dtype=torch.bool)
@@ -519,16 +528,15 @@ class JointBloomExecutor(HegelKVExecutor):
             cached_base = torch.zeros_like(fresh_base)
             cached_base[group] = (~fresh_base[group] & same_key & (self._base_epoch[seq] == views.base_epoch))
             views.context = _ReadContext(sequences, cached_base, local_override)
-            self._read_goals = goals
 
-        read = _BloomRead(
+        read = _JointRead(
             **vars(replace(archive, address_sketch=None)), node_bits=archive.address_sketch,
             query_bits=self.bloom.encode(query_headers(batch)), read_bytes=batch.cut.new_zeros(()),
+            requests=requests, goals=goals,
         )
         result = super()._route(batch, read, state, requests, q, prompt, telemetry, rounds,
                                 corrections, history, pricing)
         telemetry.totals["read_bytes"] += read.read_bytes
-        extra = telemetry.extra
         extra["sketch_read_bytes"] = extra.get("sketch_read_bytes", 0) + read.read_bytes
         return result
 
@@ -550,25 +558,33 @@ class JointBloomExecutor(HegelKVExecutor):
     def _gather(self, archive, pages, feature, owners, sequence, telemetry, prompt, *, budget_groups=None):
         result = super()._gather(archive, pages, feature, owners, sequence, telemetry, prompt,
                                  budget_groups=budget_groups)
-        if not isinstance(self.views, ConditionalAllocator):
-            return result
         features, copy, available, observed, record = result
+        conditional = isinstance(self.views, ConditionalAllocator)
+        flags = telemetry.extra.get("base_available_to_g2")
+        if not conditional and (flags is None or observed is None):
+            return result
         if observed is None:
             observed = pages.new_full((*pages.shape, self.cfg.page), -2)
-        # Validate a matching packed BASE from actual paid G1 attachments.
+        # Match BASE only among this request's actual reader inputs.
         base = ((observed[..., 0] == syntax.REC_OPEN) & (observed[..., 3] == syntax.BASE)
                 & (observed[..., 5] == syntax.SHARED) & (observed[..., 7] == syntax.REC_CLOSE)
                 & (observed[..., 1:3] == prompt[:, None, -3:-1]).all(-1))
-        row, col = (base & (self._read_goals == 1)[:, None]).nonzero(as_tuple=True)
-        self._base[sequence[row]] = observed[row, col]
-        self._base_epoch[sequence[row]] = self.views.base_epoch
-        # Feed cached public B to the syntax reader only. Keep page charges
-        # and copying unchanged, preserving a matching O in the other slot.
-        use = self.views.context.cached_base[owners] & (self._read_goals == 2) & ~base.any(1)
-        override = ((observed[..., 0] == syntax.EXCEP_OPEN)
-                    & (observed[..., 1:3] == prompt[:, None, -3:-1]).all(-1))
-        slot = override.long().argmin(1)
-        observed[use, slot[use]] = self._base[sequence[use]]
+        has_base = base.any(1)
+        g2 = archive.goals == 2
+        if conditional:
+            row, col = (base & (archive.goals == 1)[:, None]).nonzero(as_tuple=True)
+            self._base[sequence[row]] = observed[row, col]
+            self._base_epoch[sequence[row]] = self.views.base_epoch
+            # Feed cached public B to the syntax reader only. Keep page charges
+            # and copying unchanged, preserving a matching O in the other slot.
+            use = self.views.context.cached_base[owners] & g2 & ~has_base
+            override = ((observed[..., 0] == syntax.EXCEP_OPEN)
+                        & (observed[..., 1:3] == prompt[:, None, -3:-1]).all(-1))
+            slot = override.long().argmin(1)
+            observed[use, slot[use]] = self._base[sequence[use]]
+            has_base |= use
+        if flags is not None:
+            flags.view(-1)[archive.requests] = g2 & has_base
         return features, copy, available, observed, record
 
 
@@ -631,6 +647,7 @@ def audit_pages(result, role_pages: Tensor) -> dict[str, Tensor]:
     b = cached_hits[:, :, 1:, 1].any(2)
     o = cached_hits[:, :, 2, 2]
     carried_hits = torch.stack((d, b, o), -1)
+    base_available_to_g2 = extra["base_available_to_g2"].view(n, 2, 3)[:, :, 2]
     detail, base, override = paid_hits.unbind(2)
     db, bo, do = detail & base, base & override, detail & override
     stop = paid == 0
@@ -639,5 +656,5 @@ def audit_pages(result, role_pages: Tensor) -> dict[str, Tensor]:
         "newly_paid_pages": paid, "carried_pages": unique.sum(-1),
         "paid_hits": paid_hits, "carried_hits": carried_hits,
         "role_hits": paid_hits | carried_hits, "actions": actions,
-        "do_without_cached_base": do & ~b,
+        "do_without_cached_base": do & ~base_available_to_g2,
     }

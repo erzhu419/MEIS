@@ -177,7 +177,8 @@ def evaluate(model, args, length, device):
         "pairs": args.eval_pairs, "scene_ids": scene_ids,
         "by_preference_15": fine, "floor": worst_goal_floor(triples),
         **reduce_dh15(fine), "bootstrap": bootstrap, "bootstrap_ci": bootstrap["ci95"],
-        "subtree_fpr_by_depth": {d: fp / max(1, absent) for d, (fp, absent) in fpr_counts.items()},
+        "subtree_fpr_by_depth": {d: (fp / absent if absent else None)
+                                 for d, (fp, absent) in fpr_counts.items()},
         "subtree_counts_by_depth": {d: {"false_positives": fp, "absent": absent}
                                     for d, (fp, absent) in fpr_counts.items()},
         "byte_counts": {"node_bytes": model.bloom.node_bytes, "persistent": persistent,

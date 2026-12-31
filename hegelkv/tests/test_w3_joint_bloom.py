@@ -280,6 +280,29 @@ def test_preference_can_displace_detail_and_smaller_sets_fit(cfg):
 
 
 @torch.inference_mode()
+def test_reused_g1_base_does_not_ground_fresh_exact1024_g2(cfg):
+    cfg = replace(cfg, width=64, state_dim=32)
+    model = jb.build_t8b_arm("Exact1024", cfg).eval()
+    batch = syntax.sample_batch("r5", variant="packed", cfg=cfg, batch_pairs=4, seq_len=4096,
+                                seed=(401 << 32) + 1_000_002, split="dev")
+    pref = batch.public.preference
+    public = replace(batch.public, preference=pref.new_tensor([1., 0., 0.]).expand_as(pref))
+    result = model(public, return_trace=True)
+    roles = batch.targets.meta["r5_page_roles"]
+    audit = jb.audit_pages(result, roles)
+
+    row = 1
+    detail, base, override = roles[row].tolist()
+    pages = result.telemetry.extra["paid_pages"][row]
+    assert not result.route.valid[row, 4].any() and base in pages[4]
+    assert result.route.valid[row, 5].any() and set(pages[5].tolist()) == {detail, override}
+    assert audit["carried_hits"][row, 1, 1]
+    assert audit["do_without_cached_base"][row, 1]
+    available = result.telemetry.extra["base_available_to_g2"]
+    assert available[row, 2] and not available[row, 5]
+
+
+@torch.inference_mode()
 def test_cached_base_can_ground_an_exception_edit_without_an_extra_read(cfg):
     model = jb.build_t8b_arm("H256_A", cfg).eval()
     # Prefer two pages when any fresh goal can gain. Cached B + a local
@@ -298,6 +321,7 @@ def test_cached_base_can_ground_an_exception_edit_without_an_extra_read(cfg):
     assert not audit["carried_hits"][active & base_edit, 1, 1].any()
     warm = active & ~base_edit & audit["carried_hits"][:, 1, 1]
     assert warm.any() and not audit["newly_paid_pages"][warm, 1].any()
+    assert result.telemetry.extra["base_available_to_g2"][warm, 5].all()
     assert (result.logits[warm, 5, 0].argmax(-1) == batch.targets.answers[warm, 5, 0]).all()
     assert model._base is None and model.views.context is None
 
@@ -329,4 +353,13 @@ def test_two_step_cpu_cli(tmp_path, arm):
     assert bool(counts["shortlist"]) == arm.endswith("_A")
     assert bool(cell["shortlist_pages"]) == arm.endswith("_A")
     if arm == "Exact1024":
-        assert max(cell["subtree_fpr_by_depth"].values()) == 0
+        depths = cell["subtree_counts_by_depth"]
+        assert depths["0"]["absent"] == 0
+        assert any(row["absent"] > 0 for row in depths.values())
+        for depth, row in depths.items():
+            assert row["false_positives"] == 0
+            rate = cell["subtree_fpr_by_depth"][depth]
+            if row["absent"]:
+                assert rate == 0.0
+            else:
+                assert rate is None

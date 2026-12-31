@@ -326,4 +326,6 @@ def test_r3_transfer_schedule_and_smoke(tmp_path):
     args = _parse_args(["--regime", "r3", "--arm", "mixed_S", "--output-json", str(tmp_path / "r3.json")])
     assert args.phases == [(300, 512, "direct"), (500, 1024, "one_hop"), (800, 4096, "crossed")]
     _, cell = _cli(tmp_path, "mixed_S", regime="r3")
+    assert cell["private_accuracy"] is None
+    assert cell["pg_hit_rate"] is None
     assert all(f"branch_{branch}" in cell for branch in "BEDF")
