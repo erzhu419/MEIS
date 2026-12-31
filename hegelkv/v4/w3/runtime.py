@@ -553,11 +553,11 @@ def sink_heavy_hitter_eviction(engine, archive, *, budget, sink_tokens, n_online
                 q, k, v = engine._project(layer, hidden, rope)
                 if kv:
                     k, v = (torch.cat((old, new), dim=2) for old, new in zip(kv[i], (k, v)))
-                logits = _group_matmul(q.float(), k.float().mT) * q.size(-1) ** -0.5
+                logits = _group_matmul(q, k.mT).float() * q.size(-1) ** -0.5
                 weights = logits.masked_fill_(future, -torch.inf).softmax(-1)
                 scores += weights.sum((0, 1, 2))
                 if i + 1 < len(decoder.layers):
-                    attended = _group_matmul(weights, v.float()).to(q.dtype)
+                    attended = _group_matmul(weights.to(v.dtype), v)
                     hidden = engine._finish(layer, hidden, attended)
                 fresh.append((k, v))
             kv = fresh

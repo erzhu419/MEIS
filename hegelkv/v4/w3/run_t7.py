@@ -86,6 +86,8 @@ def parse_args(argv=None):
                    help="add paired causal binding controls to R6 evicted serving")
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--repetitions", type=int, default=3)
+    p.add_argument("--eviction-chunk-size", type=int, default=64,
+                   help="streaming chunk size for sink_heavy_hitter_eviction")
     p.add_argument("--decode-backend", choices=("sdpa", "triton"), default="sdpa",
                    help="warm hybrid single-token attention")
     p.add_argument("--layer-boundary", type=int, default=0,
@@ -112,7 +114,7 @@ def parse_args(argv=None):
             args.stage != "3.4_serving" or args.suite not in ("r6_evicted", "all")
             or min(args.top_k, args.page_cap) < 1):
         p.error("--stateful-evicted-control requires r6_evicted serving with at least one remote page")
-    if args.warmup < 0 or min(args.repetitions, args.budget_dev_pairs) < 1:
+    if args.warmup < 0 or min(args.repetitions, args.budget_dev_pairs, args.eviction_chunk_size) < 1:
         p.error("invalid trial counts")
     if args.eval_pairs is not None and (args.eval_pairs < 0 or
                                        (args.eval_pairs == 0 and args.suite != "longmemeval_ku")):
@@ -746,7 +748,8 @@ def _serve_evicted_pairs(job, cases, model, scout_oom):
         if case.item.world in worlds:
             raise ValueError("duplicate R6 world")
         worlds[case.item.world] = case
-    for worlds in pairs.values():
+    t_pairs = perf_counter()
+    for p_idx, worlds in enumerate(pairs.values(), 1):
         if set(worlds) != {0, 1}:
             raise ValueError("missing paired R6 world")
         evicted = {w: _capture_and_evict(job.engine.tokenizer, case) for w, case in worlds.items()}
@@ -756,6 +759,7 @@ def _serve_evicted_pairs(job, cases, model, scout_oom):
         for w, (case, native) in evicted.items():
             states = dict(native_state=native, swapped_state=evicted[1 - w][1], stateless_control=(None, 0.))
             controls[w] = _serve_case(job, case, model, scout_oom, states)
+        print(f"[serving] suite={cases[0].suite} L={cases[0].length} pair={p_idx}/{len(pairs)} elapsed={perf_counter()-t_pairs:.1f}s", flush=True)
         visible = {row["visible_token_hash"] for rows in controls.values() for row in rows.values()}
         if len(visible) > 1:
             raise ValueError("R6 interventions changed visible tokens")
@@ -783,7 +787,7 @@ def _serving_factory(job, case, model, arm, authorized_state=None):
             budget = 64 + len(case.ids) - max(0, len(case.ids) - 512) // 64 * 64 + 64 * min(k, len(case.eligible))
             prepared = rt.sink_heavy_hitter_eviction(
                 engine, archive, budget=min(budget, len(case.ids)), sink_tokens=min(64, len(case.ids)),
-                n_online=n_online)
+                n_online=n_online, chunk_size=args.eviction_chunk_size)
         elif arm not in STATE_CONTROLS:
             if arm == "b_static_packed":
                 prepared = rt.native_full_kv(engine, archive, n_online=0)
@@ -852,7 +856,19 @@ def _serve_case(job, case, model, scout_oom=None, states=None):
             job.record(case, arm, status="OOM", error=scout_oom, scope="scout_setup")
         else:
             arms[arm] = _serving_factory(job, case, model, arm)
-    results = rt.benchmark_serving_request(arms, device=args.device, warmup=args.warmup,
+    reusable = ("sink_heavy_hitter_eviction", "native_full_kv")
+    last_query = {}
+    bench_arms = {}
+    for arm, factory in arms.items():
+        if arm in reusable:
+            def _wrapped(f=factory, a=arm):
+                q = f()
+                last_query[a] = q
+                return q
+            bench_arms[arm] = _wrapped
+        else:
+            bench_arms[arm] = factory
+    results = rt.benchmark_serving_request(bench_arms, device=args.device, warmup=args.warmup,
                                            repetitions=args.repetitions, seed=args.seed + case.number)
     controls = {}
     for arm, summary in results.items():
@@ -862,7 +878,7 @@ def _serve_case(job, case, model, scout_oom=None, states=None):
         if samples:
             # Accuracy uses natural EOS and a fresh request. Never score a fixed-length timing run.
             try:
-                quality = arms[arm]()(None)
+                quality = last_query[arm](None) if arm in last_query else arms[arm]()(None)
             except (MemoryError, ValueError, RuntimeError) as exc:
                 status = rt.failure_status(exc)
                 failures.append(dict(status=status, error=str(exc), trial="quality"))
@@ -911,11 +927,14 @@ def stage_serving(args):
         model, scout_oom = None, f"scout setup failed: {exc}"
     with torch.inference_mode():
         for cases in job.cohorts():
+            t_cohort = perf_counter()
             if args.stateful_evicted_control and cases[0].suite == "r6_evicted":
+                print(f"[serving] suite={cases[0].suite} L={cases[0].length} pairs={len(cases)//2} (stateful)", flush=True)
                 _serve_evicted_pairs(job, cases, model, scout_oom)
             else:
-                for case in cases:
+                for idx, case in enumerate(cases, 1):
                     _serve_case(job, case, model, scout_oom)
+                    print(f"[serving] suite={case.suite} L={case.length} item={idx}/{len(cases)} elapsed={perf_counter()-t_cohort:.1f}s", flush=True)
     return job
 
 
