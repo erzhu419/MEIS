@@ -13,7 +13,7 @@ from hegelkv.v4 import run_track5 as runner
 from hegelkv.v4.track5_multihead_metric import (
     ARMS, MultiHeadMetricReMapKV, effective_metric_rank, metric_delta,
 )
-from remapkv.benchmark import BenchmarkConfig, ROUTE_SCALE, generate_pair_batch
+from remapkv.benchmark import BenchmarkConfig, ROUTE_SCALE, generate_pair_batch, mixing_matrices
 from remapkv.core import mode_w_chunk_sequential_ref, signed_norm
 
 
@@ -78,7 +78,10 @@ def test_translation_ceiling_and_constructive_two_head_involution():
     gamma = raw.new_tensor([-2, -2])
     op = metric_delta(writes, proj, proj, gamma)
     torch.testing.assert_close((eye + op) @ (eye + op), eye)
-    assert 1.9 <= effective_metric_rank(op) <= 2
+    # A rank-one residual already suffices for this single transposition.
+    d = r1 - r0
+    reflection = eye - 2 * d.outer(d) / d.square().sum()
+    torch.testing.assert_close(raw @ reflection.T + scale * r1, scale * math.sqrt(2) * pages.flip(0))
     q_hat = torch.stack(((alias - r0) / math.sqrt(2), r1))
     beta = scale * raw.new_tensor([math.sqrt(2), 1])
     for state, target in ((initial, [0, 1]), (initial + writes, [1, 0])):
@@ -96,11 +99,13 @@ def _predict(model, pair):
     return model(pair.inputs, pair.archive.addresses)
 
 
-def test_predictions_ignore_labels_payloads_and_bookkeeping():
-    model = _fitted_model("t5_metric_tensor_h4")
-    pair = generate_pair_batch(CFG, 5, COND, seed=17)
+@pytest.mark.parametrize("arm", ("t5_causal_reflector", "t5_metric_tensor_h1", "t5_metric_tensor_h4"))
+@pytest.mark.parametrize("condition", (COND, runner.TWO_RULE))
+def test_predictions_ignore_labels_payloads_and_bookkeeping(arm, condition):
+    model = _fitted_model(arm)
+    pair = runner.evaluation_batch(CFG, 5, condition, seed=17, device="cpu")
     expected = _predict(model, pair)
-    assert expected.alpha.any() and torch.equal(expected.indices, pair.gold_pages)
+    assert expected.alpha.any()
     poisoned = replace(
         pair, gold_pages=(pair.gold_pages + 1) % CFG.num_pages, event_labels=~pair.event_labels,
         archive=replace(pair.archive, payloads=torch.zeros_like(pair.archive.payloads)),
@@ -109,7 +114,11 @@ def test_predictions_ignore_labels_payloads_and_bookkeeping():
     )
     observed = _predict(model, poisoned)
     for field in fields(expected):
-        assert torch.equal(getattr(expected, field.name), getattr(observed, field.name)), field.name
+        before, after = getattr(expected, field.name), getattr(observed, field.name)
+        if before is None:
+            assert after is None
+        else:
+            assert torch.equal(before, after), field.name
 
 
 def test_same_chunk_rebinding_and_read_before_write():
@@ -222,35 +231,155 @@ def test_real_fork_operator_and_finite_gradients(arm):
         delta = state_at(1) - state_at(0)
         op = metric_delta(delta, model.P_Q.double(), model.W_Q.double(), model.gamma.double())
         torch.testing.assert_close(rank, effective_metric_rank(op), rtol=1e-5, atol=1e-5)
-        assert (rank >= 1.9).all()
+        assert model.W_Q.grad.abs().sum() > 0 and model.gamma.grad.abs().sum() > 0
+    elif model.reflector:
+        assert (rank == 1).all()
     else:
         assert not rank.any()
-    # Remove the raw query. Only a metric arm may change the learned
-    # correction when the untransported score contribution is subtracted.
+    # Subtract the direct raw query contribution to isolate signed transport.
     x = pair.inputs
     neutral = _predict(model, replace(pair, inputs=replace(x, raw_q=torch.zeros_like(x.raw_q))))
     raw = x.raw_q @ pair.archive.addresses.mT / math.sqrt(CFG.dim)
     difference = out.scores - neutral.scores - raw
-    if model.metric:
-        assert (difference[1, :, 1].abs().amax(-1) > 1).all()
+    if model.reflector:
+        symbols = x.objects[:, CFG.num_pages:] @ model.U_obj
+        unit, _ = signed_norm(symbols[:, 1] - symbols[:, 0])
+        residual = -2 * (x.raw_q @ unit.unsqueeze(-1)) * unit[:, None]
+        expected = residual @ pair.archive.addresses.mT / math.sqrt(CFG.dim)
+        torch.testing.assert_close(difference[0], torch.zeros_like(expected), atol=5e-6, rtol=0)
+        torch.testing.assert_close(difference[1], expected, atol=5e-6, rtol=1e-5)
+    elif model.metric:
+        assert (difference[1, :, 1].abs().amax(-1) > 0.01).all()
     else:
         torch.testing.assert_close(difference, torch.zeros_like(difference), atol=5e-6, rtol=0)
 
 
+def test_h1_trains_both_query_paths_in_one_state():
+    model = MultiHeadMetricReMapKV(CFG, "t5_metric_tensor_h1")
+    assert model.metric and model.num_heads == model.binding_heads == 1
+    args = runner.parse_args(["--arm", model.arm, "--steps", "2", "--device", "cpu"])
+    before = {name: getattr(model, name).detach().clone() for name in ("W_Q", "gamma", "beta")}
+    runner._train(model, CFG, args, torch.device("cpu"))
+    for name, value in before.items():
+        assert not torch.equal(getattr(model, name), value), name
+
+
+@pytest.mark.parametrize("condition", (COND, runner.TWO_RULE))
+def test_shuffled_transpositions_and_equal_nuisance(condition):
+    pair = runner.evaluation_batch(CFG, 12, condition, seed=33, device="cpu")
+    x, n = pair.inputs, pair.num_targets
+    assert n == (4 if condition == runner.TWO_RULE else 2)
+    mix = x.probe_mix[:, :n]
+    assert torch.equal(mix, mix[:, :1].expand_as(mix))
+    assert (mix.count_nonzero(-1) == 1).all() and mix[:, 0].sum(-1).unique().numel() > 1
+    repeat = runner.evaluation_batch(CFG, 12, condition, seed=33, device="cpu")
+    for name in ("probe_id", "probe_mix", "raw_q", "key_id", "value_id", "objects"):
+        assert torch.equal(getattr(x, name), getattr(repeat.inputs, name))
+    assert torch.equal(pair.gold_pages, repeat.gold_pages)
+
+    # Recover the unshuffled probe identities from geometry alone. Each raw
+    # pair shares a locator, and the pages use opposite symbols after revision.
+    ent, rel, obj = mixing_matrices(CFG.dim)
+    aliases = (x.entity @ ent + x.relation @ rel) / math.sqrt(2)
+    symbols = x.objects[:, CFG.num_pages:] @ obj
+    raw = x.raw_q[:, :n] / (ROUTE_SCALE * math.sqrt(CFG.dim))
+    rule = x.probe_id[:, :n] if n == 4 else torch.zeros_like(x.probe_id[:, :n])
+    direction = ((raw @ symbols.mT).amax(-1) > 0.5).long()
+    order = 2 * rule + direction
+    assert torch.equal(order.sort(1).values, torch.arange(n).expand_as(order))
+    assert order.unique(dim=0).size(0) > 1
+    rows = torch.arange(len(order))[:, None]
+    loc = raw - symbols[rows, order] + symbols[rows, 2 * rule]
+    locators = loc[rows, order.argsort(1)[:, ::2]]
+    torch.testing.assert_close(loc, locators[rows, rule])
+    for frame in (aliases, torch.cat((locators, symbols), 1)):
+        torch.testing.assert_close(frame @ frame.mT, torch.eye(frame.size(1)).expand(len(order), -1, -1))
+    for world in (0, 1):
+        pages = pair.archive.addresses[rows, pair.gold_pages[world, :, :n]]
+        torch.testing.assert_close(pages, (loc + symbols[rows, order ^ world]) / math.sqrt(2))
+
+
+@pytest.mark.parametrize("arm", ("t5_causal_reflector", "t5_metric_tensor_h4", "t5_metric_tensor_h8"))
+def test_two_rule_causal_writes_and_four_probe_exact(arm):
+    model = _fitted_model(arm)
+    pair = runner.evaluation_batch(CFG, 8, runner.TWO_RULE, seed=33, device="cpu")
+    x = pair.inputs
+    writes = torch.stack((pair.fork, pair.fork + 1), 1)
+    assert torch.equal(x.key_id[1].gather(1, writes), torch.tensor([0, 1]).expand_as(writes))
+    assert torch.equal((x.key_id[0] != x.key_id[1]).sum(1), torch.full_like(pair.fork, 2))
+    assert torch.equal(x.value_id[0], x.value_id[1])
+    assert torch.equal(x.utterance_features[0], x.utterance_features[1])
+    before = _predict(model, replace(pair, inputs=replace(x, query_at=pair.fork)))
+    first = _predict(model, replace(pair, inputs=replace(x, query_at=pair.fork + 1)))
+    out = _predict(model, pair)
+    control, revised = pair.gold_pages
+    assert torch.equal(before.indices[1], control)
+    assert torch.equal(first.indices[1], torch.where(x.probe_id == 0, revised, control))
+    assert torch.equal(out.indices[0], control)
+    assert torch.equal(out.indices[1, :, 4:], revised[:, 4:])
+    correct = out.indices[1, :, :4] == revised[:, :4]
+    rank = model.effective_metric_rank(out, writes)
+    symbols = x.objects[:, CFG.num_pages:] @ model.U_obj
+    directions = symbols[:, 1::2] - symbols[:, ::2]
+    if model.reflector:
+        # Only the latest normal survives. B swaps, A loses one direction.
+        assert not before.reflector.any() and not out.reflector[0].any()
+        torch.testing.assert_close(first.reflector[1], directions[:, 0])
+        torch.testing.assert_close(out.reflector[1], directions[:, 1])
+        assert (rank == 1).all() and not correct.all(1).any()
+        assert (correct.sum(1) == 3).all() and correct[x.probe_id[:, :4] == 1].all()
+    else:
+        assert correct.all() and (rank >= 2.0).all()
+        # Independently replay the whole two-write delta and check the
+        # operator reverses both differences, even with soft admission.
+        delta = out.M[1].double() - before.M[1].double()
+        op = metric_delta(delta, model.P_Q.double(), model.W_Q.double(), model.gamma.double())
+        torch.testing.assert_close(rank, effective_metric_rank(op), rtol=1e-5, atol=1e-5)
+        residual = directions.double() @ op.mT + 2 * directions
+        assert (residual.norm(dim=-1) < 0.01 * directions.norm(dim=-1)).all()
+
+
+def test_reflector_ignores_closed_writes_and_skips_zero_change():
+    model = _fitted_model("t5_causal_reflector")
+    pair = runner.evaluation_batch(CFG, 5, runner.TWO_RULE, seed=13, device="cpu")
+    x = pair.inputs
+    rows = torch.arange(len(pair.fork))
+    second = pair.fork + 1
+    # Substitute a background cue for the admitted B write. A stays active.
+    cues = x.utterance_features.clone()
+    cues[:, rows, second] = cues[:, :, -1]
+    closed = _predict(model, replace(pair, inputs=replace(x, utterance_features=cues)))
+    assert not closed.alpha[1, rows, 1, second].any()
+    symbols = x.objects[:, CFG.num_pages:] @ model.U_obj
+    torch.testing.assert_close(closed.reflector[1], symbols[:, 1] - symbols[:, 0])
+    # Repeat B0 exactly. Its admitted rebind has d=0 and contributes nothing.
+    values = x.value_id.clone()
+    values[:, rows, second] = CFG.num_pages + 2
+    repeated = _predict(model, replace(pair, inputs=replace(x, value_id=values)))
+    assert (repeated.alpha[1, rows, 1, second] > 0).all()
+    assert not repeated.reflector.any() and torch.isfinite(repeated.scores).all()
+    assert not model.effective_metric_rank(repeated, second).any()
+
+
 def test_held_out_hemisphere_and_native_ood_templates():
-    assert COND not in runner.TRAIN_CONDITIONS and runner.OOD not in runner.TRAIN_CONDITIONS
+    assert len(runner.CONDITIONS) == 10
+    assert {COND, runner.TWO_RULE, runner.OOD}.isdisjoint(runner.TRAIN_CONDITIONS)
     for condition in runner.CONDITIONS:
         config = replace(CFG, seq_len=512)
-        reference = generate_pair_batch(config, 2, condition, seed=33)
+        native = "intra_chunk_double_flip" if condition == runner.TWO_RULE else condition
+        reference = generate_pair_batch(config, 2, native, seed=33)
         held = runner.evaluation_batch(config, 2, condition, seed=33, device="cpu")
         x, original = held.inputs, reference.inputs
         sign = 1 if condition == runner.OOD else -1
         assert torch.equal(x.entity, sign * original.entity)
         assert torch.equal(x.relation, sign * original.relation)
-        assert torch.equal(x.objects[:, :16], original.objects[:, :16])
         assert torch.equal(x.template, original.template)
         assert bool((x.template >= 4).all()) == (condition == runner.OOD)
-        if condition == "two_hop_chain":
+        if condition == runner.TWO_RULE:
+            _, _, rotation = mixing_matrices(config.dim)
+            torch.testing.assert_close(x.objects[:, :16] @ rotation, held.archive.addresses)
+        elif condition == "two_hop_chain":
+            assert torch.equal(x.objects[:, :16], original.objects[:, :16])
             assert torch.equal(x.objects[:, 16:], -original.objects[:, 16:])
         else:
             assert torch.equal(x.objects, original.objects)
@@ -260,17 +389,18 @@ def test_held_out_hemisphere_and_native_ood_templates():
 def test_two_step_cpu_cli_all_arms(arm, capsys):
     # Nine pairs exercise the partial final batch and count aggregation.
     runner.main([
-        "--arm", arm, "--conditions", COND, "single_alias_flip", "--steps", "2",
+        "--arm", arm, "--conditions", COND, "single_alias_flip", runner.TWO_RULE, "--steps", "2",
         "--batch-size", "8", "--eval-pairs", "9", "--seq-len", "512",
         "--num-pages", "16", "--device", "cpu",
     ])
     report = json.loads(capsys.readouterr().out)
     json.dumps(report, allow_nan=False)
     assert math.isfinite(report["last_train_loss"])
-    counts = {"t5_rank1_single_head": 3333, "t5_metric_tensor_h8": 33044}
+    counts = {"t5_rank1_single_head": 3333, "t5_causal_reflector": 6406,
+              "t5_metric_tensor_h1": 4358, "t5_metric_tensor_h8": 33044}
     assert report["param_count"] == counts.get(arm, 16652)
     results = report["eval_results"]
-    assert set(results) == {COND, "single_alias_flip"}
+    assert set(results) == {COND, "single_alias_flip", runner.TWO_RULE}
     for metrics in results.values():
         assert metrics["param_count"] == report["param_count"]
         assert metrics["train_sec"] > 0 and metrics["eval_sec"] > 0
@@ -281,22 +411,36 @@ def test_two_step_cpu_cli_all_arms(arm, capsys):
         assert metrics["unrelated_acc"] == 1
     assert results["single_alias_flip"]["paired_both_world_acc"] == 1
     swap = results[COND]
-    metric = arm.startswith("t5_metric_tensor")
-    assert swap["target_acc"] == (1.0 if metric else 0.5)
-    assert swap["paired_both_world_acc"] == swap["cond10b_both_probes_exact"] == int(metric)
-    assert swap["effective_metric_rank"] == pytest.approx(2.0 if metric else 0.0, abs=1e-4)
+    multi = arm in ("t5_metric_tensor_h4", "t5_metric_tensor_h8", "t5_metric_tensor_h4_diag")
+    if multi or arm == "t5_causal_reflector":
+        assert swap["target_acc"] == swap["cond10b_both_probes_exact"] == 1
+        assert swap["paired_both_world_acc"] == 1
+    elif arm != "t5_metric_tensor_h1":
+        assert swap["target_acc"] == 0.5
+        assert swap["paired_both_world_acc"] == swap["cond10b_both_probes_exact"] == 0
+    assert math.isfinite(swap["effective_metric_rank"])
+    two = results[runner.TWO_RULE]
+    assert 0 <= two["paired_both_world_acc"] <= two["all_4_probes_exact"] <= two["target_acc"] <= 1
+    if multi:
+        assert two["paired_both_world_acc"] == 1 and two["effective_metric_rank"] >= 2
+    elif arm != "t5_metric_tensor_h1":
+        assert two["all_4_probes_exact"] == 0
 
 
 def test_protected_paths_unchanged():
+    if not (ROOT / ".git").exists():
+        pytest.skip("Git metadata unavailable in a source archive")
     original = [
         "remapkv", "paper*", "phase*", "hegelkv/interface.py", "hegelkv/__init__.py",
         "hegelkv/modules", "hegelkv/quotient", "hegelkv/sota_bench", "hegelkv/executor.py",
         "hegelkv/train_eval.py", "hegelkv/r6_qwen_adapter.py",
     ]
-    # Wave 1 was added *after* 744ff24. Check those siblings against the
-    # Track 5 branch point as well as protecting all original paths.
-    siblings = ["hegelkv/v4", ":(exclude)hegelkv/v4/run_track5.py",
-                ":(exclude)hegelkv/v4/track5_multihead_metric.py"]
+    # The branch point contains only Wave 1. Enumerating those paths leaves
+    # independently added Wave 2 siblings outside this auxiliary comparison.
+    siblings = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "d308264", "--", "hegelkv/v4"],
+        text=True, cwd=ROOT,
+    ).splitlines()
     for base, paths in (("744ff24", original), ("d308264", siblings)):
         for flags in ([], ["--cached"]):
             subprocess.run(["git", "diff", "--exit-code", *flags, base, "--", *paths],

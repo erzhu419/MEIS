@@ -15,7 +15,9 @@ from remapkv.core import (
 
 _HEADS = {
     "t5_rank1_single_head": 1,
+    "t5_causal_reflector": 2,
     "t5_multihead_add_h4": 4,
+    "t5_metric_tensor_h1": 1,
     "t5_metric_tensor_h4": 4,
     "t5_metric_tensor_h8": 8,
     "t5_metric_tensor_h4_diag": 4,
@@ -36,6 +38,26 @@ def effective_metric_rank(operator: Tensor) -> Tensor:
 def metric_delta(delta_M: Tensor, P_Q: Tensor, W_Q: Tensor, gamma: Tensor) -> Tensor:
     """Sum the actual per-head operators before taking any singular values."""
     return ((P_Q @ delta_M @ W_Q) * gamma[:, None, None]).sum(-3)
+
+
+def _latest_symbol_change(inputs: AddressInputs, objects: Tensor, admitted: Tensor) -> Tensor:
+    """Recover the last admitted same-key symbol pair in each world's read prefix."""
+    # Use exact decoded symbols. A soft matrix read can contain other keys or
+    # leave a tiny nonzero difference when the same symbol is repeated.
+    def last_per_key(times):
+        last = times.new_full((*times.shape[:2], inputs.entity.size(1)), -1)
+        return last.scatter_reduce_(2, inputs.key_id, times, "amax")
+
+    time = torch.arange(admitted.size(-1), device=admitted.device)
+    times = torch.where(admitted, time, -1)
+    last = last_per_key(times)
+    previous = last_per_key(times.masked_fill(times == last.gather(2, inputs.key_id), -1))
+    end, key = last.masked_fill(previous < 0, -1).max(2, keepdim=True)
+    start = previous.gather(2, key)
+    ids = inputs.value_id.gather(2, torch.cat((start, end), 2).clamp_min(0))
+    rows = torch.arange(objects.size(0), device=objects.device)[:, None]
+    old, new = objects[rows, ids].unbind(2)
+    return (new - old).masked_fill(end < 0, 0)
 
 
 class AdmissionHead(nn.Module):
@@ -81,15 +103,15 @@ class Prediction:
     # The evaluator can select a write without passing a fork into forward.
     errors: Tensor | None
     keys: Tensor | None
+    reflector: Tensor | None  # (world, batch, d), zero without a symbol change
 
 
 class MultiHeadMetricReMapKV(nn.Module):
     """Full-width associative and semantic heads with a shared admission rule.
 
-    Each group of four has page and symbol binding heads, plus two heads
-    that store directions of the preceding and incoming symbol on a rebind.
-    The only distinction between the two H=4 full-Gram models is the source
-    of the W_Q branch. No subject index or rule identity is privileged.
+    H1 shares one state across all bindings. The reflector keeps separate page
+    and symbol bindings. Each group of four adds two semantic heads for the
+    preceding and incoming symbol on a rebind.
     """
 
     def __init__(
@@ -103,7 +125,8 @@ class MultiHeadMetricReMapKV(nn.Module):
             raise ValueError("Expected a finite nonnegative Frobenius radius")
         self.config, self.arm, self.max_frob_norm = config, arm, max_frob_norm
         self.num_heads = h = _HEADS[arm]
-        self.binding_heads = b = max(1, h // 2)
+        self.reflector = arm == "t5_causal_reflector"
+        self.binding_heads = b = h if h <= 2 else h // 2
         self.metric = arm.startswith("t5_metric_tensor_")
         self.diagonal = arm.endswith("_diag")
         self.admission = AdmissionHead()
@@ -124,10 +147,13 @@ class MultiHeadMetricReMapKV(nn.Module):
         beta = torch.zeros(h)
         beta[:b] = ROUTE_SCALE * math.sqrt(d) / copies
         self.beta = nn.Parameter(beta)
-        if h > 1:
+        if self.metric or h > b:
             self.W_Q = nn.Parameter(basis.clone())
-            gamma = torch.zeros(h)
-            gamma[b:] = -2.0 / copies
+            # H1 uses its only state for both paths. Larger arms initially
+            # route the signed projection through their semantic heads only.
+            gamma = torch.full((h,), -2.0 / copies)
+            if h > b:
+                gamma[:b] = 0
             self.gamma = nn.Parameter(gamma)
 
     def _chunk(
@@ -190,9 +216,12 @@ class MultiHeadMetricReMapKV(nn.Module):
                 symbol = value >= self.config.num_pages
                 valid = valid & (symbol == (heads >= b // 2))
             binding = self._chunk(M[:, :, :b], G[:, :, :b], k, v, cue, valid)
-            if h == 1:
+            if h == b:
                 M, G = binding.M, binding.G
                 scores, alpha = binding.logits, binding.alpha
+                if self.metric and not self.training:
+                    errors.append(binding.errors[1].detach())
+                    factors.append(binding.keys[1].detach())
             else:
                 sym = slice(b // 2, b)
                 # A unit binding gives response ~1. A weak cross-key response
@@ -219,7 +248,10 @@ class MultiHeadMetricReMapKV(nn.Module):
                 torch.cat(errors, -2) if errors else None,
                 torch.cat(factors, -2) if factors else None)
 
-    def _transport(self, M: Tensor, keys: Tensor, objects: Tensor, inputs: AddressInputs) -> Tensor:
+    def _transport(
+        self, M: Tensor, keys: Tensor, objects: Tensor, inputs: AddressInputs,
+        direction: Tensor | None,
+    ) -> Tensor:
         rows = torch.arange(keys.size(0), device=keys.device)[:, None, None]
         heads = torch.arange(self.num_heads, device=keys.device)[:, None]
         base = keys[rows, heads, inputs.probe_id[:, None]]
@@ -234,10 +266,16 @@ class MultiHeadMetricReMapKV(nn.Module):
             q_hat = torch.where(inputs.two_hop[:, None, :, None], second, q_hat)
         raw = inputs.raw_q.float()
         query = self.beta[:, None, None] * q_hat
-        if self.num_heads > 1:
+        if self.metric or self.num_heads > self.binding_heads:
             source = raw[:, None] if self.metric else q_hat
             query = query + self.gamma[:, None, None] * (source @ self.W_Q.mT)
         correction = (query @ M.mT @ self.P_Q.mT).sum(2)
+        if direction is not None:
+            # Householder residual acts on the raw semantic query only.
+            norm2 = direction.square().sum(-1, keepdim=True)
+            dot = (raw * direction.unsqueeze(-2)).sum(-1)
+            scale = -2 * dot / norm2.masked_fill(norm2 == 0, 1)
+            correction = correction + scale.unsqueeze(-1) * direction.unsqueeze(-2)
         return raw + correction
 
     def forward(self, inputs: AddressInputs, addresses: Tensor) -> Prediction:
@@ -246,20 +284,28 @@ class MultiHeadMetricReMapKV(nn.Module):
             keys, valid = signed_norm(aliases[:, None] @ self.W_K.mT)
             objects = inputs.objects.float() @ self.U_obj
             M, G, logits, alpha, peak, errors, factors = self._scan(inputs, keys, valid, objects)
-            routed = self.router(self._transport(M, keys, objects, inputs), addresses.float())
+            direction = None
+            if self.reflector:
+                # Head 1 admits only symbols, and gates already exclude future writes.
+                direction = _latest_symbol_change(inputs, objects, alpha[:, :, 1] > 0)
+            routed = self.router(self._transport(M, keys, objects, inputs, direction), addresses.float())
             return Prediction(M, G, routed.scores, routed.indices.squeeze(-1), logits,
-                              alpha, peak, errors, factors)
+                              alpha, peak, errors, factors, direction)
 
     @torch.no_grad()
     def effective_metric_rank(self, out: Prediction, at: Tensor) -> Tensor:
-        """Offline SVD of the revision world's elementary write before chunk clipping."""
+        """Rank of the active reflector or the summed revision writes before clipping."""
+        if out.reflector is not None:
+            return out.reflector[1].ne(0).any(-1).to(out.M.dtype)
         if not self.metric:
-            return out.M.new_zeros(at.shape)
+            return out.M.new_zeros(at.size(0))
         if out.errors is None or out.keys is None:
             raise ValueError("Collect write factors in eval mode")
-        rows = torch.arange(at.numel(), device=at.device)
+        # One index per pair or a (batch, writes) set of simultaneous effects.
+        at = at.reshape(at.size(0), -1)
+        rows = torch.arange(at.size(0), device=at.device)[:, None]
         e = out.errors[rows, :, at].double()
         k = out.keys[rows, :, at].double()
-        delta = e.unsqueeze(-1) * k.unsqueeze(-2)
+        delta = torch.einsum("bthd,bthe->bhde", e, k)
         operator = metric_delta(delta, self.P_Q.double(), self.W_Q.double(), self.gamma.double())
         return effective_metric_rank(operator)
