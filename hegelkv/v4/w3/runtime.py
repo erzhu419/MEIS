@@ -11,6 +11,7 @@ from math import ceil, floor
 import random
 import resource
 from statistics import fmean
+import sys
 from time import perf_counter
 from typing import Any, Callable, Mapping, Sequence
 
@@ -574,6 +575,31 @@ def sink_heavy_hitter_eviction(engine, archive, *, budget, sink_tokens, n_online
     return PackedReader(engine, layout, kv if kv else _refill(engine, layout), source=archive)
 
 
+def retention_recall(physical_indices, gold_pages, *, prefix_len, page_size=64, answer_positions=()):
+    """Join physical survivors with evaluator-only annotations after inference.
+
+    A full page includes every original token, including on a short final page.
+    Missing annotations give undefined recall.
+    """
+    if prefix_len < 0 or page_size <= 0:
+        raise ValueError("invalid prefix length or page size")
+    survivors = set(physical_indices)
+    pages = set(gold_pages)
+    answers = set(answer_positions) if answer_positions is not None else set()
+    touched = full = 0
+    for page in pages:
+        start = page * page_size
+        if not 0 <= start < prefix_len:
+            raise ValueError("gold page outside prefix")
+        positions = range(start, min(start + page_size, prefix_len))
+        retained = sum(i in survivors for i in positions)
+        touched += retained > 0
+        full += retained == len(positions)
+    return dict(touched_page_recall=touched / len(pages) if pages else None,
+                full_page_recall=full / len(pages) if pages else None,
+                answer_token_recall=len(answers & survivors) / len(answers) if answers else None)
+
+
 @dataclass
 class KUPack:
     items: list[datasets.LongMemEvalItem]
@@ -670,6 +696,12 @@ def failure_status(error):
     return "error"
 
 
+def process_peak_cpu_mb():
+    """Process-wide ru_maxrss high-water mark in MiB, shared across trials and arms."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / (2**20 if sys.platform == "darwin" else 1024)
+
+
 def _measure(ingest, device):
     cuda = device.type == "cuda"
     if cuda:
@@ -706,7 +738,8 @@ def _measure(ingest, device):
     if cuda:
         timings.update({"cuda_" + k: v for k, v in metrics(
             lambda a, b: events[a].elapsed_time(events[b])).items()})
-    return dict(**result, timings_ms=timings, peak_cpu_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
+    peak_cpu = process_peak_cpu_mb()
+    return dict(**result, timings_ms=timings, process_peak_cpu_mb=peak_cpu, peak_cpu_mb=peak_cpu,
                 peak_vram_mb=torch.cuda.max_memory_allocated(device) / 2**20 if cuda else 0.0)
 
 

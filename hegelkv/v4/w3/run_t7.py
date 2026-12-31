@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 import json
 from pathlib import Path
-import resource
+import re
 from statistics import median
 import sys
 from time import perf_counter
@@ -32,10 +32,15 @@ from hegelkv.v4.w3 import runtime as rt
 CROSSED = ("A", "B_static", "C", "D", "X", "Y")
 SERVING = ("raw_archive", "warm_hybrid", "native_full_kv", "retrieved_text_contiguous_prefill",
            "sink_heavy_hitter_eviction", "b_static_packed")
+STATE_CONTROLS = ("native_state", "swapped_state", "stateless_control")
 LENGTHS = (16384, 32768, 65536, 131072, 262144)
 SUITES = ("r6_evicted", "r6_retained", "longmemeval_ku", "nolima")
 STAGES = ("3.1_crossed", "3.1_diag256", "3.2_replay", "3.2_router", "3.4_serving")
 SELECTORS = ("quest_hiertree", "snapkv")
+
+
+def _serving_arms(args, suite):
+    return SERVING + (STATE_CONTROLS if args.stateful_evicted_control and suite == "r6_evicted" else ())
 
 
 def require_siblings(*names):
@@ -75,6 +80,10 @@ def parse_args(argv=None):
     p.add_argument("--output-json", type=Path)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--include-g64", action="store_true", help="also cross G64_G64 and P_G64")
+    p.add_argument("--include-tail-swap", action="store_true",
+                   help="cross original and rebuilt remote/tail KV on R6 crossed and replay runs")
+    p.add_argument("--stateful-evicted-control", action="store_true",
+                   help="add paired causal binding controls to R6 evicted serving")
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--repetitions", type=int, default=3)
     p.add_argument("--decode-backend", choices=("sdpa", "triton"), default="sdpa",
@@ -96,6 +105,13 @@ def parse_args(argv=None):
         p.error("lengths must be positive and unique")
     if not 0 <= args.page_cap <= 32 or args.top_k < 0 or args.layer_boundary < 0:
         p.error("invalid page budget or layer boundary")
+    if args.include_tail_swap and (args.stage not in ("3.1_crossed", "3.2_replay")
+                                   or args.suite not in ("r6_retained", "r6_evicted", "all")):
+        p.error("--include-tail-swap requires an R6 crossed or replay run")
+    if args.stateful_evicted_control and (
+            args.stage != "3.4_serving" or args.suite not in ("r6_evicted", "all")
+            or min(args.top_k, args.page_cap) < 1):
+        p.error("--stateful-evicted-control requires r6_evicted serving with at least one remote page")
     if args.warmup < 0 or min(args.repetitions, args.budget_dev_pairs) < 1:
         p.error("invalid trial counts")
     if args.eval_pairs is not None and (args.eval_pairs < 0 or
@@ -139,8 +155,30 @@ class Case:
         self.eligible = tuple(p for p in range(1, max(0, len(self.ids) - 512) // 64)
                               if p not in self.excluded)
 
-    def archive(self):
-        return rt.RawArchiveStore(self.ids, visible_spans=self.spans, prefix_version=self.version)
+    def archive(self, authorized_state=None):
+        return rt.RawArchiveStore(self.ids, visible_spans=self.spans, prefix_version=self.version,
+                                  authorized_state=authorized_state)
+
+    def retention(self, tokenizer, indices):
+        """Join evaluator annotations to actual physical survivors only after generation."""
+        item = self.item
+        positions = ()
+        if isinstance(item, datasets.R6EvalItem):
+            page = item.unrelated_page if self.control else item.gold_page
+            answer = item.unrelated_answer if self.control else item.gold_answer
+            pages = {page}
+            # A packed page may contain two records. Only the matching four digits count.
+            starts = [i for i in item.raw_r6_pair.payload_positions.tolist()
+                      if i // 64 == page and tokenizer.decode(self.ids[i:i + 4]) == answer]
+            if len(starts) == 1:
+                positions = range(starts[0], starts[0] + 4)
+        elif isinstance(item, datasets.LongMemEvalItem):
+            pages = item.latest_evidence_pages | item.earlier_evidence_pages
+        elif isinstance(item, datasets.NoLiMaItem):
+            pages = item.gold_needle_pages
+        else:
+            return {}
+        return rt.retention_recall(indices, pages, prefix_len=len(self.ids), answer_positions=positions)
 
     def score(self, text, tokens, pages):
         item = self.item
@@ -172,6 +210,32 @@ def _layout_info(layout, n_question, n_answer):
                                 if layout.write_positions else 0), layout_name=layout.layout_name)
 
 
+@torch.inference_mode()
+def _preflight_qwen(model, device, dtype):
+    """Exercise the Qwen2.5 APIs used by the packed reader before starting a cohort."""
+    if device.type == "cuda" and dtype == "bf16":
+        with torch.cuda.device(device):
+            if not torch.cuda.is_bf16_supported():
+                raise RuntimeError(f"{device} does not support BF16. Use --dtype fp16 or --dtype fp32.")
+    config, decoder = model.config, model.model
+    heads = getattr(config, "num_attention_heads", None) or 0
+    kv_heads = getattr(config, "num_key_value_heads", None) or 0
+    if min(heads, kv_heads) < 1 or heads % kv_heads:
+        raise RuntimeError("Qwen2.5 requires num_attention_heads divisible by num_key_value_heads. "
+                           "Check the checkpoint config.")
+    for i, layer in enumerate(decoder.layers):
+        if not getattr(getattr(layer, "self_attn", None), "head_dim", None):
+            raise RuntimeError(f"Qwen2.5 layer {i} lacks self_attn.head_dim. Upgrade Transformers.")
+    try:
+        pos = torch.zeros((1, 1), dtype=torch.long, device=device)
+        cos, sin = decoder.rotary_emb(decoder.embed_tokens(pos), pos)
+        if cos.shape != sin.shape or cos.shape != (1, 1, decoder.layers[0].self_attn.head_dim):
+            raise ValueError("unexpected rotary dimensions")
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError("Qwen2.5 requires decoder.rotary_emb(x, position_ids) returning cos and sin. "
+                           "Upgrade Transformers and check the checkpoint.") from exc
+
+
 class Job:
     def __init__(self, args):
         from hegelkv.sota_bench.run_sota_eval import _load_model
@@ -184,6 +248,7 @@ class Job:
         if str(args.model_path) == "tiny" and device.type == "cpu":
             torch.set_num_threads(1)
         tokenizer, model = _load_model(args.model_path, device, "none" if args.dtype == "fp32" else args.dtype)
+        _preflight_qwen(model, device, args.dtype)
         self.engine = SparseQwenEngine(model, tokenizer)
         self.limit = rt._limit(self.engine)
         self.tag = args.model_tag or str(args.model_path)
@@ -200,10 +265,14 @@ class Job:
             # Generate the native 32K control with room for the prompt and decode.
             # Never crop a supplied prefix or alter a generated record.
             if suite.startswith("r6"):
+                capture = args.stateful_evicted_control and suite == "r6_evicted"
                 audit["directive_state"] = "stateless_control" if suite == "r6_evicted" else "retained"
+                if capture:
+                    audit.update(directive_state="paired_controls", state_arms=STATE_CONTROLS,
+                                 state_timing="one-time capture before post-eviction serving trials")
                 return datasets.load_r6_items(tokenizer, length - 128 if length == 32768 else length,
                                               n_pairs=args.eval_pairs or 128, seed=args.seed,
-                                              evicted=suite == "r6_evicted")
+                                              evicted=suite == "r6_evicted" and not capture)
             if suite == "longmemeval_ku":
                 path = args.data_dir
                 if path.is_dir():
@@ -233,7 +302,7 @@ class Job:
                     audit.update(status=rt.failure_status(exc), error=str(exc))
                     if self.args.stage != "3.4_serving":
                         raise
-                    for arm in SERVING:
+                    for arm in _serving_arms(self.args, suite):
                         self.rows.append(dict(suite=suite, length=length, branch=arm,
                                               status=audit["status"], error=str(exc), scope="cohort"))
                     continue
@@ -246,13 +315,15 @@ class Job:
         pages = list(route.chronological_pages()) if route else []
         info = info or dict(prefix_version=case.version, survivor_hash=None, write_layout_hash=None,
                             read_layout_hash=None, compact_prefix_len=None, max_abs_pos=None, max_rel_pos=None)
+        if route:
+            info = dict(info, route_hash=route.route_hash)
         hashes = dict(prefix_hash=case.prefix_hash, question_hash=case.question_hash,
                       **{k: v for k, v in info.items() if k.endswith("_hash") and v is not None})
         counts = dict(counts or {})
         if route:
             counts.setdefault("index_bytes", route.index_bytes)
         if peak_cpu is None:
-            peak_cpu = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+            peak_cpu = rt.process_peak_cpu_mb()
         if peak_gpu is None:
             device = self.engine.device
             peak_gpu = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0.
@@ -263,6 +334,7 @@ class Job:
                           model_bytes=self.model_bytes, **counts), timings_ms=timings or {},
                       peak_vram_mb=peak_gpu, peak_cpu_mb=peak_cpu, error=error).to_dict()
         trace.update(suite=case.suite, length=case.length, prefix_len=len(case.ids),
+                     process_peak_cpu_mb=peak_cpu,
                      question_len=len(case.question), prefix_hash=case.prefix_hash,
                      question_hash=case.question_hash, excluded_pages=case.excluded,
                      status=status, token_ids=tokens, forced_pages=pages, late_layer_union_pages=pages,
@@ -270,6 +342,8 @@ class Job:
         if tokens:
             trace["late_layer_union_pages"] = info.get("observed_pages", pages)
             trace.update(case.score(text, tokens, trace["late_layer_union_pages"]))
+            if branch == "sink_heavy_hitter_eviction" and "gold_page_recall_late" in trace:
+                trace["gold_page_recall_late"] = trace["full_page_recall"]
         assert_finite_json(trace)
         self.rows.append(trace)
         return trace
@@ -321,7 +395,7 @@ def _donor_excluding(engine, case, boundaries):
     return dict(kv=kv, prefix_ids=tuple(archive.public_ids()), hidden_states=states)
 
 
-def _read(job, case, geometry, replay, route, variants, donor=None, **extra):
+def _read(job, case, geometry, replay, route, variants, donor=None, *, tail_swap=False, **extra):
     """All interventions consume the same ranked manifest, IDs and original cut."""
     engine = job.engine
     route = _freeze(route, case.eligible)
@@ -331,23 +405,48 @@ def _read(job, case, geometry, replay, route, variants, donor=None, **extra):
                                               excluded_pages=case.excluded)
     tokens = tuple(case.ids[i] for i in indices)
     generation = 12 if case.suite.startswith("r6") else 32
+    physical = {}
+
+    def decode(branch, bundle, start, **sources):
+        layout = bundle["layout"]
+        reader = rt.PackedReader(engine, layout, bundle["kv"])
+        result = reader.decode(case.question, max_new_tokens=generation, stop_token_ids=job.stops)
+        elapsed = (engine._time() - start) * 1000
+        info = _layout_info(layout, len(case.question), len(result["token_ids"]))
+        info.update(case.retention(engine.tokenizer, indices))
+        timings = dict(bundle["timings_ms"], route_ms=route.route_ms, reader_ms=elapsed,
+                       charged_ms=route.route_ms + elapsed)
+        if donor is not None and bundle.get("layer_boundary"):
+            bundle["byte_counts"].update(donor_kv_bytes=rt.tensor_bytes(donor["kv"]),
+                                         stored_h_b_bytes=rt.tensor_bytes(donor["hidden_states"]))
+        job.record(case, branch, result=result, route=route, info=info, timings=timings,
+                   counts=bundle["byte_counts"], layer_boundary=bundle.get("layer_boundary"),
+                   **sources, **extra)
+
     for branch, name, boundary in variants:
         start = engine._time()
         layout = geometry.build_layout(name, indices, tokens, len(case.ids), prefix_version=case.version,
                                        accepted_context_limit=job.limit, n_online=len(case.question) + generation)
         rt._check_limit(layout, len(case.question) + generation, job.limit)
         bundle = replay.reconstruct_prefix_kv(engine.model, layout, layer_boundary=boundary, donor_state=donor)
-        reader = rt.PackedReader(engine, layout, bundle["kv"])
-        result = reader.decode(case.question, max_new_tokens=generation, stop_token_ids=job.stops)
-        elapsed = (engine._time() - start) * 1000
-        info = _layout_info(layout, len(case.question), len(result["token_ids"]))
-        timings = dict(bundle["timings_ms"], route_ms=route.route_ms, reader_ms=elapsed,
-                       charged_ms=route.route_ms + elapsed)
-        if donor is not None and bundle["layer_boundary"]:
-            bundle["byte_counts"].update(donor_kv_bytes=rt.tensor_bytes(donor["kv"]),
-                                         stored_h_b_bytes=rt.tensor_bytes(donor["hidden_states"]))
-        job.record(case, branch, result=result, route=route, info=info, timings=timings,
-                   counts=bundle["byte_counts"], layer_boundary=bundle["layer_boundary"], **extra)
+        if tail_swap and branch in ("A", "C"):
+            physical[branch] = bundle
+        decode(branch, bundle, start)
+
+    if tail_swap:
+        # Index masks in packed order. Leave the sink original in every cell.
+        pages = set(route.chronological_pages())
+        remote_mask = [i // 64 in pages for i in indices]
+        tail_mask = [i >= len(case.ids) - tail for i in indices]
+        start = engine._time()
+        swaps = replay.swap_remote_tail_kv(physical["A"], physical["C"], remote_mask, tail_mask)
+        shared_ms = (engine._time() - start) * 1000
+        for (r, t), swap in swaps.items():
+            remote = "rebuilt" if r == "C" else "orig"
+            local = "rebuilt" if t == "C" else "orig"
+            swap["timings_ms"] = dict(shared_swap_ms=shared_ms)
+            swap["byte_counts"] = dict(packed_kv_bytes=rt.tensor_bytes(swap["kv"]))
+            decode(f"swap_{remote}_{local}", swap, engine._time(), remote_source=remote, tail_source=local)
 
 
 def _reader_stages(job, geometry, replay, partial=False):
@@ -384,7 +483,8 @@ def _reader_stages(job, geometry, replay, partial=False):
                     else:
                         route = _legacy(engine, state, example.question, method, args)
                     route = replace(route, route_ms=(engine._time() - start) * 1000)
-                    _read(job, example, geometry, replay, route, variants, donor, selector=method)
+                    _read(job, example, geometry, replay, route, variants, donor, selector=method,
+                          tail_swap=r6 and args.include_tail_swap)
             del donor, state
 
 
@@ -456,6 +556,14 @@ def _calibrate(job, model, budget):
     return controller
 
 
+def _shuffled_budgets(budget, cases, ks, seed):
+    lengths = [len(c.ids) for c in cases]
+    shuffled = budget.shuffled_budget_control(ks, lengths, seed=seed)
+    if Counter(zip(lengths, ks)) != Counter(zip(lengths, shuffled)):
+        raise ValueError("shuffled controller changed the within-length budget histogram")
+    return shuffled
+
+
 def _router_cohort(job, cases, geometry, replay, vote, scout, budget, model, controller):
     engine, args = job.engine, job.args
     plans = []
@@ -496,9 +604,7 @@ def _router_cohort(job, cases, geometry, replay, vote, scout, budget, model, con
         routes["R2_adaptive"] = orders[chosen]
         plans.append((routes, orders, chosen, prefill_ms, index_ms))
     ks = [plan[2] for plan in plans]
-    shuffled = budget.shuffled_budget_control(ks, [c.length for c in cases], seed=args.seed)
-    if Counter(ks) != Counter(shuffled):
-        raise ValueError("shuffled controller changed the within-length budget histogram")
+    shuffled = _shuffled_budgets(budget, cases, ks, args.seed)
     for case, (routes, orders, chosen, prefill_ms, index_ms), k in zip(cases, plans, shuffled, strict=True):
         routes["R2_shuffled"] = orders[k]
         for arm, route in routes.items():
@@ -587,14 +693,89 @@ def stage_diag256(args):
     return job
 
 
-def _serving_factory(job, case, model, arm):
+def _capture_and_evict(tokenizer, case):
+    """Read the visible update at its causal cut, retaining only the approved binding."""
+    from hegelkv.sota_bench.run_t5_matrix import _UPDATE
+
+    item = case.item
+    if case.excluded:
+        raise ValueError("R6 state capture requires a visible directive")
+    start = item.directive_page * 64
+    before = perf_counter()
+    bindings = _UPDATE.findall(tokenizer.decode(case.ids[start:start + 64]))
+    if len(bindings) != 1:
+        raise ValueError("expected one visible R6 update")
+    state = torch.tensor(list(json.dumps(bindings[0]).encode()), dtype=torch.uint8, device="cpu")
+    capture_ms = (perf_counter() - before) * 1000
+
+    # Match the ordinary evicted fixture, removing even the unused page contents.
+    ids = case.ids.copy()
+    ids[start:start + 64] = item.raw_r6_pair.neutral_page.tolist()
+    evicted = replace(item, prefix_ids=ids, excluded_pages={item.directive_page})
+    return replace(case, item=evicted), (state, capture_ms)
+
+
+def _binding_route(tokenizer, archive, question, eligible):
+    """One-page R6 positive control. Resolve public headings with the optional update."""
+    from hegelkv.sota_bench.run_t5_matrix import _BINDING, _ENTITY
+
+    project, = _ENTITY.findall(tokenizer.decode(question))
+    ids = archive.public_ids()
+    registry, directory = {}, {}
+    for page in eligible:
+        text = tokenizer.decode(ids[page * 64:(page + 1) * 64])
+        registry.update(_BINDING.findall(text))
+        for key in re.findall(r"\bVault (\w+) -> ", text):
+            if key in directory:
+                raise ValueError("ambiguous R6 record heading")
+            directory[key] = page
+    if archive.authorized_state is not None:
+        entity, vault = json.loads(bytes(archive.authorized_state.tolist()))
+        registry[entity] = vault
+    if registry.get(project) not in directory:
+        raise ValueError("R6 binding has no eligible record")
+    return Route.from_raw([directory[registry[project]]], k=1, selector_name="r6_binding",
+                          charged_physical_reads=1)
+
+
+def _serve_evicted_pairs(job, cases, model, scout_oom):
+    """Pair by explicit identity. Only the captured binding crosses between worlds."""
+    pairs = defaultdict(dict)
+    for case in cases:
+        worlds = pairs[case.item.pair_id]
+        if case.item.world in worlds:
+            raise ValueError("duplicate R6 world")
+        worlds[case.item.world] = case
+    for worlds in pairs.values():
+        if set(worlds) != {0, 1}:
+            raise ValueError("missing paired R6 world")
+        evicted = {w: _capture_and_evict(job.engine.tokenizer, case) for w, case in worlds.items()}
+        if len({(c.version, c.question_hash) for c, _ in evicted.values()}) != 1:
+            raise ValueError("R6 worlds differ after eviction")
+        controls = {}
+        for w, (case, native) in evicted.items():
+            states = dict(native_state=native, swapped_state=evicted[1 - w][1], stateless_control=(None, 0.))
+            controls[w] = _serve_case(job, case, model, scout_oom, states)
+        visible = {row["visible_token_hash"] for rows in controls.values() for row in rows.values()}
+        if len(visible) > 1:
+            raise ValueError("R6 interventions changed visible tokens")
+        if all(len(rows) == len(STATE_CONTROLS) for rows in controls.values()):
+            a, b = controls[0], controls[1]
+            if (a["native_state"]["route_hash"] == b["native_state"]["route_hash"]
+                    or a["stateless_control"]["route_hash"] != b["stateless_control"]["route_hash"]
+                    or any(controls[w]["swapped_state"]["route_hash"] !=
+                           controls[1 - w]["native_state"]["route_hash"] for w in controls)):
+                raise ValueError("R6 state swap did not switch paired routes")
+
+
+def _serving_factory(job, case, model, arm, authorized_state=None):
     """Charge each baseline for exactly the state it needs, starting on host."""
     args, engine = job.args, job.engine
     n_online = len(case.question) + 32
     k = min(args.top_k, args.page_cap)
 
     def ingest():
-        archive = case.archive()
+        archive = case.archive(authorized_state)
         prepared = warm = index = None
         if arm == "native_full_kv":
             prepared = rt.native_full_kv(engine, archive, n_online=n_online)
@@ -603,7 +784,7 @@ def _serving_factory(job, case, model, arm):
             prepared = rt.sink_heavy_hitter_eviction(
                 engine, archive, budget=min(budget, len(case.ids)), sink_tokens=min(64, len(case.ids)),
                 n_online=n_online)
-        else:
+        elif arm not in STATE_CONTROLS:
             if arm == "b_static_packed":
                 prepared = rt.native_full_kv(engine, archive, n_online=0)
             index = archive.build_index(model)
@@ -613,14 +794,17 @@ def _serving_factory(job, case, model, arm):
 
         def query(on_token):
             reader, route = prepared, None
-            if index is not None:
+            if index is not None or arm in STATE_CONTROLS:
                 start = engine._time()
-                route = model.route(case.question, index, case.eligible, top_k=k)
+                if arm in STATE_CONTROLS:
+                    route = _binding_route(engine.tokenizer, archive, case.question, case.eligible)
+                else:
+                    route = model.route(case.question, index, case.eligible, top_k=k)
                 route = replace(route, route_ms=(engine._time() - start) * 1000)
                 pages = route.chronological_pages()
                 if not set(pages).issubset(case.eligible):
                     raise ValueError("serving route includes forbidden pages")
-                if arm == "raw_archive":
+                if arm == "raw_archive" or arm in STATE_CONTROLS:
                     reader = archive.refill(engine, pages, n_online=n_online)
                 elif arm == "warm_hybrid":
                     reader = warm.refill(engine, pages, n_online=n_online, decode_backend=args.decode_backend)
@@ -640,6 +824,13 @@ def _serving_factory(job, case, model, arm):
             stats = warm.stats() if warm else {}
             counts.update({key: val for key, val in stats.items() if key.endswith("_bytes")})
             info = _layout_info(reader.layout, len(case.question), len(result["token_ids"]))
+            if arm in STATE_CONTROLS:
+                info["visible_token_hash"] = hash_int_seq(
+                    [v for lo, hi in archive.visible_spans for v in archive.token_ids[lo:hi].tolist()])
+                info["authorized_state_hash"] = (hash_int_seq(authorized_state.tolist())
+                                                 if authorized_state is not None else None)
+            if natural:
+                info.update(case.retention(engine.tokenizer, reader.layout.physical_token_indices))
             if route is None:
                 observed = {i // 64 for i in reader.layout.physical_token_indices}
                 info["observed_pages"] = sorted(observed.intersection(case.eligible))
@@ -651,16 +842,19 @@ def _serving_factory(job, case, model, arm):
     return ingest
 
 
-def _serve_case(job, case, model, scout_oom=None):
+def _serve_case(job, case, model, scout_oom=None, states=None):
     args = job.args
     arms = {}
-    for arm in SERVING:
-        if scout_oom and arm not in ("native_full_kv", "sink_heavy_hitter_eviction"):
+    for arm in _serving_arms(args, case.suite):
+        if arm in STATE_CONTROLS:
+            arms[arm] = _serving_factory(job, case, model, arm, states[arm][0])
+        elif scout_oom and arm not in ("native_full_kv", "sink_heavy_hitter_eviction"):
             job.record(case, arm, status="OOM", error=scout_oom, scope="scout_setup")
         else:
             arms[arm] = _serving_factory(job, case, model, arm)
     results = rt.benchmark_serving_request(arms, device=args.device, warmup=args.warmup,
                                            repetitions=args.repetitions, seed=args.seed + case.number)
+    controls = {}
     for arm, summary in results.items():
         samples = summary["samples"]
         status, failures = summary["status"], summary["failures"]
@@ -675,17 +869,25 @@ def _serve_case(job, case, model, scout_oom=None):
         output = quality or (samples[0] if samples else {})
         route = Route(**output["route"]) if output.get("route") else None
         timings = summary["timings_ms"]
+        if arm in STATE_CONTROLS:
+            timings["state_capture_ms"] = states[arm][1]
         if route:
             timings["route_ms"] = route.route_ms
-        job.record(case, arm, status=status, error=failures[0]["error"] if failures else None,
-                   result=quality, route=route, info=output.get("info"), counts=output.get("byte_counts"),
-                   timings=timings, cache=output.get("cache"), failures=failures, samples=samples,
-                   peak_gpu=max((s["peak_vram_mb"] for s in samples), default=None),
-                   peak_cpu=max((s["peak_cpu_mb"] for s in samples), default=None),
-                   p50=summary["p50"], p95=summary["p95"], amortized_ms=summary.get("amortized_ms"),
-                   h2d_scope="KV and residual page payloads",
-                   layer_boundary=args.layer_boundary if arm == "warm_hybrid" else None,
-                   decode_backend=args.decode_backend if arm == "warm_hybrid" else "sdpa")
+        row = job.record(
+            case, arm, status=status, error=failures[0]["error"] if failures else None,
+            result=quality, route=route, info=output.get("info"), counts=output.get("byte_counts"),
+            timings=timings, cache=output.get("cache"), failures=failures, samples=samples,
+            peak_gpu=max((s["peak_vram_mb"] for s in samples), default=None),
+            peak_cpu=max((s["process_peak_cpu_mb"] for s in samples), default=None),
+            p50=summary["p50"], p95=summary["p95"], amortized_ms=summary.get("amortized_ms"),
+            h2d_scope="KV and residual page payloads",
+            layer_boundary=args.layer_boundary if arm == "warm_hybrid" else None,
+            decode_backend=args.decode_backend if arm == "warm_hybrid" else "sdpa")
+        if arm in STATE_CONTROLS and output:
+            if any(s["info"]["visible_token_hash"] != row["visible_token_hash"] for s in samples):
+                raise ValueError("R6 serving trial changed visible tokens")
+            controls[arm] = row
+    return controls
 
 
 def stage_serving(args):
@@ -698,7 +900,7 @@ def stage_serving(args):
         suites = SUITES if args.suite == "all" else [args.suite]
         rows = [dict(scope="model_load", suite=suite, length=length, branch=arm,
                      status="OOM", error=str(exc))
-                for suite in suites for length in args.eval_lens for arm in SERVING]
+                for suite in suites for length in args.eval_lens for arm in _serving_arms(args, suite)]
         return SimpleNamespace(rows=rows, audit=[], limit=None)
     scout_oom = None
     try:
@@ -709,8 +911,11 @@ def stage_serving(args):
         model, scout_oom = None, f"scout setup failed: {exc}"
     with torch.inference_mode():
         for cases in job.cohorts():
-            for case in cases:
-                _serve_case(job, case, model, scout_oom)
+            if args.stateful_evicted_control and cases[0].suite == "r6_evicted":
+                _serve_evicted_pairs(job, cases, model, scout_oom)
+            else:
+                for case in cases:
+                    _serve_case(job, case, model, scout_oom)
     return job
 
 
@@ -743,6 +948,7 @@ def main(argv=None):
         start = perf_counter()
         job = runners[args.stage](args)
         report.update(rows=job.rows, audit=job.audit, sequential_ms=(perf_counter() - start) * 1000,
+                      cpu_peak_scope="process-wide ru_maxrss high-water mark in MiB",
                       reader_limit=job.limit, status="ok" if all(row["status"] == "ok" for row in job.rows)
                       else "partial")
         if args.stage == "3.4_serving":
