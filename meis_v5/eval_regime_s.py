@@ -445,7 +445,7 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
         events = {k: [] for k in ("event", "supported", "unsupported", "survival", "restoration", "aliasing")}
         abstentions = {"supported": [], "unsupported": []}
         case_step_hits, case_errors = {}, {}
-        alias_hits = {1: set(), 2: set()}
+        paired_hits = {case: {1: set(), 2: set()} for case in ("aliasing", "conflicting_scopes")}
         s1_selected_null = s1_abstain_pred = s2_null = 0
         eval_set = generate_f3_eval_set(tier=tier, **args)
         if tier == "typed" and not no_reader:
@@ -462,6 +462,8 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
             case, step = batch.meta["case"], batch.meta["step"]
             case_step_hits.setdefault(f"{case}_s{step}", []).append(base_ok)
             case_errors[case] = case_errors.get(case, 0) + (not base_ok)
+            if base_ok and case in paired_hits:
+                paired_hits[case][step].add(batch.family_id)
             supported = batch.meta.get("supported", gold != [ABSTAIN_ID])
             group = "supported" if supported else "unsupported"
             events["event"].append(base_ok)
@@ -473,8 +475,6 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
                 events["restoration"].append(base_ok)
             elif case == "aliasing":
                 events["aliasing"].append(base_ok)
-                if base_ok:
-                    alias_hits[step].add(batch.family_id)
                 if step == 1:
                     s1_selected_null += not selected_indices
                     s1_abstain_pred += predicted == [ABSTAIN_ID]
@@ -519,15 +519,21 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
         step_acc = {key: sum(hits) / len(hits) for key, hits in case_step_hits.items()}
         result[f"{tier}_case_step_acc"] = step_acc
         result[f"{tier}_case_errors"] = case_errors
-        s1_n, s2_n = (len(case_step_hits.get(f"aliasing_s{i}", ())) for i in (1, 2))
-        result[f"{tier}_paired_aliasing_acc"] = (
-            len(alias_hits[1] & alias_hits[2]) / len(decisions.passed) if s1_n and s2_n else None
+        for case, hits in paired_hits.items():
+            both_steps = all(f"{case}_s{i}" in case_step_hits for i in (1, 2))
+            result[f"{tier}_paired_{case}_acc"] = (
+                len(hits[1] & hits[2]) / len(decisions.passed) if both_steps else None
+            )
+        result[f"{tier}_other_17_events_errors"] = sum(
+            errors for case, errors in case_errors.items() if case not in paired_hits
         )
         # Aliasing s1 is supported. Dense arms have no selector, so use decoded abstention.
+        s1_n, s2_n = (len(case_step_hits.get(f"aliasing_s{i}", ())) for i in (1, 2))
         s1_false_null = s1_abstain_pred if no_reader else s1_selected_null
         result[f"{tier}_aliasing_diagnostics"] = {
             "s1_acc": step_acc.get("aliasing_s1"), "s2_acc": step_acc.get("aliasing_s2"),
-            "s1_selected_null_count": s1_selected_null, "s1_abstain_pred_count": s1_abstain_pred,
+            "s1_selected_null_count": None if no_reader else s1_selected_null,
+            "s1_abstain_pred_count": s1_abstain_pred,
             "s1_false_null_count": s1_false_null, "s1_false_null_rate": s1_false_null / s1_n if s1_n else None,
             "s2_null_count": s2_null, "s2_null_rate": s2_null / s2_n if s2_n else None,
             "s1_n": s1_n, "s2_n": s2_n,

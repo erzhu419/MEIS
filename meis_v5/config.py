@@ -89,6 +89,9 @@ class ModelConfig:
     page_directory_tau_init: float = 16.0
     page_directory_tau_min: float = 1.0
     page_directory_tau_max: float = 64.0
+    page_directory_train_layout: str = "sorted"
+    page_directory_supervision: str = "single"
+    role_specific_matching: bool = False
 
     def __post_init__(self) -> None:
         if self.encoder_layers + self.upper_layers != self.n_layers:
@@ -97,21 +100,27 @@ class ModelConfig:
             raise ValueError("n_heads * head_dim must equal d_model")
         if self.page_directory_mode not in ("legacy", "norm_additive"):
             raise ValueError("page_directory_mode must be legacy or norm_additive")
-        if self.header_encoder_mode not in ("conv", "attn"):
-            raise ValueError("header_encoder_mode must be conv or attn")
+        if self.header_encoder_mode not in ("conv", "attn", "rel_attn"):
+            raise ValueError("header_encoder_mode must be conv, attn or rel_attn")
+        if self.page_directory_train_layout not in ("sorted", "random_balanced"):
+            raise ValueError("page_directory_train_layout must be sorted or random_balanced")
+        if self.page_directory_supervision not in ("single", "exhaustive_balanced"):
+            raise ValueError("page_directory_supervision must be single or exhaustive_balanced")
         if not 0 < self.page_directory_tau_min <= self.page_directory_tau_init <= self.page_directory_tau_max:
             raise ValueError("page directory requires 0 < tau_min <= tau_init <= tau_max")
 
     def to_dict(self) -> dict[str, Any]:
-        # Both original trainers compare the entire saved dict on resume.
+        # Resume compares the entire saved dict. V2 saves its own reader fields.
         config = asdict(self)
-        reader_fields = (
+        v2_fields = (
             "page_directory_mode", "header_encoder_mode", "gate_genuine_bindings",
             "page_directory_tau_init", "page_directory_tau_min", "page_directory_tau_max",
         )
-        if all(config[k] == getattr(ModelConfig, k) for k in reader_fields):
-            for k in reader_fields:
-                del config[k]
+        v3_fields = ("page_directory_train_layout", "page_directory_supervision", "role_specific_matching")
+        for fields in (v2_fields, v3_fields):
+            if all(config[k] == getattr(ModelConfig, k) for k in fields):
+                for k in fields:
+                    del config[k]
         return config
 
     @classmethod

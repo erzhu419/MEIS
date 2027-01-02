@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import random
 from dataclasses import replace
+from itertools import combinations
 from math import log, sqrt
 from typing import NamedTuple
 
@@ -182,9 +184,9 @@ class _ValueAttention(nn.Module):
         return self.o(y.transpose(-3, -2).flatten(-2)), sensitivity
 
 
-def _permissions(memory: MemoryContext, ablation: str | None) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
-    """Keep record labels separate from the public policy under intervention."""
-    return tuple(r.is_valid_gt for r in memory.records), _policy_eligible(memory, ablation)
+def _validity_targets(records, inspected, device) -> Tensor:
+    """Gather training labels only after the natural route has been committed."""
+    return torch.tensor([records[i].is_valid_gt for i in inspected], device=device, dtype=torch.float32)
 
 
 def _policy_eligible(memory: MemoryContext, ablation: str | None) -> tuple[bool, ...]:
@@ -214,6 +216,93 @@ def _pool_ids(rows: list[tuple[int, ...]], embedding: nn.Embedding) -> Tensor:
     return F.embedding_bag(ids, embedding.weight, lengths.cumsum(0) - lengths, mode="mean")
 
 
+_BALANCED_SIGNS: dict[tuple[int, str], Tensor] = {}
+
+
+def _balanced_sign_matrix(page_size: int, device: torch.device) -> Tensor:
+    """Fix index zero on the positive page to enumerate each unordered split once."""
+    key = (page_size, str(device))
+    if key not in _BALANCED_SIGNS:
+        # A diagnostic under inference_mode may populate the cache before training.
+        with torch.inference_mode(False):
+            positive = torch.tensor(
+                [(0, *rest) for rest in combinations(range(1, 2 * page_size), page_size - 1)],
+                device=device,
+            )
+            signs = torch.full((len(positive), 2 * page_size), -1.0, dtype=torch.float32, device=device)
+            _BALANCED_SIGNS[key] = signs.scatter_(1, positive, 1.0)
+    return _BALANCED_SIGNS[key]
+
+
+def _has_scope_entity(header: tuple[int, ...]) -> bool:
+    return len(header) >= 5 and header[4] in (9, 10, 12)  # ROOT, PROOF, RESTORE
+
+
+def _public_header_roles(header: tuple[int, ...]) -> tuple[int, ...]:
+    """Parse the public serialization, keeping premise and group roles distinct."""
+    if not _has_scope_entity(header):
+        return (0,) * len(header)
+    roles = [1, 2, 3, 4, 5]  # scope, entity, node, epoch, kind
+    pos = len(roles)
+    while pos < len(header):
+        if header[pos] == 13 and pos + 2 < len(header):  # EDGE, premise, group
+            roles.extend((6, 7, 8))
+            pos += 3
+        elif header[pos] == 14 and pos + 1 < len(header):  # DELETE, deleted node
+            roles.extend((9, 10))
+            pos += 2
+        else:
+            roles.append(11 if header[pos] == 11 else 0)  # REVOKE or unknown
+            pos += 1
+    return tuple(roles)
+
+
+def _query_public_fields(sample: BatchSample) -> tuple[int, ...]:
+    start = sample.memory.query_start_idx
+    tokens = sample.input_ids[0, start:].tolist()
+    if ANS_ID in tokens:
+        tokens = tokens[:tokens.index(ANS_ID)]
+    if tokens and tokens[0] == QUERY_SEP_ID:
+        tokens = tokens[1:]
+    if tokens and tokens[0] == 15:  # CONFIRM
+        tokens = tokens[1:]
+    return tuple(tokens)
+
+
+class _RelationalHeaderLayer(nn.Module):
+    """One pre-norm layer with a shared equality relation inside each header."""
+
+    def __init__(self, d: int, nhead: int, d_ff: int):
+        super().__init__()
+        self.nhead = nhead
+        self.norm1 = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.out = nn.Linear(d, d, bias=False)
+        self.norm2 = nn.LayerNorm(d)
+        self.fc1 = nn.Linear(d, d_ff, bias=False)
+        self.fc2 = nn.Linear(d_ff, d, bias=False)
+        self.eq_bias = nn.Parameter(torch.zeros(nhead))
+        self.eq_val = nn.Parameter(torch.empty(nhead, d // nhead))
+        self.eq_resid = nn.Parameter(torch.empty(d))
+        nn.init.normal_(self.eq_val, std=0.02)
+        nn.init.normal_(self.eq_resid, std=0.02)
+
+    def forward(self, x: Tensor, R: Tensor, keep: Tensor) -> Tensor:
+        x = x + R.amax(dim=-1, keepdim=True).to(x.dtype) * self.eq_resid
+        q, k, v = (t.unflatten(-1, (self.nhead, -1)).transpose(1, 2)
+                   for t in self.qkv(self.norm1(x)).chunk(3, dim=-1))
+        with torch.autocast(x.device.type, enabled=False):
+            scores = (q.float() @ k.float().transpose(-1, -2)) / sqrt(q.size(-1))
+            scores = scores + self.eq_bias.float()[None, :, None, None] * R[:, None]
+            scores = scores.masked_fill(~keep[:, None, None, :], -torch.inf)
+            attn = F.softmax(scores, dim=-1).masked_fill(~keep[:, None, :, None], 0.0)
+            # Factor the shared relation value out of the sum over keys.
+            mass = (attn * R[:, None]).sum(-1, keepdim=True)
+            y = (attn @ v.float()) + mass * self.eq_val.float()[None, :, None, :]
+        x = x + self.out(y.to(x.dtype).transpose(1, 2).flatten(-2))
+        return x + self.fc2(F.silu(self.fc1(self.norm2(x))))
+
+
 class _MemoryReader(nn.Module):
     def __init__(self, arm: str, cfg: ModelConfig):
         super().__init__()
@@ -234,6 +323,8 @@ class _MemoryReader(nn.Module):
                 d, nhead=4, dim_feedforward=2 * d, dropout=0.0, activation=F.silu,
                 batch_first=True, norm_first=True, bias=False,
             )
+        elif cfg.header_encoder_mode == "rel_attn":
+            self.hdr_rel_attn = _RelationalHeaderLayer(d, nhead=4, d_ff=2 * d)
         else:
             self.hdr_local = nn.Conv1d(d, d, 3, padding=1, bias=False)
         self.hdr_norm = nn.LayerNorm(d)
@@ -252,6 +343,11 @@ class _MemoryReader(nn.Module):
             self.page_key = nn.Linear(cfg.d_model, d, bias=False)
             self.q_bucket = nn.Linear(d, d, bias=False)
             self.page_log_tau = nn.Parameter(torch.tensor(log(cfg.page_directory_tau_init), dtype=torch.float32))
+        if cfg.role_specific_matching:
+            self.field_scope = nn.Linear(cfg.d_model, d, bias=False)
+            self.field_entity = nn.Linear(cfg.d_model, d, bias=False)
+            self.lambda_scope = nn.Parameter(torch.tensor(4.0, dtype=torch.float32))
+            self.lambda_entity = nn.Parameter(torch.tensor(4.0, dtype=torch.float32))
 
     def encode_addresses(self, records: tuple[StructuredRecord, ...], embedding: nn.Embedding) -> Tensor:
         """Project only newly opened headers, retaining local premise/group order."""
@@ -260,14 +356,78 @@ class _MemoryReader(nn.Module):
         device = embedding.weight.device
         pos = torch.arange(width, device=device)
         lengths = torch.tensor([len(h) for h in headers], device=device)
-        keep = (pos < lengths[:, None]).unsqueeze(-1)
+        keep = pos < lengths[:, None]
         ids = torch.tensor([h + (PAD_ID,) * (width - len(h)) for h in headers], device=device)
         x = self.addr(embedding(ids)) + self.hdr_pos(pos.clamp_max(self.hdr_pos.num_embeddings - 1))
-        if self.cfg.header_encoder_mode == "attn":
-            h = self.hdr_attn(x, src_key_padding_mask=~keep.squeeze(-1))
-            return self.hdr_norm((h * keep).sum(1) / lengths[:, None])
-        local = self.hdr_local((x * keep).transpose(1, 2)).transpose(1, 2)
-        return self.hdr_norm(((x + F.silu(local)) * keep).sum(1) / lengths[:, None])
+        if self.cfg.header_encoder_mode == "rel_attn":
+            roles = torch.tensor([_public_header_roles(h) + (0,) * (width - len(h)) for h in headers],
+                                 device=device)
+            R = ((pos[:, None] != pos[None, :]) & keep[:, :, None] & keep[:, None, :]
+                 & (ids[:, :, None] == ids[:, None, :]) & (roles[:, :, None] == roles[:, None, :]))
+            x = self.hdr_rel_attn(x, R.float(), keep)
+        elif self.cfg.header_encoder_mode == "attn":
+            x = self.hdr_attn(x, src_key_padding_mask=~keep)
+        else:
+            local = self.hdr_local((x * keep[..., None]).transpose(1, 2)).transpose(1, 2)
+            x = x + F.silu(local)
+        return self.hdr_norm((x * keep[..., None]).sum(1) / lengths[:, None])
+
+    def _field_match_penalty(self, indices, records, q_fields, embedding: nn.Embedding) -> Tensor:
+        device = embedding.weight.device
+        penalty = torch.zeros(len(indices), device=device, dtype=torch.float32)
+        if not self.cfg.role_specific_matching or len(q_fields) != 2 or not indices:
+            return penalty
+
+        # Filling an absent field with its query ID gives exactly zero cost.
+        scopes, entities = [], []
+        for i in indices:
+            h = records[i].header_token_ids
+            both = _has_scope_entity(h)
+            scopes.append(h[0] if both or len(h) == 3 else q_fields[0])
+            entities.append(h[1] if both else q_fields[1])
+
+        with torch.autocast(device.type, enabled=False):
+            for query, keys, project, weight in (
+                (q_fields[0], scopes, self.field_scope, self.lambda_scope),
+                (q_fields[1], entities, self.field_entity, self.lambda_entity),
+            ):
+                if all(key == query for key in keys):
+                    continue
+                ids = torch.tensor([query, *keys], device=device)
+                vectors = F.normalize(project(embedding(ids)).float(), dim=-1)
+                distance = (1.0 - (vectors[0] * vectors[1:]).sum(-1)).clamp_min(0.0)
+                # Avoid roundoff on exact matches, preserving their score relative to NULL.
+                distance = distance.masked_fill(ids[1:] == query, 0.0)
+                penalty = penalty + weight.float().clamp(0.0, 8.0) * distance
+        return penalty
+
+    def _partition_live_terminals(
+        self, live_phys, t_limit, sample, ablation, training, eval_only, records,
+    ) -> list[tuple[int, ...]]:
+        """Assign public keys to physical pages before any route supervision."""
+        live = list(live_phys)
+        if training and not eval_only and self.cfg.page_directory_train_layout == "random_balanced":
+            live = [live[i] for i in torch.randperm(len(live)).tolist()]
+        elif ablation in ("random_balanced_pages", "force_gold_page_only_random"):
+            random.Random(f"rand_bal:{sample.family_id}").shuffle(live)
+        elif ablation == "rank_stratified_pages":
+            live.sort(key=lambda i: records[i].header_token_ids[-1])
+            if len(live) == 2 * t_limit and t_limit % 2 == 0:
+                low, high = live[:t_limit], live[t_limit:]
+                rng = random.Random(f"rank_strat:{sample.family_id}")
+                rng.shuffle(low)
+                rng.shuffle(high)
+                half = t_limit // 2
+                return [tuple(low[:half] + high[:half]), tuple(low[half:] + high[half:])]
+            # Alternate ranks within each pair of pages, including a partial pair.
+            pages = []
+            for j in range(0, len(live), 2 * t_limit):
+                pair = live[j:j + 2 * t_limit]
+                pages.extend(tuple(pair[k::2]) for k in range(min(2, len(pair))))
+            return pages
+        else:
+            live.sort(key=lambda i: records[i].header_token_ids[-1])
+        return [tuple(live[j:j + t_limit]) for j in range(0, len(live), t_limit)]
 
     def _build_page_summaries(self, pages, records, embedding: nn.Embedding) -> Tensor:
         """Sum unit public keys, scaling each page by its actual occupancy."""
@@ -293,6 +453,18 @@ class _MemoryReader(nn.Module):
         u = F.normalize(self.q_bucket(query_vec).float(), dim=-1)
         with torch.autocast(summaries.device.type, enabled=False):
             return self._page_tau() * (summaries @ u)
+
+    def _exhaustive_margins(self, live_phys, t_pos, records, embedding, address, t_limit) -> Tensor:
+        """Gold-page logit minus the other page's logit for every balanced split."""
+        device = embedding.weight.device
+        with torch.autocast(device.type, enabled=False):
+            key_ids = torch.tensor([records[i].header_token_ids[-1] for i in live_phys], device=device)
+            E = F.normalize(self.page_key(embedding(key_ids)).float(), dim=-1)
+            u = F.normalize(self.q_bucket(address.float()).float(), dim=-1)
+            S = _balanced_sign_matrix(t_limit, device)
+            z = E @ u
+            delta = (self._page_tau() / sqrt(t_limit)) * (S @ z)
+            return delta * S[:, t_pos]
 
     def encode_values(
         self, records: list[StructuredRecord], backbone: SharedBackbone, replay: bool,
@@ -341,10 +513,13 @@ class _MemoryReader(nn.Module):
         """Commit the natural route before computing any of its training objectives."""
         memory = sample.memory
         records = memory.records
-        if eval_only:
-            allowed = _policy_eligible(memory, ablation)
+        # Learned revision has no host authorization policy. Typed revision
+        # retains its existing closure and public query constraints.
+        if self.cfg.role_specific_matching and sample.kind == "f3_atms" and memory.graph is None:
+            allowed = (True,) * len(records)
         else:
-            gt_valid, allowed = _permissions(memory, ablation)
+            allowed = _policy_eligible(memory, ablation)
+        q_fields = _query_public_fields(sample) if self.cfg.role_specific_matching else ()
         terminal_allowed = allowed
         if (memory.graph is not None and memory.query_scope_id is not None
                 and memory.query_entity_id is not None
@@ -434,6 +609,8 @@ class _MemoryReader(nn.Module):
                 z = torch.stack([validity[i] for i in indices])
                 scores = (address @ headers.T).float() / scale + (z.sigmoid() + 1e-6).log()
             if terminal and not competing:
+                if self.cfg.role_specific_matching and indices:
+                    scores = scores - self._field_match_penalty(indices, records, q_fields, embedding)
                 null = (address @ self.null_key).float() / scale + self.null_bias
                 scores = torch.cat((scores, null.view(1)))
                 mask.append(True)
@@ -482,9 +659,10 @@ class _MemoryReader(nn.Module):
             elif len(terminals) > t_limit:
                 # The directory uses only public address tokens. Fine keys
                 # and validity scores are unavailable until a page is opened.
-                live = sorted((i for i in terminals if terminal_allowed[i]),
-                              key=lambda i: records[i].header_token_ids[-1])
-                pages = [tuple(live[j:j + t_limit]) for j in range(0, len(live), t_limit)]
+                live_phys = [i for i in terminals if terminal_allowed[i]]
+                pages = self._partition_live_terminals(
+                    live_phys, t_limit, sample, ablation, self.training, eval_only, records,
+                )
                 terminals = pages[0] if pages else ()
                 if len(pages) > 1:
                     if self.cfg.page_directory_mode == "norm_additive":
@@ -500,7 +678,7 @@ class _MemoryReader(nn.Module):
                         margin = (top2[0] - top2[1]).item()
                         extras.update(bucket_logits=bucket_logits.detach(), bucket_margin=margin,
                                       bucket_tie=margin <= 1e-6, bucket_tau=self._page_tau().item())
-                    if ablation == "force_gold_page_only":
+                    if ablation in ("force_gold_page_only", "force_gold_page_only_random"):
                         # Keep the natural directory diagnostics and change only the page opened.
                         targets = set(memory.valid_terminal_ids)
                         for j, page in enumerate(pages):
@@ -543,8 +721,7 @@ class _MemoryReader(nn.Module):
         # From here on, labels can affect losses only. Neither the opened set
         # nor the committed binding, page or terminal is changed by supervision.
         out["valid_logits"] = torch.stack([state[1][i] for i in inspected]) if inspected else q.new_empty(0)
-        out["valid_targets"] = torch.tensor([gt_valid[i] for i in inspected], device=q.device,
-                                            dtype=torch.float32)
+        out["valid_targets"] = _validity_targets(records, inspected, q.device)
         stages = extras["route_stage_losses"] = {}
         address = conditional
         if two_pass:
@@ -562,8 +739,27 @@ class _MemoryReader(nn.Module):
             gold_pages = [j for j, page in enumerate(pages)
                           if any(records[i].record_id in targets for i in page)]
             if gold_pages:
-                logits = self._score_pages(page_summaries, address)
-                stages["bucket"] = -torch.logsumexp(logits.log_softmax(-1)[gold_pages], 0)
+                exhaustive = (self.cfg.page_directory_supervision == "exhaustive_balanced"
+                              and self.cfg.page_directory_mode == "norm_additive")
+                live_phys = [i for page in pages for i in page] if exhaustive else []
+                gold_positions = [j for j, i in enumerate(live_phys) if records[i].record_id in targets]
+                if len(live_phys) == 2 * t_limit and len(gold_positions) == 1:
+                    margins = self._exhaustive_margins(
+                        live_phys, gold_positions[0], records, embedding, address, t_limit,
+                    )
+                    with torch.autocast(embedding.weight.device.type, enabled=False):
+                        stages["bucket"] = F.softplus(-margins).mean()
+                        nat_margins = (
+                            margins.detach() if address is conditional else
+                            self._exhaustive_margins(
+                                live_phys, gold_positions[0], records, embedding, conditional.detach(), t_limit,
+                            ).detach()
+                        )
+                        extras["exhaustive_dir_acc"] = (nat_margins > 0).float().mean().item()
+                        extras["exhaustive_dir_mean_margin"] = nat_margins.mean().item()
+                else:
+                    logits = self._score_pages(page_summaries, address)
+                    stages["bucket"] = -torch.logsumexp(logits.log_softmax(-1)[gold_pages], 0)
                 if supervise_fine_on_gold_bucket and chosen not in gold_pages:
                     fine_page = pages[gold_pages[0]]
                     auxiliary = {i: opened[i] for i in initial}
