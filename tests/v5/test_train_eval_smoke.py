@@ -342,3 +342,143 @@ def test_aggregate_paired_bootstrap_holm_and_gates(tmp_path):
     assert partial["gates"]["G7"]["status"] == "MISSING"
     assert partial["gates"]["G4"]["status"] == "UNINFORMATIVE"
     assert partial["contrasts"]["c4_rtr_vs_c1_diff.f2_R_m"]["status"] == "UNINFORMATIVE"
+
+
+def test_gpu_telemetry_uuid_prefix(monkeypatch):
+    from types import SimpleNamespace
+
+    bare_uuid = "35e219d6-005a-d858-7362-2822e62c35a0"
+    prefixed_uuid = f"GPU-{bare_uuid}"
+    calls = []
+
+    def fake_props(device):
+        return SimpleNamespace(name="NVIDIA GeForce RTX 3080 Ti", uuid=bare_uuid)
+
+    def fake_check_output(cmd, text=True, timeout=5):
+        calls.append(list(cmd))
+        return f"{prefixed_uuid}, 4096, 61, 210.5, 1890\n"
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fake_props)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 2048 * 2**20)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: 2560 * 2**20)
+    monkeypatch.setattr(train.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(train.subprocess, "check_output", fake_check_output)
+
+    meta = {"gpu_samples": [], "peak_vram_mib": 0.0, "gpu_model": None,
+            "gpu_uuid": None, "peak_temp_c": None}
+    train._sample_gpu(meta, 1, torch.device("cuda", 0))
+    assert calls[0][1:3] == ["-i", prefixed_uuid]
+    assert meta["gpu_uuid"] == prefixed_uuid
+    assert meta["peak_temp_c"] == 61.0
+    assert "telemetry_error" not in meta["gpu_samples"][0]
+
+    # Already-prefixed UUID must not be double-prefixed.
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties",
+        lambda device: SimpleNamespace(name="NVIDIA GeForce RTX 3080 Ti", uuid=prefixed_uuid),
+    )
+    train._sample_gpu(meta, 2, torch.device("cuda", 0))
+    assert calls[1][1:3] == ["-i", prefixed_uuid]
+    assert meta["gpu_uuid"] == prefixed_uuid
+
+    # Even if nvidia-smi fails, gpu_uuid stays populated.
+    def fake_fail(cmd, text=True, timeout=5):
+        raise train.subprocess.CalledProcessError(6, cmd)
+
+    monkeypatch.setattr(train.subprocess, "check_output", fake_fail)
+    meta_fail = {"gpu_samples": [], "peak_vram_mib": 0.0, "gpu_model": None,
+                 "gpu_uuid": None, "peak_temp_c": None}
+    train._sample_gpu(meta_fail, 1, torch.device("cuda", 0))
+    assert meta_fail["gpu_uuid"] == prefixed_uuid
+    assert "telemetry_error" in meta_fail["gpu_samples"][0]
+
+
+def test_m6_causal_decode_short_circuit():
+    class _PrefixModel(nn.Module):
+        def __init__(self, first_mismatch_at: int | None):
+            super().__init__()
+            self.first_mismatch_at = first_mismatch_at
+            self.calls = 0
+
+        def forward_sample(self, sample, **options):
+            self.calls += 1
+            ids = sample.input_ids
+            b, t = ids.shape
+            logits = torch.zeros((b, t, 16), dtype=torch.float32)
+            # Positions 2, 3, 4, 5 predict gold tokens 3, 4, 5, 6 when fed gold.
+            for p in range(2, 6):
+                target = p + 1
+                if self.first_mismatch_at is not None and p == 2 + self.first_mismatch_at:
+                    target = 9
+                elif self.first_mismatch_at is not None and p > 2 + self.first_mismatch_at:
+                    # Depend on the previously fed token to verify autoregressive feedback.
+                    prev_tok = int(ids[0, p].item())
+                    target = (prev_tok + 2) % 16
+                logits[0, p, target] = 10.0
+            return ForwardOutput(logits)
+
+    def _naive_decode(model, sample):
+        mask = sample.answer_mask & (sample.target_ids != -100)
+        positions = mask[0].nonzero().flatten().tolist()
+        ids = sample.input_ids.clone()
+        pred = []
+        for i, pos in enumerate(positions):
+            if i:
+                ids[0, positions[i - 1] + 1] = pred[-1]
+            out = model.forward_sample(sample if i == 0 else type(sample)(**{**vars(sample), "input_ids": ids}))
+            pred.append(out.logits[0, pos].argmax().item())
+        return pred
+
+    ids = torch.tensor([[1, 2, 0, 3, 4, 5, 6]], dtype=torch.long)
+    sample = BatchSample(
+        "f2_interference", ids[:, :-1], ids[:, 1:].clone(),
+        answer_mask=torch.tensor([[False, False, True, True, True, True]]),
+        family_id="sc_test",
+    )
+
+    # Exact gold prefix: strictly 1 forward pass.
+    m_exact = _PrefixModel(first_mismatch_at=None)
+    pred, gold, _ = evaluate._answers(m_exact, sample, decode=True)
+    assert pred == gold == [3, 4, 5, 6]
+    assert m_exact.calls == 1
+
+    # Mismatches at token 0, 1, 2: identical to naive step-by-step decoding.
+    for mismatch_at, expected_calls in ((0, 4), (1, 3), (2, 2)):
+        m_sc = _PrefixModel(first_mismatch_at=mismatch_at)
+        m_naive = _PrefixModel(first_mismatch_at=mismatch_at)
+        pred_sc, gold_sc, _ = evaluate._answers(m_sc, sample, decode=True)
+        pred_naive = _naive_decode(m_naive, sample)
+        assert pred_sc == pred_naive
+        assert gold_sc == [3, 4, 5, 6]
+        assert m_sc.calls == expected_calls
+
+
+def test_batched_eval_exact_equivalence_all_9_arms():
+    from meis_v5.arms import build_model
+    from meis_v5.config import ALL_ARMS
+
+    cfg = ModelConfig.tiny()
+    for arm in ALL_ARMS:
+        torch.manual_seed(1234)
+        model = build_model(arm, cfg).to("cpu").eval()
+        seq = evaluate.evaluate_model(
+            model, cfg, None, 501, arm, f"eq_{arm}", {"train_wall_sec": 1.0},
+            n_eval_families=4, n_text_batches=1, allow_synthetic_text=True,
+            quick_smoke=True, _force_sequential=True,
+        )
+        bat = evaluate.evaluate_model(
+            model, cfg, None, 501, arm, f"eq_{arm}", {"train_wall_sec": 1.0},
+            n_eval_families=4, n_text_batches=1, allow_synthetic_text=True,
+            quick_smoke=True, _force_sequential=False,
+        )
+        assert bat["f1_binding"] == seq["f1_binding"], f"{arm}: f1 mismatch"
+        assert bat["f3_atms"] == seq["f3_atms"], f"{arm}: f3 mismatch"
+        assert bat["ablations"] == seq["ablations"], f"{arm}: ablations mismatch"
+        for panel in ("f2_interference", "f2_interference_controlled"):
+            s_p, b_p = seq[panel], bat[panel]
+            assert b_p.keys() == s_p.keys(), f"{arm}: {panel} keys mismatch"
+            for k in s_p:
+                if k in ("distractor_sensitivity", "diff_lambda") and s_p[k] is not None:
+                    assert b_p[k] == pytest.approx(s_p[k], abs=1e-5), f"{arm}: {panel}.{k} mismatch"
+                else:
+                    assert b_p[k] == s_p[k], f"{arm}: {panel}.{k} mismatch"

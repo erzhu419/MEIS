@@ -46,13 +46,17 @@ class _AttentionPlan:
         self.tiles = []
         if mode == "full_causal":
             if segments is not None:
-                cuts = reset.nonzero().tolist()
-                if cuts:
-                    self.doc_slices = [[0] for _ in range(batch)]
-                    for row, start in cuts:
-                        self.doc_slices[row].append(start)
-                    for boundaries in self.doc_slices:
-                        boundaries.append(length)
+                if batch > 1 and length <= 512:
+                    same = segments[:, :, None] == segments[:, None, :]
+                    self.mask = same.tril().unsqueeze(1)
+                else:
+                    cuts = reset.nonzero().tolist()
+                    if cuts:
+                        self.doc_slices = [[0] for _ in range(batch)]
+                        for row, start in cuts:
+                            self.doc_slices[row].append(start)
+                        for boundaries in self.doc_slices:
+                            boundaries.append(length)
         elif mode == "chunk_local":
             if segments is not None:
                 same = segments[:, :, None] == segments[:, None, :]
@@ -80,6 +84,18 @@ class _AttentionPlan:
         even, odd = x[..., ::2], x[..., 1::2]
         cos, sin = self.cos.to(x.dtype), self.sin.to(x.dtype)
         return torch.stack((even * cos - odd * sin, even * sin + odd * cos), -1).flatten(-2)
+
+    def select_rows(self, indices: Tensor) -> _AttentionPlan:
+        plan = _AttentionPlan.__new__(_AttentionPlan)
+        plan.cos = self.cos.index_select(0, indices)
+        plan.sin = self.sin.index_select(0, indices)
+        plan.mask = None if self.mask is None else self.mask.index_select(0, indices)
+        plan.doc_slices = [self.doc_slices[i] for i in indices.tolist()] if self.doc_slices else []
+        plan.tiles = [
+            (s, e, l, m if m.ndim == 2 else m.index_select(0, indices))
+            for (s, e, l, m) in self.tiles
+        ]
+        return plan
 
     def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         if self.tiles:
@@ -110,6 +126,44 @@ class _RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(cfg.d_model))
         self.eps = cfg.norm_eps
 
+    def encode_prefix_batch(
+        self,
+        input_ids: Tensor,
+        segments: Tensor | None,
+        *,
+        mode: str,
+        stop_after_layer: int | None = None,
+    ) -> tuple[Tensor, _AttentionPlan, int]:
+        """Run embedding (or local encoder) and layers up to stop_after_layer."""
+        stop = self.cfg.n_layers if stop_after_layer is None else stop_after_layer
+        start = 0
+        if mode == "local4_swa12":
+            start = self.cfg.encoder_layers
+            x = self._local(input_ids, segments, start)
+            plan_mode = "tiled_swa"
+        else:
+            x = self.embedding(input_ids)
+            plan_mode = "tiled_swa" if mode == "swa_256" else mode
+        plan = _AttentionPlan(self.cfg, input_ids, segments, plan_mode)
+        for i in range(start, stop):
+            x = self._run_layer(i, x, plan)
+        return x, plan, stop
+
+    def finish_suffix_batch(
+        self,
+        x: Tensor,
+        plan: _AttentionPlan,
+        start_layer: int,
+        gather_rows: Tensor | None = None,
+        gather_pos: Tensor | None = None,
+    ) -> Tensor:
+        """Run remaining decoder layers and project full sequence or gathered positions."""
+        for i in range(start_layer, self.cfg.n_layers):
+            x = self._run_layer(i, x, plan)
+        if gather_rows is not None and gather_pos is not None:
+            x = x[gather_rows, gather_pos]
+        return self.lm_head(self.norm(x))
+
     def forward(self, x: Tensor) -> Tensor:
         y = x.float()
         y = y * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + self.eps)
@@ -129,6 +183,44 @@ class _DecoderLayer(nn.Module):
         self.gate = nn.Linear(d, cfg.d_ff, bias=False)
         self.up = nn.Linear(d, cfg.d_ff, bias=False)
         self.down = nn.Linear(cfg.d_ff, d, bias=False)
+
+    def encode_prefix_batch(
+        self,
+        input_ids: Tensor,
+        segments: Tensor | None,
+        *,
+        mode: str,
+        stop_after_layer: int | None = None,
+    ) -> tuple[Tensor, _AttentionPlan, int]:
+        """Run embedding (or local encoder) and layers up to stop_after_layer."""
+        stop = self.cfg.n_layers if stop_after_layer is None else stop_after_layer
+        start = 0
+        if mode == "local4_swa12":
+            start = self.cfg.encoder_layers
+            x = self._local(input_ids, segments, start)
+            plan_mode = "tiled_swa"
+        else:
+            x = self.embedding(input_ids)
+            plan_mode = "tiled_swa" if mode == "swa_256" else mode
+        plan = _AttentionPlan(self.cfg, input_ids, segments, plan_mode)
+        for i in range(start, stop):
+            x = self._run_layer(i, x, plan)
+        return x, plan, stop
+
+    def finish_suffix_batch(
+        self,
+        x: Tensor,
+        plan: _AttentionPlan,
+        start_layer: int,
+        gather_rows: Tensor | None = None,
+        gather_pos: Tensor | None = None,
+    ) -> Tensor:
+        """Run remaining decoder layers and project full sequence or gathered positions."""
+        for i in range(start_layer, self.cfg.n_layers):
+            x = self._run_layer(i, x, plan)
+        if gather_rows is not None and gather_pos is not None:
+            x = x[gather_rows, gather_pos]
+        return self.lm_head(self.norm(x))
 
     def forward(self, x: Tensor, plan: _AttentionPlan) -> Tensor:
         b, t, d = x.shape
@@ -193,6 +285,44 @@ class SharedBackbone(nn.Module):
         ids = span_token_ids.reshape(-1, span_token_ids.size(-1))
         docs = None if doc_ids is None else doc_ids.reshape_as(ids)
         return self.encode_chunks(ids, docs).reshape(*span_token_ids.shape, self.cfg.d_model)
+
+    def encode_prefix_batch(
+        self,
+        input_ids: Tensor,
+        segments: Tensor | None,
+        *,
+        mode: str,
+        stop_after_layer: int | None = None,
+    ) -> tuple[Tensor, _AttentionPlan, int]:
+        """Run embedding (or local encoder) and layers up to stop_after_layer."""
+        stop = self.cfg.n_layers if stop_after_layer is None else stop_after_layer
+        start = 0
+        if mode == "local4_swa12":
+            start = self.cfg.encoder_layers
+            x = self._local(input_ids, segments, start)
+            plan_mode = "tiled_swa"
+        else:
+            x = self.embedding(input_ids)
+            plan_mode = "tiled_swa" if mode == "swa_256" else mode
+        plan = _AttentionPlan(self.cfg, input_ids, segments, plan_mode)
+        for i in range(start, stop):
+            x = self._run_layer(i, x, plan)
+        return x, plan, stop
+
+    def finish_suffix_batch(
+        self,
+        x: Tensor,
+        plan: _AttentionPlan,
+        start_layer: int,
+        gather_rows: Tensor | None = None,
+        gather_pos: Tensor | None = None,
+    ) -> Tensor:
+        """Run remaining decoder layers and project full sequence or gathered positions."""
+        for i in range(start_layer, self.cfg.n_layers):
+            x = self._run_layer(i, x, plan)
+        if gather_rows is not None and gather_pos is not None:
+            x = x[gather_rows, gather_pos]
+        return self.lm_head(self.norm(x))
 
     def forward(
         self,

@@ -202,11 +202,23 @@ def _atomic_save(path, data):
     os.replace(tmp, path)
 
 
+def _format_gpu_uuid(raw) -> str | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text if text.startswith(("GPU-", "MIG-")) else f"GPU-{text}"
+
+
 def _sample_gpu(meta, step, device):
     if device.type != "cuda":
         return
     props = torch.cuda.get_device_properties(device)
     meta["gpu_model"] = props.name
+    formatted_uuid = _format_gpu_uuid(getattr(props, "uuid", None))
+    if formatted_uuid and not meta.get("gpu_uuid"):
+        meta["gpu_uuid"] = formatted_uuid
     row = {
         "step": step,
         "allocated_mib": torch.cuda.max_memory_allocated(device) / 2**20,
@@ -214,8 +226,8 @@ def _sample_gpu(meta, step, device):
     }
     # nvidia-smi queries NVML. Use the physical device even when the job
     # sees a single logical GPU behind CUDA_VISIBLE_DEVICES.
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-    identifier = str(getattr(props, "uuid", None) or visible[0] or torch.cuda.current_device())
+    visible = [t.strip() for t in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if t.strip()]
+    identifier = formatted_uuid or (visible[0] if visible else str(torch.cuda.current_device()))
     if shutil.which("nvidia-smi"):
         try:
             stdout = subprocess.check_output(
@@ -224,7 +236,7 @@ def _sample_gpu(meta, step, device):
                  "--format=csv,noheader,nounits"], text=True, timeout=5,
             )
             uuid, *values = stdout.strip().split(", ")
-            meta["gpu_uuid"] = uuid
+            meta["gpu_uuid"] = _format_gpu_uuid(uuid) or uuid
             for key, raw in zip(("nvml_used_mib", "temp_c", "power_w", "sm_clock_mhz"), values):
                 if "N/A" not in raw and "Not Supported" not in raw:
                     row[key] = float(raw)
