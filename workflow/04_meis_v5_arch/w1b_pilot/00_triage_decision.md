@@ -32,3 +32,14 @@
 - **Compute Cap**: `<= 3.0 GPU-h` total (`2.25 GPU-h` training = `<= 5.273 s/update` avg across 3 arms × 512 updates + `0.75 GPU-h` eval/overhead). `96`-update charged resumable canary first on `jtl110gpu` (`node007` excluded).
 - **Gates (`P1–P7`, `128` dev families, `dev_seed=202702`, updates `[64, 128, 256, 512]`, NO 16K/32K sweeps)**: Evaluate both F3 event-level balanced accuracy AND original 21-decision whole-family exact accuracy separately.
 - **Execution Order**: Build via Codex `gpt-6.3-astra @ ultra` -> `pytest` on `jtl311linux` -> Tier-L Pass 1 (`read-only` Codex `gpt-6.3-astra @ ultra`) -> Planning review -> `96u` charged GPU canary on `jtl110gpu`.
+
+## 3. Tier-L Pass 1 Disposition (`PASS_P0_ZERO`)
+
+- **Report**: `workflow/04_meis_v5_arch/w1b_pilot/reports/tierL_w1b_pass1.md` (`read-only` Codex `gpt-6.3-astra @ ultra`, `0` P0s, `3` P1s, `2` P2s).
+- **Pytest**: `t246351` (`jtl311linux`, `-W error -p no:anyio`) **`87 passed in 49.12s`**.
+- **Itemized Disposition**:
+  - **`L1-01` (P1, FIXED)**: `train_week1b.py` `budget(step)` now computes `arm_H_forecast` and conservative 3-arm `H_forecast = 3 * arm_H_forecast + overhead_gpu_h`; explicit `--updates 96` charged canaries always finish step 96 so aggregate cross-arm `sum(H_spent_i) + 416 * sum(t_75_i)/3600 + H_rem_eval` is exact.
+  - **`L1-02` (P1, FIXED)**: `train_week1b.py` refreshes `.opt.pt` after every scheduled dev eval (preserving pre-eval `rng`) so resumed runs retain `last_dev_step`, `last_dev_gates`, `peak_vram_mib`, `allocated_wall_sec`, and `last_eval_wall_sec`.
+  - **`L1-03` (P1, DEFERRED)**: Affects only legacy single-sample `forward_sample` route diagnostic (changing it breaks `test_backbone_and_causality.py:318–334`); Week-1b `forward_train_batch` already uses exact 3-stage mean with gold-bucket auxiliary fine CE.
+  - **`L1-04` (P2, MONITORED)**: Per-row `.tolist()` / `int(argmax())` syncs in routing — measure directly against `5.273 s/update` during the charged `96u` canary on `jtl110gpu`.
+  - **`L1-05` (P2, FIXED)**: Restored `run_codex_build.sh` git mode (`100644`).

@@ -14,6 +14,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from .benchmarks.f3_atms_revision import ABSTAIN_ID
 from .config import REC_VAL_ID, ModelConfig, TrainConfig
 from .contracts import BatchSample, ForwardOutput
 
@@ -441,6 +442,8 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
     probes = {k: _Families() for k in ("circular_trap", "surviving_proof", "restoration", "aliasing")}
     for tier in ("typed", "learned"):
         decisions = _Families()
+        events = {k: [] for k in ("event", "supported", "unsupported", "survival", "restoration", "aliasing")}
+        abstentions = {"supported": [], "unsupported": []}
         eval_set = generate_f3_eval_set(tier=tier, **args)
         if tier == "typed" and not no_reader:
             variants = [(None, None), ("lww", None), ("no_quarantine", None), ("shuffle_proofs", None)]
@@ -453,6 +456,18 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
             predicted, gold, selected_indices, *_ = res[(pos, 0)]
             base_ok = predicted == gold
             decisions.add(batch, base_ok)
+            case, step = batch.meta["case"], batch.meta["step"]
+            supported = batch.meta.get("supported", gold != [ABSTAIN_ID])
+            group = "supported" if supported else "unsupported"
+            events["event"].append(base_ok)
+            events[group].append(base_ok)
+            abstentions[group].append(predicted == [ABSTAIN_ID])
+            if case == "alternative" and step in (2, 3):
+                events["survival"].append(base_ok)
+            elif case == "alternative" and step in (6, 7):
+                events["restoration"].append(base_ok)
+            elif case == "aliasing":
+                events["aliasing"].append(base_ok)
             if tier != "typed":
                 continue
             memory = batch.memory
@@ -460,7 +475,6 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
             actual = compute_record_eligibility(memory.records, memory.graph)
             closure.add(batch, actual == expected == memory.eligible_mask)
             safe.add(batch, all(expected[i] for i in selected_indices))
-            case, step = batch.meta["case"], batch.meta["step"]
             if case == "circular" and step == 2:
                 probes["circular_trap"].add(batch, base_ok)
             elif case == "alternative" and step in (2, 3):
@@ -481,6 +495,15 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
                     ap, ag, *_ = res[(pos, v_idx)]
                     ablations[name].add(batch, ap == ag)
         result[f"{tier}_tier"] = decisions.cell()
+        metrics = {f"{key}_acc": mean(hits) if hits else None for key, hits in events.items()}
+        for group, abstained in abstentions.items():
+            metrics[f"{group}_n"] = len(abstained)
+            metrics[f"abstain_on_{group}_rate"] = mean(abstained) if abstained else None
+        rates = (metrics["supported_acc"], metrics["unsupported_acc"])
+        result[f"{tier}_events"] = {
+            **metrics, "n_events": len(eval_set), "revocation_acc": metrics["unsupported_acc"],
+            "balanced_acc": mean(rates) if None not in rates else None,
+        }
     for name, families in probes.items():
         suffix = "detection_rate" if name == "aliasing" else "pass_rate"
         result[f"{name}_{suffix}"] = families.cell()["acc"]
@@ -542,7 +565,8 @@ def _kv_mib(cfg, arm):
 def evaluate_model(
     model, cfg: ModelConfig, data_dir, seed, arm, slot_id, train_meta,
     n_eval_families=512, n_text_batches=16, allow_synthetic_text=False, quick_smoke=False,
-    _force_sequential=False,
+    _force_sequential=False, eval_benchmark_seed: int = EVAL_BENCHMARK_SEED,
+    run_long_probes: bool = True, benchmark_split: str = "eval",
 ) -> dict[str, Any]:
     """Evaluate a slot in place and restore its previous training mode."""
     from .data_mix import RegimeSDataMixer
@@ -552,9 +576,9 @@ def evaluate_model(
         n_text_batches = min(2, n_text_batches)
     if min(n_eval_families, n_text_batches) < 1:
         raise ValueError("Evaluation needs at least one family and one text batch")
-    args = dict(split="eval", n_families=n_eval_families, cfg=cfg, seed=EVAL_BENCHMARK_SEED)
+    args = dict(split=benchmark_split, n_families=n_eval_families, cfg=cfg, seed=eval_benchmark_seed)
     mixer = RegimeSDataMixer(
-        data_dir, cfg, TrainConfig(), EVAL_BENCHMARK_SEED,
+        data_dir, cfg, TrainConfig(), eval_benchmark_seed,
         allow_synthetic_text_for_unit_test=allow_synthetic_text,
     )
     device = next(model.parameters()).device
@@ -589,10 +613,11 @@ def evaluate_model(
                 )
             f3 = _revision(model, device, args, ablations, force_sequential=_force_sequential)
             f3["c3_chi_sweep"] = _capacity(
-                model, device, EVAL_BENCHMARK_SEED, quick_smoke or cfg.max_seq_len < 4096,
+                model, device, eval_benchmark_seed, quick_smoke or cfg.max_seq_len < 4096,
             )
             long_context = {
-                f"eval_{k}k_ok": _long_probe(model, mixer, k * 1024, device) for k in (16, 32)
+                f"eval_{k}k_ok": _long_probe(model, mixer, k * 1024, device) if run_long_probes else None
+                for k in (16, 32)
             }
     finally:
         model.train(was_training)
@@ -618,7 +643,7 @@ def evaluate_model(
     )
     return {
         "slot_id": slot_id, "arm": arm, "seed": seed, "train_meta": train_meta,
-        "eval_benchmark_seed": EVAL_BENCHMARK_SEED,
+        "eval_benchmark_seed": eval_benchmark_seed,
         "is_diagnostic_canary": train_meta.get("is_diagnostic_canary", train_meta.get("hot_canary", False)),
         **{key: train_meta[key] for key in ("planned_total_updates", "projected_full_gpu_h")
            if key in train_meta},

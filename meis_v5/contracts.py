@@ -70,6 +70,9 @@ class MemoryContext:
     query_start_idx: int = 0
     # Optional metadata for diagnostics (e.g., family_id, condition M1..M7, depth, layout).
     meta: dict[str, Any] = field(default_factory=dict)
+    # Public query constraints for typed terminal selection.
+    query_scope_id: str | None = None
+    query_entity_id: str | None = None
 
 
 @dataclass

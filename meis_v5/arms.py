@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from math import sqrt
+from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
@@ -182,11 +183,15 @@ class _ValueAttention(nn.Module):
 
 
 def _permissions(memory: MemoryContext, ablation: str | None) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
-    """Separate the verified supervision from the policy under intervention."""
+    """Keep record labels separate from the public policy under intervention."""
+    return tuple(r.is_valid_gt for r in memory.records), _policy_eligible(memory, ablation)
+
+
+def _policy_eligible(memory: MemoryContext, ablation: str | None) -> tuple[bool, ...]:
     records, graph = memory.records, memory.graph
     verified = memory.eligible_mask or compute_record_eligibility(records, graph)
     if ablation in ("no_quarantine", "lww"):
-        return verified, (True,) * len(records)
+        return (True,) * len(records)
     if ablation == "shuffle_proofs":
         if graph and graph.proofs:
             # A deterministic permutation changes the incoming dependencies,
@@ -196,9 +201,9 @@ def _permissions(memory: MemoryContext, ablation: str | None) -> tuple[tuple[boo
                 node: tuple(tuple(shift[p] for p in clause) for clause in clauses)
                 for node, clauses in graph.proofs.items()
             }
-            return verified, compute_record_eligibility(records, replace(graph, proofs=proofs))
-        return verified, verified[1:] + verified[:1]
-    return verified, verified
+            return compute_record_eligibility(records, replace(graph, proofs=proofs))
+        return verified[1:] + verified[:1]
+    return verified
 
 
 def _pool_ids(rows: list[tuple[int, ...]], embedding: nn.Embedding) -> Tensor:
@@ -221,8 +226,35 @@ class _MemoryReader(nn.Module):
             self.binding = nn.Linear(cfg.address_dim, cfg.address_dim, bias=False)
         self.cross_attention = _ValueAttention(cfg, arm == "c1_diff")
 
+        d = cfg.address_dim
+        self.hdr_pos = nn.Embedding(64, d)
+        nn.init.normal_(self.hdr_pos.weight, std=0.02)
+        self.hdr_local = nn.Conv1d(d, d, 3, padding=1, bias=False)
+        self.hdr_norm = nn.LayerNorm(d)
+        self.relations = nn.ModuleList(
+            nn.TransformerEncoderLayer(
+                d, nhead=4, dim_feedforward=2 * d, dropout=0.0, activation=F.silu,
+                batch_first=True, norm_first=True, bias=False,
+            ) for _ in range(2)
+        )
+        self.null_key = nn.Parameter(torch.zeros(d))
+        # Initially prefer an eligible record. The validity log-gate starts near -log(2).
+        self.null_bias = nn.Parameter(torch.tensor(-4.0))
+        self.null_value = nn.Parameter(torch.empty(1, cfg.d_model))
+        nn.init.normal_(self.null_value, std=0.02)
+
     def encode_addresses(self, records: tuple[StructuredRecord, ...], embedding: nn.Embedding) -> Tensor:
-        return self.addr(_pool_ids([r.header_token_ids for r in records], embedding))
+        """Project only newly opened headers, retaining local premise/group order."""
+        headers = [r.header_token_ids for r in records]
+        width = max(map(len, headers))
+        device = embedding.weight.device
+        pos = torch.arange(width, device=device)
+        lengths = torch.tensor([len(h) for h in headers], device=device)
+        keep = (pos < lengths[:, None]).unsqueeze(-1)
+        ids = torch.tensor([h + (PAD_ID,) * (width - len(h)) for h in headers], device=device)
+        x = self.addr(embedding(ids)) + self.hdr_pos(pos.clamp_max(self.hdr_pos.num_embeddings - 1))
+        local = self.hdr_local((x * keep).transpose(1, 2)).transpose(1, 2)
+        return self.hdr_norm(((x + F.silu(local)) * keep).sum(1) / lengths[:, None])
 
     def encode_values(
         self, records: list[StructuredRecord], backbone: SharedBackbone, replay: bool,
@@ -266,17 +298,30 @@ class _MemoryReader(nn.Module):
     def _resolve(
         self, q: Tensor, embedding: nn.Embedding, sample: BatchSample, ablation: str | None, k: int,
         *, precomputed: tuple | None = None, eval_only: bool = False,
+        supervise_fine_on_gold_bucket: bool = False,
     ) -> dict:
-        """Open fine headers only after selecting a directory page."""
+        """Commit the natural route before computing any of its training objectives."""
         memory = sample.memory
         records = memory.records
-        verified, allowed = _permissions(memory, ablation)
+        if eval_only:
+            allowed = _policy_eligible(memory, ablation)
+        else:
+            gt_valid, allowed = _permissions(memory, ablation)
+        terminal_allowed = allowed
+        if (memory.graph is not None and memory.query_scope_id is not None
+                and memory.query_entity_id is not None
+                and ablation not in ("no_quarantine", "lww", "shuffle_proofs")):
+            terminal_allowed = tuple(
+                ok and r.scope_id == memory.query_scope_id and r.entity_id == memory.query_entity_id
+                for ok, r in zip(allowed, records)
+            )
         scale = sqrt(self.cfg.address_dim)
         two_pass = self.arm in ("c4_rtr", "c2_fixed")
         adaptive = self.arm == "c4_rtr"
         competing = sample.kind == "f2_interference" and self.arm in ("c1_sparse", "c1_diff")
-        # F1 and F2 use the registered access limits even on a tiny decoder.
-        limits = ModelConfig if sample.kind in ("f1_binding", "f2_interference") else self.cfg
+        # Benchmark worlds keep their registered header budgets on the tiny decoder.
+        benchmark = sample.kind in ("f1_binding", "f2_interference") or "tier" in sample.meta
+        limits = ModelConfig if benchmark else self.cfg
         b_limit, t_limit = limits.binding_header_budget, limits.terminal_header_budget
         budget = b_limit + t_limit
         bindings = memory.pass1_candidate_indices
@@ -286,7 +331,6 @@ class _MemoryReader(nn.Module):
                           if r.is_terminal_record or r.role in ("terminal", "neutral", "distractor"))
         oracle = ablation == "oracle_route" and not competing
         if oracle:
-            # The diagnostic supplies a valid route directly, without a bucket search.
             live = {r.record_id for i, r in enumerate(records) if allowed[i]}
             oracle_b = set(memory.valid_binding_ids)
             oracle_t = set(memory.valid_terminal_ids)
@@ -295,7 +339,6 @@ class _MemoryReader(nn.Module):
                 oracle_b, oracle_t = ({pair[0]}, {pair[1]}) if pair else (set(), set())
 
         def directory(indices, limit):
-            # Keep spare slots for validity supervision on small, partly revoked histories.
             indices = tuple(dict.fromkeys(indices))
             if ablation == "lww":
                 indices = sorted(indices, key=lambda i: (records[i].epoch, records[i].physical_pos),
@@ -312,77 +355,92 @@ class _MemoryReader(nn.Module):
             initial = directory(bindings + terminals, budget)
         else:
             initial = directory(terminals + bindings, budget)
-        extras = {"shortlist": initial, "inspected_headers_pass1": len(initial)}
+        extras = {"shortlist": initial, "inspected_headers_pass1": len(initial),
+                  "fine_bucket_aux_used": False}
         out = {"extras": extras}
         if precomputed is None:
-            first = self._first_query(q)
-            valid_query = self.valid(q)
-            pre_q2 = pre_enc = pre_z = None
+            first, valid_query, pre_q2 = self._first_query(q), self.valid(q), None
         else:
-            first, valid_query, pre_q2, pre_enc, pre_z = precomputed
-        mask = torch.tensor(allowed, device=q.device)
-        # A dual-role header may recur on the second pass. Reuse its fine key and score.
-        keys, validity = {}, {}
+            first, valid_query, pre_q2 = precomputed
 
-        def inspect(indices):
-            fresh = tuple(i for i in indices if i not in keys)
+        def inspect(opened, indices):
+            fresh = tuple(i for i in indices if i not in opened)
             if fresh:
-                if pre_enc is not None:
-                    for i in fresh:
-                        keys[i] = pre_enc[i]
-                        validity[i] = pre_z[i]
-                else:
-                    encoded = self.encode_addresses(tuple(records[i] for i in fresh), embedding)
-                    z = (encoded @ valid_query).float() / scale
-                    keys.update(zip(fresh, encoded.unbind()))
-                    validity.update(zip(fresh, z.unbind()))
+                raw = self.encode_addresses(tuple(records[i] for i in fresh), embedding)
+                opened.update(zip(fresh, raw.unbind()))
             return len(fresh)
 
-        def fine_scores(indices, address):
+        def relate(opened):
+            # A second pass can change the representation of previously seen headers.
+            indices = tuple(sorted(opened))
             if not indices:
-                return address.new_empty((*address.shape[:-1], 0), dtype=torch.float32)
-            headers = torch.stack([keys[i] for i in indices])
-            z = torch.stack([validity[i] for i in indices])
-            scores = (address @ headers.T).float() / scale + (z.sigmoid() + 1e-6).log()
-            return _masked_log_probs(scores, mask[list(indices)])
+                return {}, {}
+            h = torch.stack([opened[i] for i in indices])
+            block = None
+            if ablation == "no_binding":
+                # Suppress the indirect binding -> terminal path through self-attention too.
+                is_binding = torch.tensor([records[i].role == "binding" for i in indices], device=q.device)
+                block = ~is_binding[:, None] & is_binding[None, :]
+            for layer in self.relations:
+                h = layer(h, src_mask=block)
+            z = (h @ valid_query).float() / scale
+            return dict(zip(indices, h.unbind())), dict(zip(indices, z.unbind()))
 
-        def distribution(indices, address, stage):
-            lp = fine_scores(indices, address)
+        def fine_log_probs(indices, address, state, *, terminal=False):
+            keys, validity = state
+            policy = terminal_allowed if terminal else allowed
+            mask = [policy[i] for i in indices]
+            scores = address.new_empty(0, dtype=torch.float32)
+            if indices:
+                headers = torch.stack([keys[i] for i in indices])
+                z = torch.stack([validity[i] for i in indices])
+                scores = (address @ headers.T).float() / scale + (z.sigmoid() + 1e-6).log()
+            if terminal and not competing:
+                null = (address @ self.null_key).float() / scale + self.null_bias
+                scores = torch.cat((scores, null.view(1)))
+                mask.append(True)
+            return _masked_log_probs(scores, torch.tensor(mask, dtype=torch.bool, device=q.device))
+
+        def distribution(indices, address, state, stage, *, terminal=False):
+            lp = fine_log_probs(indices, address, state, terminal=terminal)
             extras[f"pass{stage}_indices"] = indices
             out[f"pass{stage}_probs"] = lp.exp()
-            order = range(len(indices)) if ablation == "lww" else lp.argsort(descending=True).tolist()
-            return lp, tuple(indices[j] for j in order if allowed[indices[j]])
+            policy = terminal_allowed if terminal else allowed
+            order = list(range(len(indices))) if ablation == "lww" else lp.argsort(descending=True).tolist()
+            ranked = tuple(indices[j] for j in order if j < len(indices) and policy[indices[j]])
+            null_first = bool(order) and order[0] == len(indices)
+            return lp, ranked, null_first
 
-        inspect(initial)
-        binding_idx = None
+        opened = {}
+        inspect(opened, initial)
+        state = relate(opened)
         conditional = first
         if two_pass:
             bindings = tuple(i for i in initial if i in bindings)
-            log_b, ranked_b = distribution(bindings, first, 1)
+            log_b, ranked_b, _ = distribution(bindings, first, state, 1)
             binding_idx = next(iter(ranked_b), None)
             if oracle:
                 binding_idx = next((i for i in ranked_b if records[i].record_id in oracle_b), None)
             out["selected_binding_idx"] = binding_idx
             base = self.q2(q) if pre_q2 is None else pre_q2
             conditional = base
-            vectors = self._binding_vectors(records, bindings, keys, allowed)
+            vectors = self._binding_vectors(records, bindings, state[0], allowed)
             if binding_idx is not None and ablation != "no_binding":
                 conditional = base + self.binding(vectors[binding_idx])
             elif not adaptive and initial and not bindings and ablation != "no_binding":
-                weights = fine_scores(initial, first).exp()
-                headers = torch.stack([keys[i] for i in initial])
+                weights = fine_log_probs(initial, first, state).exp()
+                headers = torch.stack([state[0][i] for i in initial])
                 conditional = base + self.binding(weights.to(headers.dtype) @ headers)
 
         bucket_keys = None
-        bucket_of = {}
         all_terminals = terminals
         if adaptive:
             if ablation == "lww" or oracle:
                 terminals = directory(terminals, t_limit)
             elif len(terminals) > t_limit:
-                # The directory stores one centroid per page of public address tokens.
-                # No full header, validity score or supervision label enters this lookup.
-                live = sorted((i for i in terminals if allowed[i]),
+                # A directory centroid uses only public address tokens. Fine keys
+                # and validity scores are unavailable until a page is opened.
+                live = sorted((i for i in terminals if terminal_allowed[i]),
                               key=lambda i: records[i].header_token_ids[-1])
                 pages = [tuple(live[j:j + t_limit]) for j in range(0, len(live), t_limit)]
                 terminals = pages[0] if pages else ()
@@ -392,75 +450,117 @@ class _MemoryReader(nn.Module):
                     bucket_logits = (conditional @ bucket_keys.T).float() / scale
                     chosen = int(bucket_logits.argmax())
                     terminals = pages[chosen]
-                    bucket_of = {records[i].record_id: j for j, page in enumerate(pages) for i in page}
                     extras.update(bucket_index=chosen, bucket_probs=bucket_logits.softmax(-1))
         else:
             terminals = tuple(i for i in initial if i in terminals)
 
-        fresh = inspect(terminals)
-        inspected = tuple(sorted(keys))
+        fresh = inspect(opened, terminals)
+        if fresh:
+            state = relate(opened)
+        inspected = tuple(sorted(opened))
         extras.update(inspected_headers_pass2=len(terminals) if two_pass else 0,
                       inspected_headers_pass2_new=fresh, inspected_headers_total=len(inspected),
                       inspected_header_indices=inspected)
-        if not eval_only:
-            out["valid_logits"] = torch.stack([validity[i] for i in inspected]) if inspected else q.new_empty(0)
-            out["valid_targets"] = torch.tensor([verified[i] for i in inspected], device=q.device,
-                                                dtype=torch.float32)
-        log_t, ranked = distribution(terminals, conditional, 2 if two_pass else 1)
+        log_t, ranked, null_first = distribution(
+            terminals, conditional, state, 2 if two_pass else 1, terminal=True,
+        )
         if two_pass and bindings and binding_idx is None:
             ranked = ()
         if competing:
             k = 16
             # A permutation of all values alone would erase the key swap in M7.
-            # Keep the learned header probability attached to each competing span.
             extras["value_log_prior"] = log_t[[terminals.index(i) for i in ranked]]
         elif ablation == "force_k16" and adaptive:
-            # Expand the value read without fine-scoring any additional headers.
-            ranked += tuple(i for i in all_terminals if allowed[i] and i not in ranked)
+            ranked += tuple(i for i in all_terminals if terminal_allowed[i] and i not in ranked)
         elif oracle:
             ranked = tuple(i for i in ranked if records[i].record_id in oracle_t)
         extras["terminal_shortlist"] = ranked
+        if null_first and not oracle and ablation != "force_k16":
+            ranked = ()
         out["selected_terminal_indices"] = ranked[:k]
-
+        out["selected_null"] = extras["selected_null"] = not ranked
         if eval_only:
             return out
 
-        # Supervise every valid binding, not just the argmax. A missed page
-        # still teaches the conditional address where to look. On hits, add
-        # the within-page log probability using only the already open keys.
-        tpos = {records[i].record_id: j for j, i in enumerate(terminals) if allowed[i]}
-        bpos = {records[i].record_id: j for j, i in enumerate(bindings) if allowed[i]}
-        pairs = [(bpos[b], t) for b, t in dict.fromkeys(memory.valid_paths)
-                 if b in bpos and (t in tpos or t in bucket_of)]
-        if two_pass and pairs:
-            bs, targets = zip(*pairs)
-            addresses = base.expand(len(bs), -1)
-            if ablation != "no_binding":
-                addresses = addresses + self.binding(torch.stack([vectors[bindings[j]] for j in bs]))
-            paths = log_b[list(bs)]
-            if bucket_keys is not None:
-                lp = F.log_softmax((addresses @ bucket_keys.T).float() / scale, -1)
-                paths = paths + lp[range(len(bs)), [bucket_of[t] for t in targets]]
-            lp = fine_scores(terminals, addresses)
-            terms = [paths[j] + lp[j, tpos[t]] for j, t in enumerate(targets) if t in tpos]
-            # Count a missed (binding, bucket) only once for aliases on that page.
-            missed = {(b, bucket_of[t]): paths[j] for j, (b, t) in enumerate(pairs) if t not in tpos}
-            out["route_loss"] = -torch.logsumexp(torch.stack([*terms, *missed.values()]), 0)
-        elif not two_pass or not memory.valid_paths or adaptive:
-            targets = set(memory.valid_terminal_ids)
-            terms = [log_t[tpos[t]] for t in targets if t in tpos]
-            if bucket_keys is not None:
-                log_page = bucket_logits.log_softmax(-1)
-                terms = [term + log_page[chosen] for term in terms]
-                terms.extend(log_page[j] for j in {bucket_of[t] for t in targets
-                                                  if t in bucket_of and t not in tpos})
-            if terms:
-                out["route_loss"] = -torch.logsumexp(torch.stack(terms), 0)
+        # From here on, labels can affect losses only. Neither the opened set
+        # nor the committed binding, page or terminal is changed by supervision.
+        out["valid_logits"] = torch.stack([state[1][i] for i in inspected]) if inspected else q.new_empty(0)
+        out["valid_targets"] = torch.tensor([gt_valid[i] for i in inspected], device=q.device,
+                                            dtype=torch.float32)
+        stages = extras["route_stage_losses"] = {}
+        address = conditional
+        if two_pass:
+            gold_b = [j for j, i in enumerate(bindings) if allowed[i] and records[i].role == "binding"
+                      and records[i].record_id in memory.valid_binding_ids]
+            if gold_b:
+                stages["bind"] = -torch.logsumexp(log_b[gold_b], 0)
+                if ablation != "no_binding":
+                    address = base + self.binding(vectors[bindings[gold_b[0]]])
+
+        targets = set(memory.valid_terminal_ids)
+        fine_page = terminals
+        fine_state = state
+        if bucket_keys is not None and targets:
+            gold_pages = [j for j, page in enumerate(pages)
+                          if any(records[i].record_id in targets for i in page)]
+            if gold_pages:
+                logits = (address @ bucket_keys.T).float() / scale
+                stages["bucket"] = -torch.logsumexp(logits.log_softmax(-1)[gold_pages], 0)
+                if supervise_fine_on_gold_bucket and chosen not in gold_pages:
+                    fine_page = pages[gold_pages[0]]
+                    auxiliary = {i: opened[i] for i in initial}
+                    inspect(auxiliary, fine_page)
+                    fine_state = relate(auxiliary)
+                    extras["fine_bucket_aux_used"] = True
+
+        gold_t = [j for j, i in enumerate(fine_page)
+                  if terminal_allowed[i] and records[i].record_id in targets]
+        if gold_t:
+            fine_lp = log_t
+            if address is not conditional or fine_page is not terminals:
+                fine_lp = fine_log_probs(fine_page, address, fine_state, terminal=True)
+            stages["terminal"] = -torch.logsumexp(fine_lp[gold_t], 0)
+        elif not targets and not competing:
+            stages["terminal"] = -log_t[-1]
+        out["route_loss"] = torch.stack(list(stages.values())).mean() if stages else None
+
+        # The single-sample diagnostic reports joint path mass for incomplete
+        # and ambiguous paths. Evaluate each branch on its own binding plus the
+        # open terminals, reusing the same projections and inspection budget.
+        if not supervise_fine_on_gold_bucket and adaptive and "bind" in stages:
+            if "bucket" in stages and "terminal" not in stages:
+                extras["path_nll"] = stages["bind"] + stages["bucket"]
+            elif len(memory.valid_paths) > 1 and bucket_keys is None:
+                paths = []
+                for j in gold_b:
+                    i = bindings[j]
+                    ts = [t for t in gold_t if (records[i].record_id, records[terminals[t]].record_id)
+                          in memory.valid_paths]
+                    if not ts:
+                        continue
+                    branch = {i: opened[i]}
+                    addr = base
+                    if ablation != "no_binding":
+                        addr = addr + self.binding(relate(branch)[0][i])
+                    branch.update((t, opened[t]) for t in terminals)
+                    lp = fine_log_probs(terminals, addr, relate(branch), terminal=True)
+                    paths.append(log_b[j] + torch.logsumexp(lp[ts], 0))
+                if paths:
+                    extras["path_nll"] = -torch.logsumexp(torch.stack(paths), 0)
         return out
+
+    @staticmethod
+    def _value_indices(memory, info, teacher_route):
+        if not teacher_route:
+            return info["selected_terminal_indices"]
+        if not memory.valid_terminal_ids:
+            return ()
+        target = memory.valid_terminal_ids[0]
+        return (next(i for i, r in enumerate(memory.records) if r.record_id == target),)
 
     def structured(
         self, x: Tensor, backbone: SharedBackbone, sample: BatchSample,
-        ablation: str | None, k: int, replay: bool,
+        ablation: str | None, k: int, replay: bool, teacher_route: bool,
     ) -> tuple[Tensor, dict]:
         memory = sample.memory
         start = memory.query_start_idx
@@ -472,25 +572,33 @@ class _MemoryReader(nn.Module):
             anchor = max(start, read_at - 1)
         else:
             anchor = read_at = x.size(1) - 1
-        out = self._resolve(x[0, anchor], backbone.embedding, sample, ablation, k)
-        selected = [memory.records[i] for i in out["selected_terminal_indices"]]
+        out = self._resolve(x[0, anchor], backbone.embedding, sample, ablation, k,
+                            supervise_fine_on_gold_bucket=teacher_route)
+        out.pop("selected_null")  # ForwardOutput carries this in extras.
+        if "path_nll" in out["extras"]:
+            out["route_loss"] = out["extras"]["path_nll"]
+        if sample.answer_mask is None and memory.graph is not None:
+            # Unlabeled graph probes report the host closure before intervention.
+            verified = _policy_eligible(memory, None)
+            indices = out["extras"]["inspected_header_indices"]
+            out["valid_targets"] = out["valid_targets"].new_tensor([verified[i] for i in indices])
+        selected = [memory.records[i] for i in self._value_indices(memory, out, teacher_route)]
         cross = self.cross_attention
-        if cross.diff_lambda is not None:
-            out["diff_lambda"] = cross.diff_lambda.detach().item()
-            out["distractor_sensitivity"] = x.new_zeros(())
-        if not selected:
-            return x, out
-        values, keep = self.encode_values(selected, backbone, replay)
-        # Quarantined records have already been removed by the hard gather.
-        # The two branches also share the exact same token mask inside MHA.
+        if selected:
+            values, keep = self.encode_values(selected, backbone, replay)
+        else:
+            values = self.null_value
         eligible = torch.ones(values.size(0), device=x.device, dtype=torch.bool)
         distractors = None
         if cross.diff_lambda is not None:
-            targets = memory.valid_terminal_ids
-            labels = [r.role == "distractor" or (bool(targets) and r.record_id not in targets)
-                      for r in selected]
-            distractors = torch.tensor(labels, device=x.device)[:, None].expand_as(keep)[keep]
-        prior = out["extras"].get("value_log_prior")
+            out["diff_lambda"] = cross.diff_lambda.item()
+            distractors = torch.zeros_like(eligible)
+            if selected:
+                targets = memory.valid_terminal_ids
+                labels = [r.role == "distractor" or (bool(targets) and r.record_id not in targets)
+                          for r in selected]
+                distractors = torch.tensor(labels, device=x.device)[:, None].expand_as(keep)[keep]
+        prior = None if teacher_route or not selected else out["extras"].get("value_log_prior")
         if prior is not None:
             prior = prior[:, None].expand_as(keep)[keep]
         delta, sensitivity = cross(x[0, read_at:], values, eligible, distractors, prior)
@@ -566,6 +674,23 @@ class _MemoryReader(nn.Module):
         return torch.cat((x[:, :size], x[:, size:] + delta), dim=1)
 
 
+class _Row(NamedTuple):
+    sample: BatchSample
+    ids: Tensor
+    segments: Tensor
+    docs: Tensor | None
+    positions: list[int]
+    targets: list[int]
+    read_at: int
+    anchor: int
+
+
+class _ReadJob(NamedTuple):
+    row: int
+    selected: tuple[int, ...]
+    prior: Tensor | None
+
+
 class _RegimeS(nn.Module):
     def __init__(self, arm: str, cfg: ModelConfig):
         super().__init__()
@@ -584,7 +709,7 @@ class _RegimeS(nn.Module):
 
     def forward_sample(
         self, sample: BatchSample, ablation: str | None = None, payload_budget: int | None = None,
-        force_expansion: bool = False, replay_raw_ids: bool = False,
+        force_expansion: bool = False, replay_raw_ids: bool = False, *, teacher_route: bool = False,
     ) -> ForwardOutput:
         memory = sample.memory
         start = memory.query_start_idx if memory else 0
@@ -623,7 +748,8 @@ class _RegimeS(nn.Module):
                 return self.reader.text(x, lower, self.backbone, sample, k, replay_raw_ids, ablation)
             if not memory.records:
                 return x
-            x, info = self.reader.structured(x, self.backbone, sample, ablation, k, replay_raw_ids)
+            x, info = self.reader.structured(x, self.backbone, sample, ablation, k, replay_raw_ids,
+                                             teacher_route)
             diagnostics.update(info)
             return x
 
@@ -635,10 +761,10 @@ class _RegimeS(nn.Module):
         )
         return ForwardOutput(logits=logits, **diagnostics)
 
-    def _build_eval_row(self, sample: BatchSample) -> tuple:
-        ids_1d = sample.input_ids[0].detach().cpu()
-        tgt_1d = sample.target_ids[0].detach().cpu()
-        mask_1d = sample.answer_mask[0].detach().cpu() & tgt_1d.ne(-100)
+    def _build_row(self, sample: BatchSample) -> _Row:
+        ids_1d = sample.input_ids[0].cpu()
+        tgt_1d = sample.target_ids[0].cpu()
+        mask_1d = sample.answer_mask[0].cpu() & tgt_1d.ne(-100)
         length = int(ids_1d.numel())
         ans_pos = mask_1d.nonzero().flatten().tolist()
         if not ans_pos:
@@ -661,47 +787,176 @@ class _RegimeS(nn.Module):
             if ANS_ID in q_ids:
                 read_at = start + q_ids.index(ANS_ID)
                 anchor = max(start, read_at - 1)
-        # Replicate _segments(ids, doc_ids, isolate, start) on CPU.
-        doc_1d = sample.doc_ids[0].detach().cpu() if sample.doc_ids is not None else None
-        starts = torch.zeros(length, dtype=torch.bool)
-        if doc_1d is not None and length > 1:
-            starts[1:] = doc_1d[1:] != doc_1d[:-1]
-        if isolate and 0 < start < length:
-            starts[start] = True
-        segs_1d = starts.cumsum(dim=0)
-        return sample, ids_1d, segs_1d, doc_1d, length, ans_pos, gold, start, read_at, anchor
+        docs = sample.doc_ids.cpu() if sample.doc_ids is not None else None
+        segments = _segments(ids_1d[None], docs, isolate, start)
+        segs_1d = segments[0] if segments is not None else torch.zeros_like(ids_1d)
+        return _Row(sample, ids_1d, segs_1d, docs[0] if docs is not None else None,
+                    ans_pos, gold, read_at, anchor)
 
-    def _run_eval_suffix_slices(
-        self,
-        plan,
-        start_layer: int,
-        x_states: list[Tensor],
-        src_rows: list[int],
-        ans_positions: list[list[int]],
-        *,
-        batch_size: int,
-        device: torch.device,
-    ) -> list[list[int]]:
-        """Run finish_suffix_batch in chunks <= batch_size and return per-job predicted tokens."""
-        predictions: list[list[int]] = []
-        for s in range(0, len(x_states), batch_size):
-            e = min(s + batch_size, len(x_states))
-            sub_x = torch.stack(x_states[s:e], dim=0)
-            row_idx = torch.tensor(src_rows[s:e], dtype=torch.long, device=device)
-            sub_plan = plan.select_rows(row_idx)
-            g_rows = [i for i, pos in enumerate(ans_positions[s:e]) for _ in pos]
-            g_pos = [p for pos in ans_positions[s:e] for p in pos]
-            logits = self.backbone.finish_suffix_batch(
-                sub_x, sub_plan, start_layer,
-                torch.tensor(g_rows, dtype=torch.long, device=device),
-                torch.tensor(g_pos, dtype=torch.long, device=device),
-            )
-            flat = logits.argmax(-1).cpu().tolist()
-            offset = 0
-            for pos in ans_positions[s:e]:
-                predictions.append(flat[offset:offset + len(pos)])
-                offset += len(pos)
-        return predictions
+    def _batch_prefix(self, rows: list[_Row]):
+        device = self.backbone.embedding.weight.device
+        width = max(len(row.ids) for row in rows)
+        ids = torch.full((len(rows), width), PAD_ID, dtype=torch.long)
+        segments = torch.empty_like(ids)
+        for b, row in enumerate(rows):
+            n = len(row.ids)
+            ids[b, :n] = row.ids
+            segments[b, :n] = row.segments
+            segments[b, n:] = row.segments[-1] + 1
+        stop = None
+        if self.reader is not None:
+            stop = self.cfg.cross_attention_after_layer
+        elif self.ordered is not None:
+            stop = self.cfg.encoder_layers
+        segments = segments.to(device)
+        x, plan, layer = self.backbone.encode_prefix_batch(
+            ids.to(device), segments, mode=self.mode, stop_after_layer=stop,
+        )
+        if self.ordered is not None:
+            x = self._ordered_batch(x, rows, segments)
+        return x, plan, layer
+
+    def _ordered_batch(self, x: Tensor, rows: list[_Row], segments: Tensor) -> Tensor:
+        """C3 reads one chronological archive per row at the encoder boundary."""
+        streams = {}
+        for b, row in enumerate(rows):
+            memory = row.sample.memory
+            if memory and memory.records:
+                streams[b] = [
+                    token
+                    for r in sorted(memory.records, key=lambda r: r.physical_pos)
+                    for token in (REC_HDR_ID, *r.header_token_ids, REC_VAL_ID, *r.payload_token_ids)
+                ]
+        if not streams:
+            return x
+        width = max(map(len, streams.values()))
+        ids = torch.tensor([s + [PAD_ID] * (width - len(s)) for s in streams.values()], device=x.device)
+        sources = self.backbone.encode_chunks(ids)
+        size = self.cfg.chunk_size
+        result = x.clone()
+        for source, (b, stream) in zip(sources, streams.items()):
+            ends = torch.arange(0, len(stream), size, device=x.device).add(size - 1).clamp_max(len(stream) - 1)
+            a, shift = self.ordered.update(source[None, ends]).float().chunk(2, -1)
+            states = _dyadic_states(a.sigmoid(), shift, self.cfg.c3_num_levels)
+            _, final = _compose_slots(states[:, -1:])
+            delta = self.ordered.read(final.to(x.dtype))
+            start = rows[b].sample.memory.query_start_idx
+            seg = segments[b:b + 1, start:]
+            result[b:b + 1, start:] = x[b:b + 1, start:] + delta * (seg == seg[:, :1]).unsqueeze(-1)
+        return result
+
+    def _batch_queries(self, x: Tensor, rows: list[_Row]):
+        """Only query projections are shared across variants. Open headers inside _resolve."""
+        positions = torch.tensor([row.anchor for row in rows], device=x.device)
+        anchors = x[torch.arange(len(rows), device=x.device), positions]
+        first = self.reader._first_query(anchors)
+        valid = self.reader.valid(anchors)
+        second = self.reader.q2(anchors) if self.arm in ("c4_rtr", "c2_fixed") else [None] * len(rows)
+        return anchors, list(zip(first, valid, second))
+
+    def _read_batch(self, x: Tensor, rows: list[_Row], jobs: list[_ReadJob]):
+        """Encode each authorized span once, then attend independently for each job."""
+        cross = self.reader.cross_attention
+        records = {(b, i): rows[b].sample.memory.records[i]
+                   for b, selected, _ in jobs for i in selected}
+        spans = {}
+        if records:
+            values, _ = self.reader.encode_values(list(records.values()), self.backbone, replay=False)
+            sizes = [min(len(r.payload_token_ids), self.cfg.max_payload_tokens_per_record)
+                     for r in records.values()]
+            spans = dict(zip(records, values.split(sizes)))
+
+        post = [x[job.row] for job in jobs]
+        sensitivity = [None] * len(jobs)
+        groups = {}
+        for j, job in enumerate(jobs):
+            row = rows[job.row]
+            if not row.sample.memory or not row.sample.memory.records:
+                continue
+            # Differential sensitivity averages over actual query tokens only.
+            length = len(row.ids) - row.read_at if cross.diff_lambda is not None else None
+            groups.setdefault((job.prior is not None, length), []).append(j)
+
+        for (has_prior, _), group in groups.items():
+            queries, values, distractors, priors = [], [], [], []
+            for j in group:
+                b, selected, prior = jobs[j]
+                row = rows[b]
+                queries.append(x[b, row.read_at:len(row.ids)])
+                parts = [spans[b, i] for i in selected]
+                values.append(torch.cat(parts) if parts else self.reader.null_value)
+                if has_prior:
+                    priors.append(torch.cat([p.expand(len(v)) for p, v in zip(prior, parts)]))
+                if cross.diff_lambda is not None:
+                    targets = row.sample.memory.valid_terminal_ids
+                    labels = []
+                    for i, v in zip(selected, parts):
+                        r = records[b, i]
+                        labels.extend([r.role == "distractor" or (bool(targets) and r.record_id not in targets)]
+                                      * len(v))
+                    distractors.append(torch.tensor(labels or [False], dtype=torch.bool, device=x.device))
+
+            def pad(parts):
+                return nn.utils.rnn.pad_sequence(parts, batch_first=True) if parts else None
+
+            padded = pad(values)
+            lengths = torch.tensor([len(v) for v in values], device=x.device)
+            eligible = torch.arange(padded.size(1), device=x.device) < lengths[:, None]
+            delta, sens = cross(pad(queries), padded, eligible, pad(distractors), pad(priors),
+                                reduce_sensitivity=False)
+            for m, j in enumerate(group):
+                row = rows[jobs[j].row]
+                start, end = row.read_at, len(row.ids)
+                change = delta[m, :end - start]
+                if row.docs is not None:
+                    docs = row.docs[start:end].to(x.device)
+                    change = change * (docs == docs[0]).unsqueeze(-1)
+                post[j] = torch.cat((post[j][:start], queries[m] + change, post[j][end:]))
+                if sens is not None:
+                    sensitivity[j] = sens[m]
+        return post, sensitivity
+
+    def _answer_logits(self, x, plan, layer, rows):
+        row_ids = torch.tensor([b for b, row in enumerate(rows) for _ in row.positions], device=x.device)
+        positions = torch.tensor([p for row in rows for p in row.positions], device=x.device)
+        return self.backbone.finish_suffix_batch(x, plan, layer, row_ids, positions)
+
+    def forward_train_batch(
+        self, samples: list[BatchSample], *, teacher_route: bool = True, microbatch_size: int = 8,
+    ) -> list[dict]:
+        """Return differentiable answer and routing tensors in synthetic input order."""
+        results = []
+        for start in range(0, len(samples), microbatch_size):
+            rows = [self._build_row(s) for s in samples[start:start + microbatch_size]]
+            x, plan, layer = self._batch_prefix(rows)
+            outputs = [dict(route_loss=None, valid_logits=None, valid_targets=None,
+                            selected_terminal_indices=(), selected_null=False, extras={}) for _ in rows]
+            if self.reader is not None:
+                anchors, projections = self._batch_queries(x, rows)
+                jobs = []
+                for b, row in enumerate(rows):
+                    memory = row.sample.memory
+                    if not memory or not memory.records:
+                        jobs.append(_ReadJob(b, (), None))
+                        continue
+                    info = self.reader._resolve(
+                        anchors[b], self.backbone.embedding, row.sample, None, self.cfg.terminal_payload_budget,
+                        precomputed=projections[b], eval_only=False, supervise_fine_on_gold_bucket=True,
+                    )
+                    outputs[b] = info
+                    selected = self.reader._value_indices(memory, info, teacher_route)
+                    prior = None if teacher_route else info["extras"].get("value_log_prior")
+                    jobs.append(_ReadJob(b, selected, prior))
+                post, _ = self._read_batch(x, rows, jobs)
+                x = torch.stack(post)
+
+            logits = self._answer_logits(x, plan, layer, rows)
+            targets = torch.tensor([t for row in rows for t in row.targets], device=x.device)
+            counts = [len(row.positions) for row in rows]
+            for info, logit, target in zip(outputs, logits.split(counts), targets.split(counts)):
+                info.update(answer_logits=logit, answer_targets=target)
+                results.append(info)
+        return results
 
     def forward_eval_batch(
         self,
@@ -710,340 +965,74 @@ class _RegimeS(nn.Module):
         *,
         batch_size: int = 64,
     ) -> dict[tuple[int, int], tuple[list[int], list[int], tuple[int, ...], float | None, float | None]]:
-        """Exact batched evaluation across samples and (ablation, payload_budget) variants."""
-        results: dict[tuple[int, int], tuple[list[int], list[int], tuple[int, ...], float | None, float | None]] = {}
+        """Evaluate shared prefixes once and deduplicate identical value reads within a row."""
+        results = {}
         if not samples or not variants:
             return results
-        device = next(self.parameters()).device
         order = sorted(range(len(samples)), key=lambda i: samples[i].input_ids.size(1))
-        for c_start in range(0, len(order), batch_size):
-            chunk_indices = order[c_start:c_start + batch_size]
-            rows = [self._build_eval_row(samples[i]) for i in chunk_indices]
-            B = len(rows)
-            l_max = max(r[4] for r in rows)
-            ids_cpu = torch.full((B, l_max), PAD_ID, dtype=torch.long)
-            segs_cpu = torch.zeros((B, l_max), dtype=torch.long)
-            for b, (_, ids_1d, segs_1d, _, length, *_) in enumerate(rows):
-                ids_cpu[b, :length] = ids_1d
-                segs_cpu[b, :length] = segs_1d
-                if length < l_max:
-                    next_seg = int(segs_1d[-1]) + 1
-                    segs_cpu[b, length:] = next_seg
-            ids_gpu = ids_cpu.to(device)
-            segs_gpu = segs_cpu.to(device)
-
-            # Case A: pure backbone arms (full_causal, swa_256, local4_swa12)
-            if self.reader is None and self.ordered is None:
-                x, plan, next_layer = self.backbone.encode_prefix_batch(
-                    ids_gpu, segs_gpu, mode=self.mode, stop_after_layer=None,
-                )
-                g_rows = [b for b, r in enumerate(rows) for _ in r[5]]
-                g_pos = [p for r in rows for p in r[5]]
-                logits = self.backbone.finish_suffix_batch(
-                    x, plan, next_layer,
-                    torch.tensor(g_rows, dtype=torch.long, device=device),
-                    torch.tensor(g_pos, dtype=torch.long, device=device),
-                )
-                flat = logits.argmax(-1).cpu().tolist()
+        for start in range(0, len(order), batch_size):
+            indices = order[start:start + batch_size]
+            rows = [self._build_row(samples[i]) for i in indices]
+            x, plan, layer = self._batch_prefix(rows)
+            if self.reader is None:
+                pred = self._answer_logits(x, plan, layer, rows).argmax(-1).cpu().tolist()
                 offset = 0
-                for b, orig_idx in enumerate(chunk_indices):
-                    n_ans = len(rows[b][5])
-                    pred_b = flat[offset:offset + n_ans]
-                    offset += n_ans
-                    gold_b = rows[b][6]
-                    entry = (pred_b, gold_b, (), None, None)
-                    for v_idx in range(len(variants)):
-                        results[(orig_idx, v_idx)] = entry
+                for idx, row in zip(indices, rows):
+                    end = offset + len(row.positions)
+                    for v in range(len(variants)):
+                        results[idx, v] = (pred[offset:end], row.targets, (), None, None)
+                    offset = end
                 continue
 
-            # Case B: c3_loglinear
-            if self.ordered is not None:
-                x_enc, plan, next_layer = self.backbone.encode_prefix_batch(
-                    ids_gpu, segs_gpu, mode=self.mode, stop_after_layer=self.cfg.encoder_layers,
-                )
-                streams: list[list[int]] = []
-                stream_b: list[int] = []
-                for b, r in enumerate(rows):
-                    memory = r[0].memory
-                    if memory is not None and memory.records:
-                        stream = [
-                            token
-                            for record in sorted(memory.records, key=lambda rec: rec.physical_pos)
-                            for token in (REC_HDR_ID, *record.header_token_ids, REC_VAL_ID, *record.payload_token_ids)
-                        ]
-                        streams.append(stream)
-                        stream_b.append(b)
-                if streams:
-                    s_max = max(len(s) for s in streams)
-                    streams_gpu = torch.tensor(
-                        [s + [PAD_ID] * (s_max - len(s)) for s in streams],
-                        dtype=torch.long, device=device,
-                    )
-                    sources = self.backbone.encode_chunks(streams_gpu)
-                    size = self.cfg.chunk_size
-                    x_out = x_enc.clone()
-                    for s_i, b in enumerate(stream_b):
-                        s_len = len(streams[s_i])
-                        length = rows[b][4]
-                        start_b = rows[b][7]
-                        ends = torch.arange(0, s_len, size, device=device).add(size - 1).clamp_max(s_len - 1)
-                        a, shift_b = self.ordered.update(sources[s_i:s_i + 1, ends]).float().chunk(2, -1)
-                        a = a.sigmoid()
-                        states = _dyadic_states(a, shift_b, self.cfg.c3_num_levels)
-                        _, final = _compose_slots(states[:, -1:])
-                        delta = self.ordered.read(final.to(x_enc.dtype))
-                        seg_slice = segs_gpu[b:b + 1, start_b:length]
-                        delta = delta * (seg_slice == seg_slice[:, :1]).unsqueeze(-1)
-                        x_out[b:b + 1, start_b:length] = x_out[b:b + 1, start_b:length] + delta
-                else:
-                    x_out = x_enc
-                g_rows = [b for b, r in enumerate(rows) for _ in r[5]]
-                g_pos = [p for r in rows for p in r[5]]
-                logits = self.backbone.finish_suffix_batch(
-                    x_out, plan, next_layer,
-                    torch.tensor(g_rows, dtype=torch.long, device=device),
-                    torch.tensor(g_pos, dtype=torch.long, device=device),
-                )
-                flat = logits.argmax(-1).cpu().tolist()
-                offset = 0
-                for b, orig_idx in enumerate(chunk_indices):
-                    n_ans = len(rows[b][5])
-                    pred_b = flat[offset:offset + n_ans]
-                    offset += n_ans
-                    gold_b = rows[b][6]
-                    entry = (pred_b, gold_b, (), None, None)
-                    for v_idx in range(len(variants)):
-                        results[(orig_idx, v_idx)] = entry
-                continue
-
-            # Case C: memory-reader arms (c1_sparse, c1_diff, c2_fixed, direct_ptr, c4_rtr)
-            x_mid, plan, next_layer = self.backbone.encode_prefix_batch(
-                ids_gpu, segs_gpu, mode=self.mode, stop_after_layer=self.cfg.cross_attention_after_layer,
-            )
-            anchor_tensor = torch.tensor([r[9] for r in rows], dtype=torch.long, device=device)
-            q_anchors = x_mid[torch.arange(B, device=device), anchor_tensor]
-            two_pass = self.arm in ("c4_rtr", "c2_fixed")
-            first_all = self.reader._first_query(q_anchors)
-            valid_q_all = self.reader.valid(q_anchors)
-            q2_all = self.reader.q2(q_anchors) if two_pass else None
-
-            # Batch-encode all record headers in the chunk in one call.
-            flat_records: list[StructuredRecord] = []
-            rec_counts: list[int] = []
-            for r in rows:
-                recs = r[0].memory.records if r[0].memory is not None else ()
-                flat_records.extend(recs)
-                rec_counts.append(len(recs))
-            scale = sqrt(self.cfg.address_dim)
-            precomputed_list: list[tuple | None] = [None] * B
-            if flat_records:
-                all_enc = self.reader.encode_addresses(tuple(flat_records), self.backbone.embedding)
-                enc_offset = 0
-                for b, cnt in enumerate(rec_counts):
-                    if cnt:
-                        enc_b = all_enc[enc_offset:enc_offset + cnt]
-                        z_b = (enc_b @ valid_q_all[b]).float() / scale
-                        precomputed_list[b] = (
-                            first_all[b], valid_q_all[b],
-                            q2_all[b] if two_pass else None,
-                            enc_b, z_b,
-                        )
-                        enc_offset += cnt
-
-            cross = self.reader.cross_attention
-            diff_val = float(cross.diff_lambda.detach().item()) if cross.diff_lambda is not None else None
-            # Unique jobs after intra-sample deduplication.
-            unique_jobs: list[dict] = []
-            alias_map: list[tuple[int, int, int]] = []  # (orig_idx, v_idx, job_id)
-            for b, r in enumerate(rows):
-                sample_b = r[0]
-                orig_idx = chunk_indices[b]
-                memory = sample_b.memory
-                has_records = memory is not None and bool(memory.records)
-                seen_keys: dict[tuple[int, ...], int] = {}
-                for v_idx, (ablation, payload_budget) in enumerate(variants):
+            anchors, projections = self._batch_queries(x, rows)
+            jobs, aliases = [], []
+            for b, row in enumerate(rows):
+                memory = row.sample.memory
+                seen = {}
+                for v, (ablation, payload_budget) in enumerate(variants):
                     k = self.cfg.terminal_payload_budget if payload_budget is None else payload_budget
                     if not 1 <= k <= self.cfg.maximum_payload_budget:
-                        raise ValueError(
-                            f"payload_budget must be between 1 and {self.cfg.maximum_payload_budget}"
-                        )
+                        raise ValueError(f"payload_budget must be between 1 and {self.cfg.maximum_payload_budget}")
                     if ablation == "force_k16":
                         k = 16
-                    if not has_records:
-                        dedup_key: tuple | None = ("__no_records__",)
-                        if dedup_key in seen_keys:
-                            job_id = seen_keys[dedup_key]
-                        else:
-                            job_id = len(unique_jobs)
-                            seen_keys[dedup_key] = job_id
-                            unique_jobs.append({
-                                "b": b, "selected": (), "prior": None, "no_records": True,
-                            })
-                        alias_map.append((orig_idx, v_idx, job_id))
-                        continue
-                    info = self.reader._resolve(
-                        q_anchors[b], self.backbone.embedding, sample_b, ablation, k,
-                        precomputed=precomputed_list[b], eval_only=True,
-                    )
-                    sel = info["selected_terminal_indices"]
-                    prior = info["extras"].get("value_log_prior")
-                    if prior is None and sel in seen_keys:
-                        job_id = seen_keys[sel]
+                    selected, prior = (), None
+                    if memory and memory.records:
+                        info = self.reader._resolve(
+                            anchors[b], self.backbone.embedding, row.sample, ablation, k,
+                            precomputed=projections[b], eval_only=True,
+                        )
+                        selected = info["selected_terminal_indices"]
+                        prior = info["extras"].get("value_log_prior")
+                    if prior is None and selected in seen:
+                        job_id = seen[selected]
                     else:
-                        job_id = len(unique_jobs)
+                        job_id = len(jobs)
+                        jobs.append(_ReadJob(b, selected, prior))
                         if prior is None:
-                            seen_keys[sel] = job_id
-                        unique_jobs.append({
-                            "b": b, "selected": sel, "prior": prior, "no_records": False,
-                        })
-                    alias_map.append((orig_idx, v_idx, job_id))
+                            seen[selected] = job_id
+                    aliases.append((indices[b], v, job_id))
 
-            # Batch-encode all unique (b, rec_idx) payload spans in ONE encode_chunks call.
-            span_key_to_slot: dict[tuple[int, int], int] = {}
-            span_payloads: list[tuple[int, ...]] = []
-            span_roles: list[tuple[int, ...]] = []
-            for job in unique_jobs:
-                b = job["b"]
-                records = rows[b][0].memory.records if job["selected"] else ()
-                for rec_idx in job["selected"]:
-                    key = (b, rec_idx)
-                    if key not in span_key_to_slot:
-                        rec = records[rec_idx]
-                        p = rec.payload_token_ids[:self.cfg.max_payload_tokens_per_record]
-                        if p:
-                            span_key_to_slot[key] = len(span_payloads)
-                            span_payloads.append(p)
-                            span_roles.append(tuple(8 + c for c in rec.canonical_role.encode()))
-                        else:
-                            span_key_to_slot[key] = -1
-
-            span_vecs: list[Tensor] = []
-            if span_payloads:
-                max_w = max(len(p) for p in span_payloads)
-                packed_ids = torch.tensor(
-                    [p + (PAD_ID,) * (max_w - len(p)) for p in span_payloads],
-                    dtype=torch.long, device=device,
-                )
-                roles = _pool_ids(span_roles, self.backbone.embedding)
-                encoded_spans = self.backbone.encode_chunks(packed_ids) + roles[:, None, :]
-                span_vecs = [encoded_spans[s_i, :len(p)] for s_i, p in enumerate(span_payloads)]
-
-            # Prepare x_post and sensitivity for each unique job.
-            x_post_list: list[Tensor] = [x_mid[job["b"]] for job in unique_jobs]
-            sens_list: list[float | None] = [
-                (0.0 if cross.diff_lambda is not None else None) for _ in unique_jobs
-            ]
-            # Group non-empty jobs for batched cross-attention.
-            # Separate by (has_prior, q_len if diff_lambda is not None else -1) for exact equivalence.
-            attn_groups: dict[tuple[bool, int], list[int]] = {}
-            for job_id, job in enumerate(unique_jobs):
-                if not job["selected"]:
-                    continue
-                b = job["b"]
-                length = rows[b][4]
-                read_at_b = rows[b][8]
-                q_len = length - read_at_b
-                has_prior = job["prior"] is not None
-                g_key = (has_prior, q_len if cross.diff_lambda is not None else -1)
-                attn_groups.setdefault(g_key, []).append(job_id)
-
-            for (has_prior, _), group_ids in attn_groups.items():
-                M = len(group_ids)
-                job_q_lens: list[int] = []
-                job_v_chunks: list[Tensor] = []
-                job_dist_chunks: list[Tensor] = []
-                job_prior_chunks: list[Tensor] = []
-                for job_id in group_ids:
-                    job = unique_jobs[job_id]
-                    b = job["b"]
-                    memory = rows[b][0].memory
-                    records = memory.records
-                    targets = memory.valid_terminal_ids
-                    read_at_b = rows[b][8]
-                    length = rows[b][4]
-                    job_q_lens.append(length - read_at_b)
-                    v_parts: list[Tensor] = []
-                    d_parts: list[Tensor] = []
-                    p_parts: list[Tensor] = []
-                    prior = job["prior"]
-                    for j_pos, rec_idx in enumerate(job["selected"]):
-                        slot = span_key_to_slot[(b, rec_idx)]
-                        if slot < 0:
-                            continue
-                        sv = span_vecs[slot]
-                        v_parts.append(sv)
-                        if cross.diff_lambda is not None:
-                            rec = records[rec_idx]
-                            is_dist = rec.role == "distractor" or (bool(targets) and rec.record_id not in targets)
-                            d_parts.append(torch.full((sv.size(0),), is_dist, dtype=torch.bool, device=device))
-                        if has_prior:
-                            p_parts.append(prior[j_pos].expand(sv.size(0)))
-                    job_v_chunks.append(torch.cat(v_parts, dim=0) if v_parts else x_mid.new_empty((0, x_mid.size(-1))))
-                    if cross.diff_lambda is not None:
-                        job_dist_chunks.append(torch.cat(d_parts, dim=0) if d_parts else torch.empty(0, dtype=torch.bool, device=device))
-                    if has_prior:
-                        job_prior_chunks.append(torch.cat(p_parts, dim=0) if p_parts else torch.empty(0, dtype=torch.float32, device=device))
-
-                max_nq = max(job_q_lens)
-                max_nv = max(v.size(0) for v in job_v_chunks)
-                if max_nv == 0:
-                    continue
-                q_batch = x_mid.new_zeros((M, max_nq, x_mid.size(-1)))
-                v_batch = job_v_chunks[0].new_zeros((M, max_nv, x_mid.size(-1)))
-                elig_batch = torch.zeros((M, max_nv), dtype=torch.bool, device=device)
-                dist_batch = torch.zeros((M, max_nv), dtype=torch.bool, device=device) if cross.diff_lambda is not None else None
-                prior_batch = torch.zeros((M, max_nv), dtype=torch.float32, device=device) if has_prior else None
-                for m, job_id in enumerate(group_ids):
-                    b = unique_jobs[job_id]["b"]
-                    read_at_b = rows[b][8]
-                    length = rows[b][4]
-                    q_len = job_q_lens[m]
-                    v_len = job_v_chunks[m].size(0)
-                    q_batch[m, :q_len] = x_mid[b, read_at_b:length]
-                    v_batch[m, :v_len] = job_v_chunks[m]
-                    elig_batch[m, :v_len] = True
-                    if dist_batch is not None:
-                        dist_batch[m, :v_len] = job_dist_chunks[m]
-                    if prior_batch is not None:
-                        prior_batch[m, :v_len] = job_prior_chunks[m]
-
-                delta_batch, sens_batch = cross(
-                    q_batch, v_batch, elig_batch, dist_batch, prior_batch, reduce_sensitivity=False,
-                )
-                sens_vals = sens_batch.float().cpu().tolist() if sens_batch is not None else None
-                for m, job_id in enumerate(group_ids):
-                    b = unique_jobs[job_id]["b"]
-                    read_at_b = rows[b][8]
-                    length = rows[b][4]
-                    q_len = job_q_lens[m]
-                    delta_m = delta_batch[m, :q_len]
-                    doc_1d = rows[b][3]
-                    if doc_1d is not None:
-                        docs = doc_1d[read_at_b:length].to(device)
-                        delta_m = delta_m * (docs == docs[0]).unsqueeze(-1)
-                    x_post = x_mid[b].clone()
-                    x_post[read_at_b:length] = x_post[read_at_b:length] + delta_m
-                    x_post_list[job_id] = x_post
-                    if sens_vals is not None:
-                        sens_list[job_id] = sens_vals[m]
-
-            job_src_rows = [job["b"] for job in unique_jobs]
-            job_ans_pos = [rows[job["b"]][5] for job in unique_jobs]
-            job_preds = self._run_eval_suffix_slices(
-                plan, next_layer, x_post_list, job_src_rows, job_ans_pos,
-                batch_size=batch_size, device=device,
-            )
-            for orig_idx, v_idx, job_id in alias_map:
-                job = unique_jobs[job_id]
-                b = job["b"]
-                gold_b = rows[b][6]
-                sel = job["selected"]
-                if job["no_records"]:
-                    results[(orig_idx, v_idx)] = (job_preds[job_id], gold_b, (), None, None)
-                else:
-                    results[(orig_idx, v_idx)] = (
-                        job_preds[job_id], gold_b, sel, sens_list[job_id], diff_val,
-                    )
+            post, sensitivity = self._read_batch(x, rows, jobs)
+            predictions = []
+            for j in range(0, len(jobs), batch_size):
+                sub = jobs[j:j + batch_size]
+                sub_rows = [rows[job.row] for job in sub]
+                sub_plan = plan.select_rows(torch.tensor([job.row for job in sub], device=x.device))
+                logits = self._answer_logits(torch.stack(post[j:j + batch_size]), sub_plan, layer, sub_rows)
+                flat = logits.argmax(-1).cpu().tolist()
+                offset = 0
+                for row in sub_rows:
+                    end = offset + len(row.positions)
+                    predictions.append(flat[offset:end])
+                    offset = end
+            diff = self.reader.cross_attention.diff_lambda
+            lam = float(diff.item()) if diff is not None else None
+            for idx, v, j in aliases:
+                row = rows[jobs[j].row]
+                sens = sensitivity[j]
+                results[idx, v] = (predictions[j], row.targets, jobs[j].selected,
+                                   float(sens.item()) if sens is not None else None,
+                                   lam if sens is not None else None)
         return results
 
     forward = forward_sample

@@ -172,7 +172,10 @@ def make_f3_sample(
     answer = (code[targets[0]],) if targets else (ABSTAIN_ID,)
     memory = MemoryContext(
         records=tuple(records), graph=graph if tier == "typed" else None,
-        eligible_mask=tuple(tier == "learned" or r.is_valid_gt for r in records),
+        eligible_mask=(tuple(r.support_node in live for r in records) if tier == "typed"
+                       else (True,) * len(records)),
+        query_scope_id=str(query_scope) if tier == "typed" else None,
+        query_entity_id="C" if tier == "typed" else None,
         valid_binding_ids=targets, valid_terminal_ids=targets,
         valid_paths=tuple((name, name) for name in targets),
     )
