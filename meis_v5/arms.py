@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from math import sqrt
+from math import log, sqrt
 from typing import NamedTuple
 
 import torch
@@ -229,7 +229,13 @@ class _MemoryReader(nn.Module):
         d = cfg.address_dim
         self.hdr_pos = nn.Embedding(64, d)
         nn.init.normal_(self.hdr_pos.weight, std=0.02)
-        self.hdr_local = nn.Conv1d(d, d, 3, padding=1, bias=False)
+        if cfg.header_encoder_mode == "attn":
+            self.hdr_attn = nn.TransformerEncoderLayer(
+                d, nhead=4, dim_feedforward=2 * d, dropout=0.0, activation=F.silu,
+                batch_first=True, norm_first=True, bias=False,
+            )
+        else:
+            self.hdr_local = nn.Conv1d(d, d, 3, padding=1, bias=False)
         self.hdr_norm = nn.LayerNorm(d)
         self.relations = nn.ModuleList(
             nn.TransformerEncoderLayer(
@@ -242,6 +248,10 @@ class _MemoryReader(nn.Module):
         self.null_bias = nn.Parameter(torch.tensor(-4.0))
         self.null_value = nn.Parameter(torch.empty(1, cfg.d_model))
         nn.init.normal_(self.null_value, std=0.02)
+        if arm == "c4_rtr" and cfg.page_directory_mode == "norm_additive":
+            self.page_key = nn.Linear(cfg.d_model, d, bias=False)
+            self.q_bucket = nn.Linear(d, d, bias=False)
+            self.page_log_tau = nn.Parameter(torch.tensor(log(cfg.page_directory_tau_init), dtype=torch.float32))
 
     def encode_addresses(self, records: tuple[StructuredRecord, ...], embedding: nn.Embedding) -> Tensor:
         """Project only newly opened headers, retaining local premise/group order."""
@@ -253,8 +263,36 @@ class _MemoryReader(nn.Module):
         keep = (pos < lengths[:, None]).unsqueeze(-1)
         ids = torch.tensor([h + (PAD_ID,) * (width - len(h)) for h in headers], device=device)
         x = self.addr(embedding(ids)) + self.hdr_pos(pos.clamp_max(self.hdr_pos.num_embeddings - 1))
+        if self.cfg.header_encoder_mode == "attn":
+            h = self.hdr_attn(x, src_key_padding_mask=~keep.squeeze(-1))
+            return self.hdr_norm((h * keep).sum(1) / lengths[:, None])
         local = self.hdr_local((x * keep).transpose(1, 2)).transpose(1, 2)
         return self.hdr_norm(((x + F.silu(local)) * keep).sum(1) / lengths[:, None])
+
+    def _build_page_summaries(self, pages, records, embedding: nn.Embedding) -> Tensor:
+        """Sum unit public keys, scaling each page by its actual occupancy."""
+        device = embedding.weight.device
+        width = max(map(len, pages))
+        page_sizes = torch.tensor([len(page) for page in pages], device=device)
+        page_mask = torch.arange(width, device=device) < page_sizes[:, None]
+        token_ids = torch.tensor([
+            [records[i].header_token_ids[-1] for i in page] + [PAD_ID] * (width - len(page))
+            for page in pages
+        ], device=device)
+        key = F.normalize(self.page_key(embedding(token_ids)).float(), dim=-1)
+        return (key * page_mask.unsqueeze(-1)).sum(1) / page_sizes.float().clamp_min(1.0).sqrt()[:, None]
+
+    def _page_tau(self) -> Tensor:
+        return self.page_log_tau.float().exp().clamp(
+            self.cfg.page_directory_tau_min, self.cfg.page_directory_tau_max,
+        )
+
+    def _score_pages(self, summaries: Tensor, query_vec: Tensor) -> Tensor:
+        if self.cfg.page_directory_mode == "legacy":
+            return (query_vec @ summaries.T).float() / sqrt(self.cfg.address_dim)
+        u = F.normalize(self.q_bucket(query_vec).float(), dim=-1)
+        with torch.autocast(summaries.device.type, enabled=False):
+            return self._page_tau() * (summaries @ u)
 
     def encode_values(
         self, records: list[StructuredRecord], backbone: SharedBackbone, replay: bool,
@@ -417,40 +455,60 @@ class _MemoryReader(nn.Module):
         conditional = first
         if two_pass:
             bindings = tuple(i for i in initial if i in bindings)
-            log_b, ranked_b, _ = distribution(bindings, first, state, 1)
+            genuine_bindings = (tuple(i for i in bindings if records[i].role == "binding")
+                                if self.cfg.gate_genuine_bindings else bindings)
+            extras["genuine_binding_active"] = bool(genuine_bindings)
+            log_b, ranked_b, _ = distribution(genuine_bindings, first, state, 1)
             binding_idx = next(iter(ranked_b), None)
             if oracle:
                 binding_idx = next((i for i in ranked_b if records[i].record_id in oracle_b), None)
             out["selected_binding_idx"] = binding_idx
             base = self.q2(q) if pre_q2 is None else pre_q2
             conditional = base
-            vectors = self._binding_vectors(records, bindings, state[0], allowed)
+            vectors = self._binding_vectors(records, genuine_bindings, state[0], allowed)
             if binding_idx is not None and ablation != "no_binding":
                 conditional = base + self.binding(vectors[binding_idx])
-            elif not adaptive and initial and not bindings and ablation != "no_binding":
+            elif (not adaptive and initial and not bindings and not self.cfg.gate_genuine_bindings
+                  and ablation != "no_binding"):
                 weights = fine_log_probs(initial, first, state).exp()
                 headers = torch.stack([state[0][i] for i in initial])
                 conditional = base + self.binding(weights.to(headers.dtype) @ headers)
 
-        bucket_keys = None
+        page_summaries = None
         all_terminals = terminals
         if adaptive:
             if ablation == "lww" or oracle:
                 terminals = directory(terminals, t_limit)
             elif len(terminals) > t_limit:
-                # A directory centroid uses only public address tokens. Fine keys
+                # The directory uses only public address tokens. Fine keys
                 # and validity scores are unavailable until a page is opened.
                 live = sorted((i for i in terminals if terminal_allowed[i]),
                               key=lambda i: records[i].header_token_ids[-1])
                 pages = [tuple(live[j:j + t_limit]) for j in range(0, len(live), t_limit)]
                 terminals = pages[0] if pages else ()
                 if len(pages) > 1:
-                    summaries = [tuple(records[i].header_token_ids[-1] for i in page) for page in pages]
-                    bucket_keys = self.q1(_pool_ids(summaries, embedding))
-                    bucket_logits = (conditional @ bucket_keys.T).float() / scale
+                    if self.cfg.page_directory_mode == "norm_additive":
+                        page_summaries = self._build_page_summaries(pages, records, embedding)
+                    else:
+                        summaries = [tuple(records[i].header_token_ids[-1] for i in page) for page in pages]
+                        page_summaries = self.q1(_pool_ids(summaries, embedding))
+                    bucket_logits = self._score_pages(page_summaries, conditional)
                     chosen = int(bucket_logits.argmax())
-                    terminals = pages[chosen]
                     extras.update(bucket_index=chosen, bucket_probs=bucket_logits.softmax(-1))
+                    if self.cfg.page_directory_mode == "norm_additive":
+                        top2 = bucket_logits.detach().topk(2).values
+                        margin = (top2[0] - top2[1]).item()
+                        extras.update(bucket_logits=bucket_logits.detach(), bucket_margin=margin,
+                                      bucket_tie=margin <= 1e-6, bucket_tau=self._page_tau().item())
+                    if ablation == "force_gold_page_only":
+                        # Keep the natural directory diagnostics and change only the page opened.
+                        targets = set(memory.valid_terminal_ids)
+                        for j, page in enumerate(pages):
+                            if any(records[i].record_id in targets for i in page):
+                                chosen = j
+                                extras.update(forced_gold_page=True, forced_bucket_index=j)
+                                break
+                    terminals = pages[chosen]
         else:
             terminals = tuple(i for i in initial if i in terminals)
 
@@ -464,7 +522,7 @@ class _MemoryReader(nn.Module):
         log_t, ranked, null_first = distribution(
             terminals, conditional, state, 2 if two_pass else 1, terminal=True,
         )
-        if two_pass and bindings and binding_idx is None:
+        if two_pass and genuine_bindings and binding_idx is None:
             ranked = ()
         if competing:
             k = 16
@@ -490,21 +548,21 @@ class _MemoryReader(nn.Module):
         stages = extras["route_stage_losses"] = {}
         address = conditional
         if two_pass:
-            gold_b = [j for j, i in enumerate(bindings) if allowed[i] and records[i].role == "binding"
+            gold_b = [j for j, i in enumerate(genuine_bindings) if allowed[i] and records[i].role == "binding"
                       and records[i].record_id in memory.valid_binding_ids]
             if gold_b:
                 stages["bind"] = -torch.logsumexp(log_b[gold_b], 0)
                 if ablation != "no_binding":
-                    address = base + self.binding(vectors[bindings[gold_b[0]]])
+                    address = base + self.binding(vectors[genuine_bindings[gold_b[0]]])
 
         targets = set(memory.valid_terminal_ids)
         fine_page = terminals
         fine_state = state
-        if bucket_keys is not None and targets:
+        if page_summaries is not None and targets:
             gold_pages = [j for j, page in enumerate(pages)
                           if any(records[i].record_id in targets for i in page)]
             if gold_pages:
-                logits = (address @ bucket_keys.T).float() / scale
+                logits = self._score_pages(page_summaries, address)
                 stages["bucket"] = -torch.logsumexp(logits.log_softmax(-1)[gold_pages], 0)
                 if supervise_fine_on_gold_bucket and chosen not in gold_pages:
                     fine_page = pages[gold_pages[0]]
@@ -530,10 +588,10 @@ class _MemoryReader(nn.Module):
         if not supervise_fine_on_gold_bucket and adaptive and "bind" in stages:
             if "bucket" in stages and "terminal" not in stages:
                 extras["path_nll"] = stages["bind"] + stages["bucket"]
-            elif len(memory.valid_paths) > 1 and bucket_keys is None:
+            elif len(memory.valid_paths) > 1 and page_summaries is None:
                 paths = []
                 for j in gold_b:
-                    i = bindings[j]
+                    i = genuine_bindings[j]
                     ts = [t for t in gold_t if (records[i].record_id, records[terminals[t]].record_id)
                           in memory.valid_paths]
                     if not ts:

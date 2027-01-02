@@ -82,14 +82,37 @@ class ModelConfig:
     # Runtime memory knob (enabled only if hot canary approaches 10.8 GiB)
     grad_checkpoint_upper: bool = False
 
+    # Week-1b-v2 structured reader. Older checkpoints use the original modules.
+    page_directory_mode: str = "legacy"
+    header_encoder_mode: str = "conv"
+    gate_genuine_bindings: bool = False
+    page_directory_tau_init: float = 16.0
+    page_directory_tau_min: float = 1.0
+    page_directory_tau_max: float = 64.0
+
     def __post_init__(self) -> None:
         if self.encoder_layers + self.upper_layers != self.n_layers:
             raise ValueError("encoder_layers + upper_layers must equal n_layers")
         if self.n_heads * self.head_dim != self.d_model:
             raise ValueError("n_heads * head_dim must equal d_model")
+        if self.page_directory_mode not in ("legacy", "norm_additive"):
+            raise ValueError("page_directory_mode must be legacy or norm_additive")
+        if self.header_encoder_mode not in ("conv", "attn"):
+            raise ValueError("header_encoder_mode must be conv or attn")
+        if not 0 < self.page_directory_tau_min <= self.page_directory_tau_init <= self.page_directory_tau_max:
+            raise ValueError("page directory requires 0 < tau_min <= tau_init <= tau_max")
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # Both original trainers compare the entire saved dict on resume.
+        config = asdict(self)
+        reader_fields = (
+            "page_directory_mode", "header_encoder_mode", "gate_genuine_bindings",
+            "page_directory_tau_init", "page_directory_tau_min", "page_directory_tau_max",
+        )
+        if all(config[k] == getattr(ModelConfig, k) for k in reader_fields):
+            for k in reader_fields:
+                del config[k]
+        return config
 
     @classmethod
     def tiny(cls) -> "ModelConfig":
