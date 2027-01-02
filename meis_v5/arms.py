@@ -255,6 +255,7 @@ class _PageSummaries(NamedTuple):
 
 
 _BALANCED_SIGNS: dict[tuple[int, str], Tensor] = {}
+_BALANCED_BINARY_PARTITIONS: dict[tuple[int, str], Tensor] = {}
 _BALANCED_PROTO_INDEX: dict[tuple[int, int, str], Tensor] = {}
 
 
@@ -271,6 +272,15 @@ def _balanced_sign_matrix(page_size: int, device: torch.device) -> Tensor:
             signs = torch.full((len(positive), 2 * page_size), -1.0, dtype=torch.float32, device=device)
             _BALANCED_SIGNS[key] = signs.scatter_(1, positive, 1.0)
     return _BALANCED_SIGNS[key]
+
+
+def _balanced_binary_matrix(page_size: int, device: torch.device) -> Tensor:
+    """Return the positive-page membership mask for each balanced split."""
+    key = (page_size, str(device))
+    if key not in _BALANCED_BINARY_PARTITIONS:
+        with torch.inference_mode(False):
+            _BALANCED_BINARY_PARTITIONS[key] = 0.5 * (_balanced_sign_matrix(page_size, device) + 1.0)
+    return _BALANCED_BINARY_PARTITIONS[key]
 
 
 def _balanced_partition_indices(page_size: int, num_prototypes: int, device: torch.device) -> Tensor:
@@ -399,8 +409,9 @@ class _MemoryReader(nn.Module):
         self.null_value = nn.Parameter(torch.empty(1, cfg.d_model))
         nn.init.normal_(self.null_value, std=0.02)
         if arm == "c4_rtr" and cfg.page_directory_mode == "norm_additive":
-            self.page_key = nn.Linear(cfg.d_model, d, bias=False)
-            self.q_bucket = nn.Linear(d, d, bias=False)
+            dir_dim = cfg.address_dim if cfg.page_directory_dim is None else cfg.page_directory_dim
+            self.page_key = nn.Linear(cfg.d_model, dir_dim, bias=False)
+            self.q_bucket = nn.Linear(d, dir_dim, bias=False)
             self.page_log_tau = nn.Parameter(torch.tensor(log(cfg.page_directory_tau_init), dtype=torch.float32))
         if cfg.role_specific_matching:
             self.field_scope = nn.Linear(cfg.d_model, d, bias=False)
@@ -508,7 +519,7 @@ class _MemoryReader(nn.Module):
                 key = F.normalize(self.page_key(embedding(token_ids)).float(), dim=-1)
                 return (key * page_mask.unsqueeze(-1)).sum(1) / page_sizes.float().clamp_min(1.0).sqrt()[:, None]
 
-            vectors = torch.zeros(len(pages), k, self.cfg.address_dim, device=device, dtype=torch.float32)
+            vectors = torch.zeros(len(pages), k, self.page_key.out_features, device=device, dtype=torch.float32)
             valid_mask = torch.zeros(len(pages), k, device=device, dtype=torch.bool)
             # Batch groups of equal occupancy so full pages need just one projection.
             by_size = {}
@@ -577,8 +588,19 @@ class _MemoryReader(nn.Module):
             key_ids = torch.tensor([records[i].header_token_ids[-1] for i in live_canon], device=device)
             E = F.normalize(self.page_key(embedding(key_ids)).float(), dim=-1)
             u = F.normalize(self.q_bucket(address.float()).float(), dim=-1)
-            S = _balanced_sign_matrix(t_limit, device)
             z = E @ u
+            if k > 1 and k == t_limit:
+                # Singleton groups share one set of weights across all balanced splits.
+                P = _balanced_binary_matrix(t_limit, device)
+                x = self._page_tau() * z
+                shift = 0.5 * (x.max() + x.min())
+                w = torch.exp(x - shift)
+                left = P @ w
+                right = (1.0 - P) @ w
+                sign = 2.0 * P[:, t_canon] - 1.0
+                margins = sign * (left.log() - right.log())
+                return margins, z, t_canon
+            S = _balanced_sign_matrix(t_limit, device)
             if k > 1:
                 I = _balanced_partition_indices(t_limit, k, device)
                 g = t_limit // k
@@ -790,7 +812,21 @@ class _MemoryReader(nn.Module):
                 else:
                     pages = self._partition_live_terminals(*args, page_layout=layout)
                 terminals = pages[0] if pages else ()
-                if len(pages) > 1:
+                if len(pages) > 1 and ablation == "flat_top8":
+                    if (self.cfg.page_directory_mode != "norm_additive"
+                            or self.cfg.page_directory_num_prototypes != t_limit
+                            or len(live_phys) != 2 * t_limit):
+                        raise ValueError("flat_top8 requires two full norm_additive pages with K = page size")
+                    with torch.autocast(embedding.weight.device.type, enabled=False):
+                        key_ids = torch.tensor([records[i].header_token_ids[-1] for i in live_phys],
+                                               device=embedding.weight.device)
+                        E = F.normalize(self.page_key(embedding(key_ids)).float(), dim=-1)
+                        u = F.normalize(self.q_bucket(conditional.float()).float(), dim=-1)
+                        z = E @ u
+                        top_idx = z.topk(t_limit).indices.tolist()
+                    terminals = tuple(live_phys[j] for j in top_idx)
+                    extras.update(flat_top8_active=True, flat_top8_indices=terminals)
+                elif len(pages) > 1:
                     if self.cfg.page_directory_num_prototypes > 1:
                         page_summaries = self._build_page_summaries(
                             pages, records, embedding, family_id=sample.family_id,

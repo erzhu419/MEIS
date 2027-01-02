@@ -95,6 +95,7 @@ class ModelConfig:
     page_directory_num_prototypes: int = 1
     page_directory_singleton_ce_weight: float = 0.0
     page_directory_singleton_ce_scale: float = 16.0
+    page_directory_dim: int | None = None
 
     def __post_init__(self) -> None:
         if self.encoder_layers + self.upper_layers != self.n_layers:
@@ -103,6 +104,11 @@ class ModelConfig:
             raise ValueError("n_heads * head_dim must equal d_model")
         if self.page_directory_mode not in ("legacy", "norm_additive"):
             raise ValueError("page_directory_mode must be legacy or norm_additive")
+        if self.page_directory_dim is not None:
+            if self.page_directory_dim < 1:
+                raise ValueError("page_directory_dim must be positive")
+            if self.page_directory_mode != "norm_additive":
+                raise ValueError("page_directory_dim requires a norm_additive directory")
         if self.page_directory_num_prototypes < 1:
             raise ValueError("page_directory_num_prototypes must be positive")
         if self.page_directory_num_prototypes > 1:
@@ -137,7 +143,8 @@ class ModelConfig:
         v3_fields = ("page_directory_train_layout", "page_directory_supervision", "role_specific_matching")
         v4_fields = ("page_directory_num_prototypes",)
         v5_fields = ("page_directory_singleton_ce_weight", "page_directory_singleton_ce_scale")
-        for fields in (v2_fields, v3_fields, v4_fields, v5_fields):
+        v6_fields = ("page_directory_dim",)
+        for fields in (v2_fields, v3_fields, v4_fields, v5_fields, v6_fields):
             if all(config[k] == getattr(ModelConfig, k) for k in fields):
                 for k in fields:
                     del config[k]
