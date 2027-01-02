@@ -41,7 +41,7 @@ def _tiny_cpu():
 
 
 def test_legacy_checkpoint_configs_and_modules():
-    v3 = {"page_directory_train_layout", "page_directory_supervision", "role_specific_matching"}
+    v3 = {"page_directory_train_layout", "page_directory_supervision", "role_specific_matching", "page_directory_num_prototypes"}
     v2 = {"page_directory_mode", "header_encoder_mode", "gate_genuine_bindings",
           "page_directory_tau_init", "page_directory_tau_min", "page_directory_tau_max"}
     for cfg, omitted in ((ModelConfig.tiny(), v2 | v3), (build_v2_cfg(tiny=True), v3)):

@@ -200,13 +200,13 @@ def _answers(model, sample, *, decode=False, **options) -> tuple[list[int], list
 def _eval_variants_batch(
     model,
     samples: list[BatchSample],
-    variants: list[tuple[str | None, int | None]],
+    variants: list[tuple[str | None, int | None] | tuple[str | None, int | None, str | None]],
     device: torch.device,
     *,
     decode: bool = False,
     force_sequential: bool = False,
 ) -> dict[tuple[int, int], tuple[list[int], list[int], tuple[int, ...], float | None, float | None]]:
-    """Evaluate samples x (ablation, payload_budget) variants in batch or sequentially."""
+    """Evaluate ablation, payload budget and optional page layout for each sample."""
     if not samples or not variants:
         return {}
     if not force_sequential and hasattr(model, "forward_eval_batch"):
@@ -259,12 +259,16 @@ def _eval_variants_batch(
     out = {}
     for idx, sample in enumerate(samples):
         dev_sample = to_device(sample, device)
-        for v_idx, (ablation, payload_budget) in enumerate(variants):
+        for v_idx, variant in enumerate(variants):
+            ablation, payload_budget = variant[:2]
+            page_layout = variant[2] if len(variant) == 3 else None
             opts = {}
             if ablation is not None:
                 opts["ablation"] = ablation
             if payload_budget is not None:
                 opts["payload_budget"] = payload_budget
+            if page_layout is not None:
+                opts["page_layout"] = page_layout
             pred, gold, fwd = _answers(model, dev_sample, decode=decode, **opts)
             sens = (
                 fwd.distractor_sensitivity.float().mean().item()

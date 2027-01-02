@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 from dataclasses import replace
 from itertools import combinations
@@ -216,7 +217,45 @@ def _pool_ids(rows: list[tuple[int, ...]], embedding: nn.Embedding) -> Tensor:
     return F.embedding_bag(ids, embedding.weight, lengths.cumsum(0) - lengths, mode="mean")
 
 
+def _page_sort_key(family_id: str, record: StructuredRecord) -> tuple[bytes, str]:
+    digest = hashlib.blake2b(
+        f"meis_v5_page:{family_id}:{record.record_id}".encode("utf-8"), digest_size=8,
+    ).digest()
+    return (digest, record.record_id)
+
+
+def _proto_sort_key(family_id: str, record: StructuredRecord) -> tuple[bytes, str]:
+    digest = hashlib.blake2b(
+        f"meis_v5_proto:{family_id}:{record.record_id}".encode("utf-8"), digest_size=8,
+    ).digest()
+    return (digest, record.record_id)
+
+
+def _normalize_layout_and_ablation(
+    ablation: str | None, page_layout: str | None,
+) -> tuple[str | None, str | None]:
+    if page_layout not in (None, "sorted", "random_balanced", "rank_stratified"):
+        raise ValueError(f"Unknown page_layout: {page_layout!r}")
+    aliases = {
+        "random_balanced_pages": (None, "random_balanced"),
+        "rank_stratified_pages": (None, "rank_stratified"),
+        "force_gold_page_only_random": ("force_gold_page_only", "random_balanced"),
+    }
+    if ablation not in aliases:
+        return ablation, page_layout
+    action, layout = aliases[ablation]
+    if page_layout is not None and page_layout != layout:
+        raise ValueError(f"Conflicting ablation {ablation!r} and page_layout {page_layout!r}")
+    return action, layout
+
+
+class _PageSummaries(NamedTuple):
+    vectors: Tensor
+    valid_mask: Tensor
+
+
 _BALANCED_SIGNS: dict[tuple[int, str], Tensor] = {}
+_BALANCED_PROTO_INDEX: dict[tuple[int, int, str], Tensor] = {}
 
 
 def _balanced_sign_matrix(page_size: int, device: torch.device) -> Tensor:
@@ -232,6 +271,26 @@ def _balanced_sign_matrix(page_size: int, device: torch.device) -> Tensor:
             signs = torch.full((len(positive), 2 * page_size), -1.0, dtype=torch.float32, device=device)
             _BALANCED_SIGNS[key] = signs.scatter_(1, positive, 1.0)
     return _BALANCED_SIGNS[key]
+
+
+def _balanced_partition_indices(page_size: int, num_prototypes: int, device: torch.device) -> Tensor:
+    """Split the two ascending pages in each balanced sign row into equal groups."""
+    if num_prototypes < 1 or page_size % num_prototypes:
+        raise ValueError("num_prototypes must be positive and divide page_size")
+    key = (page_size, num_prototypes, str(device))
+    if key not in _BALANCED_PROTO_INDEX:
+        with torch.inference_mode(False):
+            rows = []
+            for rest in combinations(range(1, 2 * page_size), page_size - 1):
+                pos = (0, *rest)
+                pos_set = set(pos)
+                neg = tuple(j for j in range(2 * page_size) if j not in pos_set)
+                rows.append((pos, neg))
+            g = page_size // num_prototypes
+            _BALANCED_PROTO_INDEX[key] = torch.tensor(rows, dtype=torch.long, device=device).reshape(
+                len(rows), 2, num_prototypes, g,
+            )
+    return _BALANCED_PROTO_INDEX[key]
 
 
 def _has_scope_entity(header: tuple[int, ...]) -> bool:
@@ -403,15 +462,19 @@ class _MemoryReader(nn.Module):
 
     def _partition_live_terminals(
         self, live_phys, t_limit, sample, ablation, training, eval_only, records,
+        page_layout: str | None = None,
     ) -> list[tuple[int, ...]]:
         """Assign public keys to physical pages before any route supervision."""
+        ablation, layout = _normalize_layout_and_ablation(ablation, page_layout)
         live = list(live_phys)
-        if training and not eval_only and self.cfg.page_directory_train_layout == "random_balanced":
+        if (training and not eval_only and self.cfg.page_directory_train_layout == "random_balanced"
+                and layout is None):
             live = [live[i] for i in torch.randperm(len(live)).tolist()]
-        elif ablation in ("random_balanced_pages", "force_gold_page_only_random"):
-            random.Random(f"rand_bal:{sample.family_id}").shuffle(live)
-        elif ablation == "rank_stratified_pages":
-            live.sort(key=lambda i: records[i].header_token_ids[-1])
+        elif layout == "random_balanced":
+            live.sort(key=lambda i: _page_sort_key(sample.family_id, records[i]))
+        else:
+            live.sort(key=lambda i: (records[i].header_token_ids[-1], records[i].record_id))
+        if layout == "rank_stratified":
             if len(live) == 2 * t_limit and t_limit % 2 == 0:
                 low, high = live[:t_limit], live[t_limit:]
                 rng = random.Random(f"rank_strat:{sample.family_id}")
@@ -425,44 +488,95 @@ class _MemoryReader(nn.Module):
                 pair = live[j:j + 2 * t_limit]
                 pages.extend(tuple(pair[k::2]) for k in range(min(2, len(pair))))
             return pages
-        else:
-            live.sort(key=lambda i: records[i].header_token_ids[-1])
         return [tuple(live[j:j + t_limit]) for j in range(0, len(live), t_limit)]
 
-    def _build_page_summaries(self, pages, records, embedding: nn.Embedding) -> Tensor:
-        """Sum unit public keys, scaling each page by its actual occupancy."""
+    def _build_page_summaries(
+        self, pages, records, embedding: nn.Embedding, *, family_id: str = "",
+    ) -> Tensor | _PageSummaries:
+        """Sum unit public keys, scaling each group by its actual occupancy."""
         device = embedding.weight.device
-        width = max(map(len, pages))
-        page_sizes = torch.tensor([len(page) for page in pages], device=device)
-        page_mask = torch.arange(width, device=device) < page_sizes[:, None]
-        token_ids = torch.tensor([
-            [records[i].header_token_ids[-1] for i in page] + [PAD_ID] * (width - len(page))
-            for page in pages
-        ], device=device)
-        key = F.normalize(self.page_key(embedding(token_ids)).float(), dim=-1)
-        return (key * page_mask.unsqueeze(-1)).sum(1) / page_sizes.float().clamp_min(1.0).sqrt()[:, None]
+        k = self.cfg.page_directory_num_prototypes
+        with torch.autocast(device.type, enabled=False):
+            if k == 1:
+                width = max(map(len, pages))
+                page_sizes = torch.tensor([len(page) for page in pages], device=device)
+                page_mask = torch.arange(width, device=device) < page_sizes[:, None]
+                token_ids = torch.tensor([
+                    [records[i].header_token_ids[-1] for i in page] + [PAD_ID] * (width - len(page))
+                    for page in pages
+                ], device=device)
+                key = F.normalize(self.page_key(embedding(token_ids)).float(), dim=-1)
+                return (key * page_mask.unsqueeze(-1)).sum(1) / page_sizes.float().clamp_min(1.0).sqrt()[:, None]
+
+            vectors = torch.zeros(len(pages), k, self.cfg.address_dim, device=device, dtype=torch.float32)
+            valid_mask = torch.zeros(len(pages), k, device=device, dtype=torch.bool)
+            # Batch groups of equal occupancy so full pages need just one projection.
+            by_size = {}
+            for p, page in enumerate(pages):
+                ordered = sorted(page, key=lambda i: _proto_sort_key(family_id, records[i]))
+                q, r = divmod(len(ordered), k)
+                start = 0
+                for j in range(k):
+                    size = q + (j < r)
+                    if not size:
+                        break
+                    ids = [records[i].header_token_ids[-1] for i in ordered[start:start + size]]
+                    by_size.setdefault(size, []).append((p, j, ids))
+                    start += size
+            for size, groups in by_size.items():
+                rows, slots, ids = zip(*groups)
+                keys = F.normalize(self.page_key(embedding(torch.tensor(ids, device=device))).float(), dim=-1)
+                vectors[rows, slots] = keys.sum(dim=1) / sqrt(size)
+                valid_mask[rows, slots] = True
+            return _PageSummaries(vectors, valid_mask)
 
     def _page_tau(self) -> Tensor:
         return self.page_log_tau.float().exp().clamp(
             self.cfg.page_directory_tau_min, self.cfg.page_directory_tau_max,
         )
 
-    def _score_pages(self, summaries: Tensor, query_vec: Tensor) -> Tensor:
-        if self.cfg.page_directory_mode == "legacy":
-            return (query_vec @ summaries.T).float() / sqrt(self.cfg.address_dim)
-        u = F.normalize(self.q_bucket(query_vec).float(), dim=-1)
+    def _score_pages(self, summaries: Tensor | _PageSummaries, query_vec: Tensor) -> Tensor:
+        if isinstance(summaries, _PageSummaries):
+            vectors, valid = summaries
+            with torch.autocast(vectors.device.type, enabled=False):
+                u = F.normalize(self.q_bucket(query_vec.float()).float(), dim=-1)
+                scores = (self._page_tau() * (vectors @ u)).masked_fill(~valid, -torch.inf)
+                counts = valid.sum(dim=-1)
+                # Avoid undefined gradients through logsumexp of an empty page.
+                safe_scores = scores.masked_fill(counts[:, None] == 0, 0.0)
+                logits = torch.logsumexp(safe_scores, dim=-1) - counts.float().clamp_min(1.0).log()
+                return logits.masked_fill(counts == 0, -torch.inf)
         with torch.autocast(summaries.device.type, enabled=False):
+            if self.cfg.page_directory_mode == "legacy":
+                return (query_vec.float() @ summaries.T).float() / sqrt(self.cfg.address_dim)
+            u = F.normalize(self.q_bucket(query_vec.float()).float(), dim=-1)
             return self._page_tau() * (summaries @ u)
 
-    def _exhaustive_margins(self, live_phys, t_pos, records, embedding, address, t_limit) -> Tensor:
+    def _exhaustive_margins(
+        self, live_phys, t_pos, records, embedding, address, t_limit, *, family_id: str = "",
+    ) -> Tensor:
         """Gold-page logit minus the other page's logit for every balanced split."""
         device = embedding.weight.device
+        k = self.cfg.page_directory_num_prototypes
+        if k > 1:
+            if t_limit % k or len(live_phys) != 2 * t_limit:
+                raise ValueError("Exhaustive prototypes require two full pages divisible by K")
+            live_canon = sorted(live_phys, key=lambda i: _proto_sort_key(family_id, records[i]))
+            t_canon = live_canon.index(live_phys[t_pos])
+        else:
+            live_canon = live_phys
         with torch.autocast(device.type, enabled=False):
-            key_ids = torch.tensor([records[i].header_token_ids[-1] for i in live_phys], device=device)
+            key_ids = torch.tensor([records[i].header_token_ids[-1] for i in live_canon], device=device)
             E = F.normalize(self.page_key(embedding(key_ids)).float(), dim=-1)
             u = F.normalize(self.q_bucket(address.float()).float(), dim=-1)
             S = _balanced_sign_matrix(t_limit, device)
             z = E @ u
+            if k > 1:
+                I = _balanced_partition_indices(t_limit, k, device)
+                g = t_limit // k
+                pair_scores = (self._page_tau() / sqrt(g)) * z[I].sum(dim=-1)
+                page_logits = torch.logsumexp(pair_scores, dim=-1) - log(k)
+                return S[:, t_canon] * (page_logits[:, 0] - page_logits[:, 1])
             delta = (self._page_tau() / sqrt(t_limit)) * (S @ z)
             return delta * S[:, t_pos]
 
@@ -508,9 +622,10 @@ class _MemoryReader(nn.Module):
     def _resolve(
         self, q: Tensor, embedding: nn.Embedding, sample: BatchSample, ablation: str | None, k: int,
         *, precomputed: tuple | None = None, eval_only: bool = False,
-        supervise_fine_on_gold_bucket: bool = False,
+        supervise_fine_on_gold_bucket: bool = False, page_layout: str | None = None,
     ) -> dict:
         """Commit the natural route before computing any of its training objectives."""
+        ablation, layout = _normalize_layout_and_ablation(ablation, page_layout)
         memory = sample.memory
         records = memory.records
         # Learned revision has no host authorization policy. Typed revision
@@ -660,16 +775,23 @@ class _MemoryReader(nn.Module):
                 # The directory uses only public address tokens. Fine keys
                 # and validity scores are unavailable until a page is opened.
                 live_phys = [i for i in terminals if terminal_allowed[i]]
-                pages = self._partition_live_terminals(
-                    live_phys, t_limit, sample, ablation, self.training, eval_only, records,
-                )
+                args = (live_phys, t_limit, sample, ablation, self.training, eval_only, records)
+                if layout is None:
+                    pages = self._partition_live_terminals(*args)
+                else:
+                    pages = self._partition_live_terminals(*args, page_layout=layout)
                 terminals = pages[0] if pages else ()
                 if len(pages) > 1:
-                    if self.cfg.page_directory_mode == "norm_additive":
+                    if self.cfg.page_directory_num_prototypes > 1:
+                        page_summaries = self._build_page_summaries(
+                            pages, records, embedding, family_id=sample.family_id,
+                        )
+                    elif self.cfg.page_directory_mode == "norm_additive":
                         page_summaries = self._build_page_summaries(pages, records, embedding)
                     else:
                         summaries = [tuple(records[i].header_token_ids[-1] for i in page) for page in pages]
-                        page_summaries = self.q1(_pool_ids(summaries, embedding))
+                        with torch.autocast(embedding.weight.device.type, enabled=False):
+                            page_summaries = self.q1(_pool_ids(summaries, embedding))
                     bucket_logits = self._score_pages(page_summaries, conditional)
                     chosen = int(bucket_logits.argmax())
                     extras.update(bucket_index=chosen, bucket_probs=bucket_logits.softmax(-1))
@@ -678,7 +800,7 @@ class _MemoryReader(nn.Module):
                         margin = (top2[0] - top2[1]).item()
                         extras.update(bucket_logits=bucket_logits.detach(), bucket_margin=margin,
                                       bucket_tie=margin <= 1e-6, bucket_tau=self._page_tau().item())
-                    if ablation in ("force_gold_page_only", "force_gold_page_only_random"):
+                    if ablation == "force_gold_page_only":
                         # Keep the natural directory diagnostics and change only the page opened.
                         targets = set(memory.valid_terminal_ids)
                         for j, page in enumerate(pages):
@@ -746,6 +868,7 @@ class _MemoryReader(nn.Module):
                 if len(live_phys) == 2 * t_limit and len(gold_positions) == 1:
                     margins = self._exhaustive_margins(
                         live_phys, gold_positions[0], records, embedding, address, t_limit,
+                        family_id=sample.family_id,
                     )
                     with torch.autocast(embedding.weight.device.type, enabled=False):
                         stages["bucket"] = F.softplus(-margins).mean()
@@ -753,6 +876,7 @@ class _MemoryReader(nn.Module):
                             margins.detach() if address is conditional else
                             self._exhaustive_margins(
                                 live_phys, gold_positions[0], records, embedding, conditional.detach(), t_limit,
+                                family_id=sample.family_id,
                             ).detach()
                         )
                         extras["exhaustive_dir_acc"] = (nat_margins > 0).float().mean().item()
@@ -815,6 +939,7 @@ class _MemoryReader(nn.Module):
     def structured(
         self, x: Tensor, backbone: SharedBackbone, sample: BatchSample,
         ablation: str | None, k: int, replay: bool, teacher_route: bool,
+        page_layout: str | None = None,
     ) -> tuple[Tensor, dict]:
         memory = sample.memory
         start = memory.query_start_idx
@@ -827,7 +952,7 @@ class _MemoryReader(nn.Module):
         else:
             anchor = read_at = x.size(1) - 1
         out = self._resolve(x[0, anchor], backbone.embedding, sample, ablation, k,
-                            supervise_fine_on_gold_bucket=teacher_route)
+                            supervise_fine_on_gold_bucket=teacher_route, page_layout=page_layout)
         out.pop("selected_null")  # ForwardOutput carries this in extras.
         if "path_nll" in out["extras"]:
             out["route_loss"] = out["extras"]["path_nll"]
@@ -964,6 +1089,7 @@ class _RegimeS(nn.Module):
     def forward_sample(
         self, sample: BatchSample, ablation: str | None = None, payload_budget: int | None = None,
         force_expansion: bool = False, replay_raw_ids: bool = False, *, teacher_route: bool = False,
+        page_layout: str | None = None,
     ) -> ForwardOutput:
         memory = sample.memory
         start = memory.query_start_idx if memory else 0
@@ -1003,7 +1129,7 @@ class _RegimeS(nn.Module):
             if not memory.records:
                 return x
             x, info = self.reader.structured(x, self.backbone, sample, ablation, k, replay_raw_ids,
-                                             teacher_route)
+                                             teacher_route, page_layout=page_layout)
             diagnostics.update(info)
             return x
 
@@ -1215,7 +1341,7 @@ class _RegimeS(nn.Module):
     def forward_eval_batch(
         self,
         samples: list[BatchSample],
-        variants: list[tuple[str | None, int | None]],
+        variants: list[tuple[str | None, int | None] | tuple[str | None, int | None, str | None]],
         *,
         batch_size: int = 64,
     ) -> dict[tuple[int, int], tuple[list[int], list[int], tuple[int, ...], float | None, float | None]]:
@@ -1243,7 +1369,9 @@ class _RegimeS(nn.Module):
             for b, row in enumerate(rows):
                 memory = row.sample.memory
                 seen = {}
-                for v, (ablation, payload_budget) in enumerate(variants):
+                for v, variant in enumerate(variants):
+                    ablation, payload_budget = variant[:2]
+                    page_layout = variant[2] if len(variant) == 3 else None
                     k = self.cfg.terminal_payload_budget if payload_budget is None else payload_budget
                     if not 1 <= k <= self.cfg.maximum_payload_budget:
                         raise ValueError(f"payload_budget must be between 1 and {self.cfg.maximum_payload_budget}")
@@ -1253,7 +1381,7 @@ class _RegimeS(nn.Module):
                     if memory and memory.records:
                         info = self.reader._resolve(
                             anchors[b], self.backbone.embedding, row.sample, ablation, k,
-                            precomputed=projections[b], eval_only=True,
+                            precomputed=projections[b], eval_only=True, page_layout=page_layout,
                         )
                         selected = info["selected_terminal_indices"]
                         prior = info["extras"].get("value_log_prior")

@@ -92,6 +92,7 @@ class ModelConfig:
     page_directory_train_layout: str = "sorted"
     page_directory_supervision: str = "single"
     role_specific_matching: bool = False
+    page_directory_num_prototypes: int = 1
 
     def __post_init__(self) -> None:
         if self.encoder_layers + self.upper_layers != self.n_layers:
@@ -100,6 +101,13 @@ class ModelConfig:
             raise ValueError("n_heads * head_dim must equal d_model")
         if self.page_directory_mode not in ("legacy", "norm_additive"):
             raise ValueError("page_directory_mode must be legacy or norm_additive")
+        if self.page_directory_num_prototypes < 1:
+            raise ValueError("page_directory_num_prototypes must be positive")
+        if self.page_directory_num_prototypes > 1:
+            if self.page_directory_mode != "norm_additive":
+                raise ValueError("Multiple prototypes require a norm_additive directory")
+            if self.terminal_header_budget % self.page_directory_num_prototypes:
+                raise ValueError("page_directory_num_prototypes must divide terminal_header_budget")
         if self.header_encoder_mode not in ("conv", "attn", "rel_attn"):
             raise ValueError("header_encoder_mode must be conv, attn or rel_attn")
         if self.page_directory_train_layout not in ("sorted", "random_balanced"):
@@ -117,7 +125,8 @@ class ModelConfig:
             "page_directory_tau_init", "page_directory_tau_min", "page_directory_tau_max",
         )
         v3_fields = ("page_directory_train_layout", "page_directory_supervision", "role_specific_matching")
-        for fields in (v2_fields, v3_fields):
+        v4_fields = ("page_directory_num_prototypes",)
+        for fields in (v2_fields, v3_fields, v4_fields):
             if all(config[k] == getattr(ModelConfig, k) for k in fields):
                 for k in fields:
                     del config[k]
