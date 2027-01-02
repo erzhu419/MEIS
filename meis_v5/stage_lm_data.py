@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
+import subprocess
 import sys
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing
 from itertools import chain
@@ -18,6 +21,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
 from .config import DOC_SEP_ID, EOS_ID, SPECIAL_TOKEN_IDS, SPECIAL_TOKENS
 
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 SOURCES = {
     "fineweb": {"repo": "HuggingFaceFW/fineweb-edu", "name": "sample-10BT", "split": "train"},
@@ -25,6 +29,10 @@ SOURCES = {
 }
 VAL_STRIDE = 18
 MIRROR = "https://hf-mirror.com"
+DEFAULT_ENDPOINT = "https://huggingface.co"
+SMALL_SHARD_BYTES = 5 * 1024 * 1024
+DEFAULT_FOOTER_CACHE_BYTES = 2 * 1024 * 1024
+DEFAULT_READ_CHUNK_BYTES = 4 * 1024 * 1024
 Document = str | Mapping[str, str]
 
 
@@ -146,10 +154,16 @@ def stage_from_documents(
         documents[split] += 1
 
     used = {"train": set(), "val": set()}
-    for split, key, text in chain(prefix, stream):
+    for idx, (split, key, text) in enumerate(chain(prefix, stream), start=1):
         if counts[split] < budgets[split]:
             append(split, text, DOC_SEP_ID)
             used[split].add(key)
+        if idx % 5000 == 0 or (counts["train"] == train_tokens and counts["val"] == val_tokens):
+            print(
+                f"[stage_lm_data] fineweb docs={idx} train_tok={counts['train']}/{train_tokens} "
+                f"val_tok={counts['val']}/{val_tokens}",
+                flush=True,
+            )
         if counts["train"] == train_tokens and counts["val"] == val_tokens:
             break
     else:
@@ -193,39 +207,258 @@ class _FetchError(RuntimeError):
     """Network errors can occur both while opening and while iterating a stream."""
 
 
-def _parquet_rows(path: str | Path) -> Iterator[dict]:
+def _parse_total_size(headers: Mapping[str, str]) -> int | None:
+    content_range = headers.get("Content-Range") or headers.get("content-range")
+    if content_range and "/" in content_range:
+        total = content_range.rsplit("/", 1)[-1].strip()
+        if total.isdigit():
+            return int(total)
+    for key in ("x-linked-size", "X-Linked-Size", "Content-Length", "content-length"):
+        val = headers.get(key)
+        if val and str(val).isdigit():
+            return int(val)
+    return None
+
+
+class _HttpRangeFile(io.RawIOBase):
+    """Seekable HTTP Range reader for remote Parquet files (reads only footer + early row groups)."""
+
+    def __init__(
+        self,
+        resolve_url: str,
+        *,
+        session=None,
+        timeout: tuple[float, float] = (10.0, 30.0),
+        max_retries: int = 5,
+        read_chunk_bytes: int = DEFAULT_READ_CHUNK_BYTES,
+        footer_cache_bytes: int = DEFAULT_FOOTER_CACHE_BYTES,
+        label: str = "",
+    ) -> None:
+        super().__init__()
+        if session is None:
+            import requests
+
+            session = requests.Session()
+        self.resolve_url = resolve_url
+        self._session = session
+        self._timeout = timeout
+        self._max_retries = max_retries
+        self._read_chunk_bytes = max(1, read_chunk_bytes)
+        self._footer_cache_bytes = footer_cache_bytes
+        self._label = label or resolve_url
+        self._pos = 0
+        self.bytes_fetched = 0
+        self.range_requests = 0
+        self._cache_start = 0
+        self._cache = b""
+        self._footer_start: int | None = None
+        self._footer = b""
+        self.supports_range = False
+        self.signed_url, self.size = self._probe()
+        if self.supports_range and self._footer_cache_bytes > 0 and self.size > 0:
+            fstart = max(0, self.size - self._footer_cache_bytes)
+            self._footer = self._fetch_range(fstart, self.size - 1)
+            self._footer_start = fstart
+
+    def _probe(self) -> tuple[str, int]:
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries):
+            try:
+                resp = self._session.get(
+                    self.resolve_url,
+                    headers={"Range": "bytes=0-0"},
+                    allow_redirects=True,
+                    stream=True,
+                    timeout=self._timeout,
+                )
+                try:
+                    if resp.status_code == 206:
+                        self.supports_range = True
+                    elif resp.status_code == 200:
+                        self.supports_range = False
+                    else:
+                        resp.raise_for_status()
+                    size = _parse_total_size(resp.headers)
+                    if size is None or size < 0:
+                        raise _FetchError(f"Missing total content length for {self.resolve_url}")
+                    signed_url = resp.url or self.resolve_url
+                    return signed_url, size
+                finally:
+                    resp.close()
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self._max_retries:
+                    time.sleep(min(2.0 ** attempt, 8.0))
+        raise _FetchError(f"Failed to probe {self.resolve_url}: {last_exc}") from last_exc
+
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        last_exc: Exception | None = None
+        expected = end - start + 1
+        for attempt in range(self._max_retries):
+            try:
+                resp = self._session.get(
+                    self.signed_url,
+                    headers={"Range": f"bytes={start}-{end}"},
+                    allow_redirects=True,
+                    timeout=self._timeout,
+                )
+                try:
+                    if resp.status_code in (401, 403):
+                        # Re-resolve expired signed CDN URL once per retry.
+                        self.signed_url, _ = self._probe()
+                        continue
+                    if resp.status_code != 206:
+                        raise _FetchError(
+                            f"Expected HTTP 206 for Range {start}-{end}, got {resp.status_code}"
+                        )
+                    data = resp.content
+                    if len(data) != expected:
+                        raise _FetchError(
+                            f"Short HTTP Range read for {start}-{end}: got {len(data)} of {expected} bytes"
+                        )
+                    self.bytes_fetched += len(data)
+                    self.range_requests += 1
+                    if self.range_requests == 1 or self.bytes_fetched % (8 * 1024 * 1024) < len(data):
+                        print(
+                            f"[stage_lm_data] range {self._label}: req={self.range_requests} "
+                            f"fetched={self.bytes_fetched / 1e6:.2f}MB/{self.size / 1e6:.1f}MB",
+                            flush=True,
+                        )
+                    return data
+                finally:
+                    resp.close()
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self._max_retries:
+                    time.sleep(min(2.0 ** attempt, 8.0))
+        raise _FetchError(f"Range fetch failed {start}-{end} for {self._label}: {last_exc}") from last_exc
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self.size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if target < 0:
+            raise ValueError(f"Negative seek position: {target}")
+        self._pos = target
+        return self._pos
+
+    def _read_slice(self, start: int, end: int) -> bytes:
+        # 1. Footer cache hit (parquet metadata & footer reads).
+        if self._footer_start is not None and start >= self._footer_start and end <= self.size:
+            off = start - self._footer_start
+            return self._footer[off : off + (end - start)]
+        # 2. Forward read-ahead cache hit.
+        cache_end = self._cache_start + len(self._cache)
+        if start >= self._cache_start and end <= cache_end:
+            off = start - self._cache_start
+            return self._cache[off : off + (end - start)]
+        # 3. Fetch requested span (with bounded read-ahead when small).
+        fetch_end = min(self.size, max(end, start + self._read_chunk_bytes))
+        data = self._fetch_range(start, fetch_end - 1)
+        self._cache_start = start
+        self._cache = data
+        return data[: end - start]
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self.size:
+            return b""
+        if size is None or size < 0:
+            end = self.size
+        else:
+            end = min(self.size, self._pos + size)
+        if end <= self._pos:
+            return b""
+        data = self._read_slice(self._pos, end)
+        self._pos += len(data)
+        return data
+
+    def readinto(self, buffer) -> int:
+        view = memoryview(buffer).cast("B")
+        data = self.read(len(view))
+        view[: len(data)] = data
+        return len(data)
+
+
+def _curl_download_resumable(url: str, dest: Path, *, max_time: int = 180) -> Path:
+    """Download a small or non-Range shard with curl -C - resume & strict timeouts."""
+    part = dest.with_suffix(dest.suffix + ".part")
+    cmd = [
+        "curl", "-fSL", "-C", "-",
+        "--connect-timeout", "15",
+        "--max-time", str(max_time),
+        "--retry", "3",
+        "--retry-delay", "2",
+        "-o", str(part),
+        url,
+    ]
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise _FetchError(f"curl failed ({res.returncode}) for {url}: {res.stderr.strip()[:400]}")
+    part.replace(dest)
+    return dest
+
+
+def _parquet_rows(source_file) -> Iterator[dict]:
     """Read bounded batches across row groups, projecting only text and document IDs."""
     from pyarrow.parquet import ParquetFile
 
-    with ParquetFile(path) as shard:
+    with ParquetFile(source_file) as shard:
         columns = ["text", *(name for name in ("id", "url") if name in shard.schema_arrow.names)]
-        for batch in shard.iter_batches(batch_size=1024, columns=columns):
-            yield from batch.to_pylist()
+        n_rg = shard.num_row_groups
+        for rg_idx in range(n_rg):
+            table = shard.read_row_group(rg_idx, columns=columns)
+            fetched = getattr(source_file, "bytes_fetched", None)
+            extra = f" bytes_fetched={fetched / 1e6:.2f}MB" if fetched is not None else ""
+            print(f"[stage_lm_data] parquet row_group={rg_idx + 1}/{n_rg} rows={table.num_rows}{extra}", flush=True)
+            for batch in table.to_batches(max_chunksize=1024):
+                yield from batch.to_pylist()
 
 
-def _stream(source: dict) -> Iterator[dict]:
-    from huggingface_hub import HfApi, hf_hub_download
+def _stream(source: dict, *, endpoint: str | None = None) -> Iterator[dict]:
+    from huggingface_hub import HfApi
 
+    active_endpoint = (endpoint or os.environ.get("HF_ENDPOINT") or DEFAULT_ENDPOINT).rstrip("/")
     if source == SOURCES["fineweb"]:
         folder, pattern = "sample/10BT", "*.parquet"
     else:
         folder, pattern = source["name"], f"{source['split']}-*.parquet"
     try:
-        entries = HfApi().list_repo_tree(
+        api = HfApi(endpoint=active_endpoint)
+        entries = api.list_repo_tree(
             repo_id=source["repo"], repo_type="dataset", path_in_repo=folder
         )
         files = sorted(entry.path for entry in entries if Path(entry.path).match(pattern))
         if not files:
             raise FileNotFoundError(f"No shards matching {folder}/{pattern}")
         for filename in files:
-            # Removing the private cache also removes the Hub's underlying shard blob.
-            with TemporaryDirectory(prefix="meis-parquet-") as cache:
-                path = hf_hub_download(
-                    repo_id=source["repo"], repo_type="dataset", filename=filename, cache_dir=cache
-                )
-                yield from _parquet_rows(path)
+            url = f"{active_endpoint}/datasets/{source['repo']}/resolve/main/{filename}"
+            reader = _HttpRangeFile(url, label=f"{source['repo']}/{Path(filename).name}")
+            if reader.supports_range and reader.size > SMALL_SHARD_BYTES:
+                try:
+                    yield from _parquet_rows(reader)
+                finally:
+                    reader.close()
+            else:
+                reader.close()
+                with TemporaryDirectory(prefix="meis-parquet-") as cache:
+                    local_path = _curl_download_resumable(url, Path(cache) / Path(filename).name)
+                    yield from _parquet_rows(local_path)
     except Exception as exc:
-        raise _FetchError(f"Could not stream {source['repo']} ({source['split']}): {exc}") from exc
+        raise _FetchError(f"Could not stream {source['repo']} ({source['split']}) via {active_endpoint}: {exc}") from exc
 
 
 def _wiki_articles(rows: Iterable[dict]) -> Iterator[str]:
@@ -261,10 +494,10 @@ def main() -> None:
     except _FetchError as exc:
         if os.environ.get("HF_ENDPOINT") == MIRROR:
             raise
-        print(f"{exc}\nRetrying with HF_ENDPOINT={MIRROR}", file=sys.stderr, flush=True)
+        print(f"{exc}\nRetrying with HF_ENDPOINT={MIRROR} HF_HUB_DISABLE_XET=1", file=sys.stderr, flush=True)
         # The Hub caches its endpoint at import time.
         argv = [sys.executable, "-m", "meis_v5.stage_lm_data", *sys.argv[1:]]
-        os.execve(sys.executable, argv, {**os.environ, "HF_ENDPOINT": MIRROR})
+        os.execve(sys.executable, argv, {**os.environ, "HF_ENDPOINT": MIRROR, "HF_HUB_DISABLE_XET": "1"})
     print(json.dumps(manifest, indent=2, sort_keys=True))
 
 
