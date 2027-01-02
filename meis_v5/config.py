@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import math
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 
@@ -260,3 +261,75 @@ def get_slot(slot_id: str) -> SlotSpec:
         if s.slot_id == slot_id:
             return s
     raise KeyError(f"Unknown slot_id: {slot_id!r}")
+
+
+@dataclass(frozen=True)
+class Week1cConfigSpec:
+    config_id: str
+    name: str
+    arm: str
+    role: str
+
+
+@dataclass(frozen=True)
+class Week1cSlotSpec:
+    slot_id: str
+    config_id: str
+    name: str
+    arm: str
+    seed: int
+    role: str
+
+
+WEEK1C_CONFIGS: tuple[Week1cConfigSpec, ...] = (
+    Week1cConfigSpec("A0", "full_causal", "full_causal", "Matched dense reference"),
+    Week1cConfigSpec("A1", "swa_256", "swa_256", "Sliding-window reference"),
+    Week1cConfigSpec("A2", "local4_swa12", "local4_swa12", "Backbone continuity"),
+    Week1cConfigSpec("A3", "c3_loglinear", "c3_loglinear", "Recurrent compression"),
+    Week1cConfigSpec("A4", "c1_sparse", "c1_sparse", "Ordinary competing-value attention"),
+    Week1cConfigSpec("A5", "c1_diff", "c1_diff", "Differential cancellation"),
+    Week1cConfigSpec("A6", "direct_ptr", "direct_ptr", "Simultaneous single-payload access"),
+    Week1cConfigSpec("A7", "c2_fixed", "c2_fixed", "Fixed-shortlist two-pass retrieval"),
+    Week1cConfigSpec("A8", "c4_rtr_K1_D128", "c4_rtr", "Low-byte directory"),
+    Week1cConfigSpec("A9", "c4_rtr_K4_D128", "c4_rtr", "Additive compression"),
+    Week1cConfigSpec("A10", "c4_rtr_K8_D64", "c4_rtr", "Flagship dimension compression"),
+)
+WEEK1C_SEEDS: tuple[int, ...] = (511, 512, 513)
+WEEK1C_SLOTS_33: tuple[Week1cSlotSpec, ...] = tuple(
+    Week1cSlotSpec(f"{c.config_id}_{c.name}_s{s}", c.config_id, c.name, c.arm, s, c.role)
+    for c in WEEK1C_CONFIGS for s in WEEK1C_SEEDS
+)
+assert len(WEEK1C_SLOTS_33) == len({s.slot_id for s in WEEK1C_SLOTS_33}) == 33
+
+WEEK1C_CONFIRM_TEXT_OFFSETS: dict[str, int] = {"fineweb_val": 131_072, "wikitext103_val": 131_072}
+WEEK1C_LONG_PROBE_OFFSETS: dict[int, int] = {16384: 262_144, 32768: 327_680}
+WEEK1C_EVAL_SEED: int = 202705
+WEEK1C_TIMING_SEED: int = 202799
+
+
+def get_week1c_config(config_id: str) -> Week1cConfigSpec:
+    for spec in WEEK1C_CONFIGS:
+        if spec.config_id == config_id:
+            return spec
+    raise KeyError(f"Unknown Week-1c config_id: {config_id!r}")
+
+
+def build_week1c_cfg(config_id: str, tiny: bool = False) -> ModelConfig:
+    spec = get_week1c_config(config_id)
+    base = ModelConfig.tiny() if tiny else ModelConfig()
+    if config_id in ("A0", "A1", "A2", "A3"):
+        return base
+    reader = replace(base, header_encoder_mode="rel_attn", role_specific_matching=True,
+                     gate_genuine_bindings=True)
+    if spec.arm != "c4_rtr":
+        return reader
+    prototypes = {"A8": 1, "A9": 2 if tiny else 4, "A10": 4 if tiny else 8}
+    return replace(
+        reader, page_directory_mode="norm_additive", page_directory_train_layout="random_balanced",
+        page_directory_supervision="exhaustive_balanced", page_directory_tau_init=16.0,
+        page_directory_tau_min=1.0, page_directory_tau_max=64.0,
+        page_directory_num_prototypes=prototypes[config_id],
+        page_directory_dim=(16 if tiny else 64) if config_id == "A10" else None,
+        page_directory_singleton_ce_weight=math.sqrt(2.0) / 15.0,
+        page_directory_singleton_ce_scale=16.0,
+    )

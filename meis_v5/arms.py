@@ -164,9 +164,16 @@ class _ValueAttention(nn.Module):
 
         q, k, v = heads(self.q(query)), heads(self.k(values)), heads(self.v(values))
         sensitivity = None
-        if self.diff_lambda is None:
-            mask = eligible if log_prior is None else log_prior.masked_fill(~eligible, -torch.inf)
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[..., None, None, :])
+        if self.diff_lambda is None and log_prior is None:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=eligible[..., None, None, :])
+        elif self.diff_lambda is None:
+            # The native C1 prior carries answer gradients back to the header scorer.
+            with torch.autocast(query.device.type, enabled=False):
+                scores = (q.float() @ k.float().transpose(-1, -2)) / sqrt(q.size(-1))
+                scores = scores + log_prior.float()[..., None, None, :]
+                alpha = _masked_log_probs(scores, eligible[..., None, None, :]).exp()
+                y = alpha @ v.float()
+            y = y.to(v.dtype)
         else:
             q1, q2 = q.chunk(2, -1)
             k1, k2 = k.chunk(2, -1)
@@ -503,6 +510,7 @@ class _MemoryReader(nn.Module):
 
     def _build_page_summaries(
         self, pages, records, embedding: nn.Embedding, *, family_id: str = "",
+        directory_bf16: bool = False,
     ) -> Tensor | _PageSummaries:
         """Sum unit public keys, scaling each group by its actual occupancy."""
         device = embedding.weight.device
@@ -517,7 +525,8 @@ class _MemoryReader(nn.Module):
                     for page in pages
                 ], device=device)
                 key = F.normalize(self.page_key(embedding(token_ids)).float(), dim=-1)
-                return (key * page_mask.unsqueeze(-1)).sum(1) / page_sizes.float().clamp_min(1.0).sqrt()[:, None]
+                vectors = (key * page_mask.unsqueeze(-1)).sum(1) / page_sizes.float().clamp_min(1.0).sqrt()[:, None]
+                return vectors.bfloat16() if directory_bf16 else vectors
 
             vectors = torch.zeros(len(pages), k, self.page_key.out_features, device=device, dtype=torch.float32)
             valid_mask = torch.zeros(len(pages), k, device=device, dtype=torch.bool)
@@ -539,7 +548,7 @@ class _MemoryReader(nn.Module):
                 keys = F.normalize(self.page_key(embedding(torch.tensor(ids, device=device))).float(), dim=-1)
                 vectors[rows, slots] = keys.sum(dim=1) / sqrt(size)
                 valid_mask[rows, slots] = True
-            return _PageSummaries(vectors, valid_mask)
+            return _PageSummaries(vectors.bfloat16() if directory_bf16 else vectors, valid_mask)
 
     def _page_tau(self) -> Tensor:
         return self.page_log_tau.float().exp().clamp(
@@ -551,7 +560,7 @@ class _MemoryReader(nn.Module):
             vectors, valid = summaries
             with torch.autocast(vectors.device.type, enabled=False):
                 u = F.normalize(self.q_bucket(query_vec.float()).float(), dim=-1)
-                scores = (self._page_tau() * (vectors @ u)).masked_fill(~valid, -torch.inf)
+                scores = (self._page_tau() * (vectors.float() @ u)).masked_fill(~valid, -torch.inf)
                 counts = valid.sum(dim=-1)
                 # Avoid undefined gradients through logsumexp of an empty page.
                 safe_scores = scores.masked_fill(counts[:, None] == 0, 0.0)
@@ -559,9 +568,9 @@ class _MemoryReader(nn.Module):
                 return logits.masked_fill(counts == 0, -torch.inf)
         with torch.autocast(summaries.device.type, enabled=False):
             if self.cfg.page_directory_mode == "legacy":
-                return (query_vec.float() @ summaries.T).float() / sqrt(self.cfg.address_dim)
+                return (query_vec.float() @ summaries.float().T).float() / sqrt(self.cfg.address_dim)
             u = F.normalize(self.q_bucket(query_vec.float()).float(), dim=-1)
-            return self._page_tau() * (summaries @ u)
+            return self._page_tau() * (summaries.float() @ u)
 
     def _exhaustive_margins(
         self, live_phys, t_pos, records, embedding, address, t_limit, *, family_id: str = "",
@@ -654,6 +663,7 @@ class _MemoryReader(nn.Module):
         self, q: Tensor, embedding: nn.Embedding, sample: BatchSample, ablation: str | None, k: int,
         *, precomputed: tuple | None = None, eval_only: bool = False,
         supervise_fine_on_gold_bucket: bool = False, page_layout: str | None = None,
+        directory_bf16: bool = False,
     ) -> dict:
         """Commit the natural route before computing any of its training objectives."""
         ablation, layout = _normalize_layout_and_ablation(ablation, page_layout)
@@ -754,9 +764,9 @@ class _MemoryReader(nn.Module):
                 headers = torch.stack([keys[i] for i in indices])
                 z = torch.stack([validity[i] for i in indices])
                 scores = (address @ headers.T).float() / scale + (z.sigmoid() + 1e-6).log()
-            if terminal and not competing:
-                if self.cfg.role_specific_matching and indices:
+                if terminal and self.cfg.role_specific_matching:
                     scores = scores - self._field_match_penalty(indices, records, q_fields, embedding)
+            if terminal and not competing:
                 null = (address @ self.null_key).float() / scale + self.null_bias
                 scores = torch.cat((scores, null.view(1)))
                 mask.append(True)
@@ -800,6 +810,8 @@ class _MemoryReader(nn.Module):
         page_summaries = None
         all_terminals = terminals
         if adaptive:
+            if len(terminals) > t_limit or ablation == "flat_top8":
+                extras["directory_bf16"] = bool(directory_bf16)
             if ablation == "lww" or oracle:
                 terminals = directory(terminals, t_limit)
             elif len(terminals) > t_limit:
@@ -821,22 +833,27 @@ class _MemoryReader(nn.Module):
                         key_ids = torch.tensor([records[i].header_token_ids[-1] for i in live_phys],
                                                device=embedding.weight.device)
                         E = F.normalize(self.page_key(embedding(key_ids)).float(), dim=-1)
+                        if directory_bf16:
+                            E = E.bfloat16()
                         u = F.normalize(self.q_bucket(conditional.float()).float(), dim=-1)
-                        z = E @ u
+                        z = E.float() @ u
                         top_idx = z.topk(t_limit).indices.tolist()
                     terminals = tuple(live_phys[j] for j in top_idx)
                     extras.update(flat_top8_active=True, flat_top8_indices=terminals)
                 elif len(pages) > 1:
-                    if self.cfg.page_directory_num_prototypes > 1:
-                        page_summaries = self._build_page_summaries(
-                            pages, records, embedding, family_id=sample.family_id,
-                        )
-                    elif self.cfg.page_directory_mode == "norm_additive":
-                        page_summaries = self._build_page_summaries(pages, records, embedding)
+                    if self.cfg.page_directory_mode == "norm_additive":
+                        options = {}
+                        if self.cfg.page_directory_num_prototypes > 1:
+                            options["family_id"] = sample.family_id
+                        if directory_bf16:
+                            options["directory_bf16"] = True
+                        page_summaries = self._build_page_summaries(pages, records, embedding, **options)
                     else:
                         summaries = [tuple(records[i].header_token_ids[-1] for i in page) for page in pages]
                         with torch.autocast(embedding.weight.device.type, enabled=False):
                             page_summaries = self.q1(_pool_ids(summaries, embedding))
+                            if directory_bf16:
+                                page_summaries = page_summaries.bfloat16()
                     bucket_logits = self._score_pages(page_summaries, conditional)
                     chosen = int(bucket_logits.argmax())
                     extras.update(bucket_index=chosen, bucket_probs=bucket_logits.softmax(-1))
@@ -864,6 +881,7 @@ class _MemoryReader(nn.Module):
         extras.update(inspected_headers_pass2=len(terminals) if two_pass else 0,
                       inspected_headers_pass2_new=fresh, inspected_headers_total=len(inspected),
                       inspected_header_indices=inspected)
+        extras["terminal_shortlist_indices"] = terminals
         log_t, ranked, null_first = distribution(
             terminals, conditional, state, 2 if two_pass else 1, terminal=True,
         )
@@ -1002,7 +1020,7 @@ class _MemoryReader(nn.Module):
     def structured(
         self, x: Tensor, backbone: SharedBackbone, sample: BatchSample,
         ablation: str | None, k: int, replay: bool, teacher_route: bool,
-        page_layout: str | None = None,
+        page_layout: str | None = None, *, directory_bf16: bool = False,
     ) -> tuple[Tensor, dict]:
         memory = sample.memory
         start = memory.query_start_idx
@@ -1015,7 +1033,8 @@ class _MemoryReader(nn.Module):
         else:
             anchor = read_at = x.size(1) - 1
         out = self._resolve(x[0, anchor], backbone.embedding, sample, ablation, k,
-                            supervise_fine_on_gold_bucket=teacher_route, page_layout=page_layout)
+                            supervise_fine_on_gold_bucket=teacher_route, page_layout=page_layout,
+                            directory_bf16=directory_bf16)
         out.pop("selected_null")  # ForwardOutput carries this in extras.
         if "path_nll" in out["extras"]:
             out["route_loss"] = out["extras"]["path_nll"]
@@ -1152,7 +1171,7 @@ class _RegimeS(nn.Module):
     def forward_sample(
         self, sample: BatchSample, ablation: str | None = None, payload_budget: int | None = None,
         force_expansion: bool = False, replay_raw_ids: bool = False, *, teacher_route: bool = False,
-        page_layout: str | None = None,
+        page_layout: str | None = None, directory_bf16: bool = False,
     ) -> ForwardOutput:
         memory = sample.memory
         start = memory.query_start_idx if memory else 0
@@ -1192,7 +1211,7 @@ class _RegimeS(nn.Module):
             if not memory.records:
                 return x
             x, info = self.reader.structured(x, self.backbone, sample, ablation, k, replay_raw_ids,
-                                             teacher_route, page_layout=page_layout)
+                                             teacher_route, page_layout=page_layout, directory_bf16=directory_bf16)
             diagnostics.update(info)
             return x
 
@@ -1366,6 +1385,7 @@ class _RegimeS(nn.Module):
 
     def forward_train_batch(
         self, samples: list[BatchSample], *, teacher_route: bool = True, microbatch_size: int = 8,
+        native_c1_f2: bool = False,
     ) -> list[dict]:
         """Return differentiable answer and routing tensors in synthetic input order."""
         results = []
@@ -1387,8 +1407,14 @@ class _RegimeS(nn.Module):
                         precomputed=projections[b], eval_only=False, supervise_fine_on_gold_bucket=True,
                     )
                     outputs[b] = info
-                    selected = self.reader._value_indices(memory, info, teacher_route)
-                    prior = None if teacher_route else info["extras"].get("value_log_prior")
+                    use_teacher = teacher_route and not (
+                        native_c1_f2 and self.arm in ("c1_sparse", "c1_diff")
+                        and row.sample.kind == "f2_interference"
+                    )
+                    selected = self.reader._value_indices(memory, info, use_teacher)
+                    prior = None if use_teacher else info["extras"].get("value_log_prior")
+                    info["extras"]["train_payload_count"] = len(selected)
+                    info["extras"]["train_used_log_prior"] = prior is not None
                     jobs.append(_ReadJob(b, selected, prior))
                 post, _ = self._read_batch(x, rows, jobs)
                 x = torch.stack(post)
@@ -1404,7 +1430,8 @@ class _RegimeS(nn.Module):
     def forward_eval_batch(
         self,
         samples: list[BatchSample],
-        variants: list[tuple[str | None, int | None] | tuple[str | None, int | None, str | None]],
+        variants: list[tuple[str | None, int | None] | tuple[str | None, int | None, str | None]
+                       | tuple[str | None, int | None, str | None, bool]],
         *,
         batch_size: int = 64,
     ) -> dict[tuple[int, int], tuple[list[int], list[int], tuple[int, ...], float | None, float | None]]:
@@ -1434,7 +1461,8 @@ class _RegimeS(nn.Module):
                 seen = {}
                 for v, variant in enumerate(variants):
                     ablation, payload_budget = variant[:2]
-                    page_layout = variant[2] if len(variant) == 3 else None
+                    page_layout = variant[2] if len(variant) >= 3 else None
+                    directory_bf16 = variant[3] if len(variant) == 4 else False
                     k = self.cfg.terminal_payload_budget if payload_budget is None else payload_budget
                     if not 1 <= k <= self.cfg.maximum_payload_budget:
                         raise ValueError(f"payload_budget must be between 1 and {self.cfg.maximum_payload_budget}")
@@ -1445,16 +1473,18 @@ class _RegimeS(nn.Module):
                         info = self.reader._resolve(
                             anchors[b], self.backbone.embedding, row.sample, ablation, k,
                             precomputed=projections[b], eval_only=True, page_layout=page_layout,
+                            directory_bf16=directory_bf16,
                         )
                         selected = info["selected_terminal_indices"]
                         prior = info["extras"].get("value_log_prior")
-                    if prior is None and selected in seen:
-                        job_id = seen[selected]
+                    key = selected, directory_bf16
+                    if prior is None and key in seen:
+                        job_id = seen[key]
                     else:
                         job_id = len(jobs)
                         jobs.append(_ReadJob(b, selected, prior))
                         if prior is None:
-                            seen[selected] = job_id
+                            seen[key] = job_id
                     aliases.append((indices[b], v, job_id))
 
             post, sensitivity = self._read_batch(x, rows, jobs)

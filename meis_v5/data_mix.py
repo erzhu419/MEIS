@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 from pathlib import Path
 
@@ -34,6 +35,7 @@ class RegimeSDataMixer:
     def __init__(
         self, data_dir: str | Path | None, cfg: ModelConfig, train_cfg: TrainConfig,
         seed: int, allow_synthetic_text_for_unit_test: bool = False,
+        *, synthetic_val_tokens: int = 0,
     ):
         self.cfg, self.train_cfg, self.seed = cfg, train_cfg, seed
         self._starts = {}
@@ -45,7 +47,10 @@ class RegimeSDataMixer:
             rng = np.random.default_rng(seed)
             for split in _TEXT:
                 period = 2 * cfg.chunk_size + 3
-                ids = rng.integers(8, cfg.vocab_size, size=64 * period, dtype=np.uint16)
+                size = 64 * period
+                if split in _TEXT[1:]:
+                    size = max(size, synthetic_val_tokens)
+                ids = rng.integers(8, cfg.vocab_size, size=size, dtype=np.uint16)
                 ids[period - 1::period] = EOS_ID if split == "wikitext103_val" else DOC_SEP_ID
                 self._tokens[split] = ids
         else:
@@ -106,8 +111,37 @@ class RegimeSDataMixer:
             return make_f2_sample(condition=CONDITIONS[index % len(CONDITIONS)], **args)
         return make_f3_sample(**args)
 
-    def get_val_text_batches(self, split: str, seq_len: int, n_batches: int) -> list[BatchSample]:
-        """Validation always begins at the first token, independent of training."""
+    def get_val_text_batches(
+        self, split: str, seq_len: int, n_batches: int, *, start_offset: int = 0,
+        forbid_wrap: bool = False,
+    ) -> list[BatchSample]:
+        """Read consecutive windows, including one extra token for the last target."""
         if split not in _TEXT[1:]:
             raise ValueError(f"Unknown validation split: {split}")
-        return [self._text(split, i * seq_len, seq_len) for i in range(n_batches)]
+        end_offset = start_offset + n_batches * seq_len + 1
+        if forbid_wrap and (start_offset < 0 or end_offset > len(self._tokens[split])):
+            raise ValueError(f"Validation span would wrap in {split}")
+        return [self._text(split, start_offset + i * seq_len, seq_len) for i in range(n_batches)]
+
+    def val_span_manifest(
+        self, split: str, seq_len: int, n_batches: int, *, start_offset: int = 0,
+    ) -> dict:
+        if split not in _TEXT[1:]:
+            raise ValueError(f"Unknown validation split: {split}")
+        if start_offset < 0 or n_batches < 1 or seq_len < 1:
+            raise ValueError("Validation requires a nonnegative offset and positive batch count and length")
+        tokens = self._tokens[split]
+        total_tokens = len(tokens)
+        span_tokens = n_batches * seq_len + 1
+        end_offset = start_offset + span_tokens
+        wrapped = end_offset > total_tokens
+        if wrapped:
+            span = tokens[np.mod(np.arange(start_offset, end_offset), total_tokens)]
+        else:
+            span = tokens[start_offset:end_offset]
+        return {
+            "split": split, "start_offset": start_offset, "end_offset": end_offset,
+            "seq_len": seq_len, "n_batches": n_batches, "span_tokens": span_tokens,
+            "corpus_tokens": total_tokens, "wrapped": wrapped,
+            "sha256": hashlib.sha256(np.ascontiguousarray(span).tobytes()).hexdigest(),
+        }

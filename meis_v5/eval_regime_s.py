@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 from dataclasses import replace
@@ -63,14 +64,22 @@ def _boundary_means(sums, counts):
             for (lo, hi), total, count in zip(_BUCKETS, sums, counts)}
 
 
-def _text_eval(model, mixer, cfg, device, seq_len, n_batches):
-    result = {}
+def _text_eval(model, mixer, cfg, device, seq_len, n_batches, *,
+               offsets: dict[str, int] | None = None, forbid_wrap: bool = False):
+    result = {"text_span_manifest": {}}
     totals = torch.zeros(2, len(_BUCKETS), dtype=torch.float64)
     first = None
     for split in ("fineweb_val", "wikitext103_val"):
         rows = []
         stats = torch.zeros_like(totals)
-        for i, batch in enumerate(mixer.get_val_text_batches(split, seq_len, n_batches)):
+        start = (offsets or {}).get(split, 0)
+        options = dict(start_offset=start, forbid_wrap=forbid_wrap) if start or forbid_wrap else {}
+        batches = mixer.get_val_text_batches(split, seq_len, n_batches, **options)
+        if hasattr(mixer, "val_span_manifest"):
+            result["text_span_manifest"][split] = mixer.val_span_manifest(
+                split, seq_len, n_batches, start_offset=start,
+            )
+        for i, batch in enumerate(batches):
             sample = to_device(batch, device)
             if first is None:
                 first = sample
@@ -120,11 +129,11 @@ def _causality(model, cfg, text):
             "pass": future_diff == doc_diff == 0}
 
 
-def _replay(model, samples, bf16):
+def _replay(model, samples, bf16, **options):
     total = peak = count = 0
     for sample in samples:
-        original = model.forward_sample(sample).logits
-        replay = model.forward_sample(sample, replay_raw_ids=True).logits
+        original = model.forward_sample(sample, **options).logits
+        replay = model.forward_sample(sample, replay_raw_ids=True, **options).logits
         diff = (original.float() - replay.float()).abs()
         peak = max(diff.max().item(), peak)
         total += diff.sum().item()
@@ -135,9 +144,9 @@ def _replay(model, samples, bf16):
             "tolerance": tolerance, "pass": peak < tolerance}
 
 
-def _payload_probe(model, sample, g0):
+def _payload_probe(model, sample, g0, **options):
     """Intervene on every unselected value in the isolated reader's archive."""
-    out = model.forward_sample(sample)
+    out = model.forward_sample(sample, **options)
     records = list(sample.memory.records)
     raw = sample.input_ids.clone()
     markers = (raw[0] == REC_VAL_ID).nonzero().flatten().tolist()
@@ -154,7 +163,7 @@ def _payload_probe(model, sample, g0):
         g0["pass"] = None if g0["pass"] else False
         return
     twin = replace(sample, input_ids=raw, memory=replace(sample.memory, records=tuple(records)))
-    other = model.forward_sample(twin)
+    other = model.forward_sample(twin, **options)
     start = sample.memory.query_start_idx
     diff = (out.logits[:, start:] - other.logits[:, start:]).abs().max().item()
     g0["rejected_payload_max_abs_diff"] = diff
@@ -197,16 +206,21 @@ def _answers(model, sample, *, decode=False, **options) -> tuple[list[int], list
     return predicted, gold, output
 
 
+def _directory_variants(variants, directory_bf16):
+    return [(a, k, None, True) for a, k in variants] if directory_bf16 else variants
+
+
 def _eval_variants_batch(
     model,
     samples: list[BatchSample],
-    variants: list[tuple[str | None, int | None] | tuple[str | None, int | None, str | None]],
+    variants: list[tuple[str | None, int | None] | tuple[str | None, int | None, str | None]
+                   | tuple[str | None, int | None, str | None, bool]],
     device: torch.device,
     *,
     decode: bool = False,
     force_sequential: bool = False,
 ) -> dict[tuple[int, int], tuple[list[int], list[int], tuple[int, ...], float | None, float | None]]:
-    """Evaluate ablation, payload budget and optional page layout for each sample."""
+    """Evaluate ablation, payload budget, page layout and directory precision."""
     if not samples or not variants:
         return {}
     if not force_sequential and hasattr(model, "forward_eval_batch"):
@@ -261,8 +275,10 @@ def _eval_variants_batch(
         dev_sample = to_device(sample, device)
         for v_idx, variant in enumerate(variants):
             ablation, payload_budget = variant[:2]
-            page_layout = variant[2] if len(variant) == 3 else None
+            page_layout = variant[2] if len(variant) >= 3 else None
             opts = {}
+            if len(variant) == 4 and variant[3]:
+                opts["directory_bf16"] = True
             if ablation is not None:
                 opts["ablation"] = ablation
             if payload_budget is not None:
@@ -279,7 +295,26 @@ def _eval_variants_batch(
     return out
 
 
-def _binding(model, device, args, ablations, *, force_sequential: bool = False):
+def _na_cell():
+    return {"status": "N/A", "applicable": False, "acc": None, "family_ids": [], "per_family": []}
+
+
+@torch.inference_mode()
+def _isolated_shortlist_stats(model, isolated, device, directory_bf16, per_family):
+    """Condition the reported EM on the gold record entering the fine shortlist."""
+    hits = []
+    for batch, correct in zip(isolated, per_family, strict=True):
+        out = model.forward_sample(to_device(batch, device), directory_bf16=directory_bf16)
+        shortlist = out.extras["terminal_shortlist_indices"]
+        memory = batch.memory
+        if any(memory.records[i].record_id in memory.valid_terminal_ids for i in shortlist):
+            hits.append(correct)
+    return {"shortlist_hit_rate": len(hits) / len(isolated),
+            "em_given_shortlist_hit": mean(hits) if hits else None}
+
+
+def _binding(model, device, args, ablations, *, force_sequential: bool = False,
+             directory_bf16: bool = False, skip_f1_depth3_4: bool = False):
     from .benchmarks.f1_binding import (
         generate_f1_eval_set, make_f1_isolated_access_set, simultaneous_access_ceiling,
     )
@@ -288,66 +323,69 @@ def _binding(model, device, args, ablations, *, force_sequential: bool = False):
     cells = {k: _Families() for k in (
         "std", "reord", "depth3_4", "isolated_access", "no_binding_isolated"
     )}
-    eval_set = generate_f1_eval_set(**args)
-    std_indices = [i for i, b in enumerate(eval_set) if b.meta["depth"] < 3 and b.meta["layout"] == "std"]
-    other_indices = [i for i, b in enumerate(eval_set) if not (b.meta["depth"] < 3 and b.meta["layout"] == "std")]
-    std_variants = [(None, None)] if no_reader else [
-        (None, None), ("no_binding", None), ("oracle_route", None),
-    ]
+    standard, other = [], []
+    for batch in generate_f1_eval_set(**args):
+        if batch.meta["depth"] >= 3:
+            if not skip_f1_depth3_4:
+                other.append(batch)
+        elif batch.meta["layout"] == "std":
+            standard.append(batch)
+        else:
+            other.append(batch)
+    names = [name for name in ("no_binding", "oracle_route") if name in ablations]
+    std_variants = [(None, None)]
+    if not no_reader:
+        std_variants.extend((name, None) for name in names)
+    base = _directory_variants([(None, None)], directory_bf16)
     std_res = _eval_variants_batch(
-        model, [eval_set[i] for i in std_indices], std_variants, device,
+        model, standard, _directory_variants(std_variants, directory_bf16), device,
         force_sequential=force_sequential,
     )
     other_res = _eval_variants_batch(
-        model, [eval_set[i] for i in other_indices], [(None, None)], device,
-        force_sequential=force_sequential,
+        model, other, base, device, force_sequential=force_sequential,
     )
-    std_pos = {orig: pos for pos, orig in enumerate(std_indices)}
-    other_pos = {orig: pos for pos, orig in enumerate(other_indices)}
-    for orig, batch in enumerate(eval_set):
+    for pos, batch in enumerate(standard):
+        pred, gold, *_ = std_res[(pos, 0)]
+        cells["std"].add(batch, pred == gold)
+        for v, name in enumerate(names, 1):
+            pred, gold, *_ = std_res[(pos, 0 if no_reader else v)]
+            ablations[name].add(batch, pred == gold)
+    for pos, batch in enumerate(other):
         key = "depth3_4" if batch.meta["depth"] >= 3 else batch.meta["layout"]
-        if key == "std":
-            pos = std_pos[orig]
-            pred, gold, *_ = std_res[(pos, 0)]
-            base_ok = pred == gold
-            cells[key].add(batch, base_ok)
-            if no_reader:
-                ablations["no_binding"].add(batch, base_ok)
-                ablations["oracle_route"].add(batch, base_ok)
-            else:
-                nb_pred, nb_gold, *_ = std_res[(pos, 1)]
-                or_pred, or_gold, *_ = std_res[(pos, 2)]
-                ablations["no_binding"].add(batch, nb_pred == nb_gold)
-                ablations["oracle_route"].add(batch, or_pred == or_gold)
-        else:
-            pos = other_pos[orig]
-            pred, gold, *_ = other_res[(pos, 0)]
-            cells[key].add(batch, pred == gold)
+        pred, gold, *_ = other_res[(pos, 0)]
+        cells[key].add(batch, pred == gold)
 
     isolated = make_f1_isolated_access_set(**args)
-    iso_variants = [(None, None)] if no_reader else [(None, None), ("no_binding", None)]
+    iso_variants = [(None, None)]
+    if not no_reader and "no_binding" in ablations:
+        iso_variants.append(("no_binding", None))
     iso_res = _eval_variants_batch(
-        model, isolated, iso_variants, device, force_sequential=force_sequential,
+        model, isolated, _directory_variants(iso_variants, directory_bf16), device,
+        force_sequential=force_sequential,
     )
     for pos, batch in enumerate(isolated):
         pred, gold, *_ = iso_res[(pos, 0)]
-        base_ok = pred == gold
-        cells["isolated_access"].add(batch, base_ok)
-        if no_reader:
-            cells["no_binding_isolated"].add(batch, base_ok)
-        else:
-            nb_pred, nb_gold, *_ = iso_res[(pos, 1)]
+        cells["isolated_access"].add(batch, pred == gold)
+        if "no_binding" in ablations:
+            nb_pred, nb_gold, *_ = iso_res[(pos, 0 if no_reader else 1)]
             cells["no_binding_isolated"].add(batch, nb_pred == nb_gold)
 
     result = {k: v.cell() for k, v in cells.items()}
-    result["no_binding"] = ablations["no_binding"].cell()
+    if "no_binding" in ablations:
+        result["no_binding"] = ablations["no_binding"].cell()
+    else:
+        result["no_binding"] = _na_cell()
+        result["no_binding_isolated"] = _na_cell()
     ceiling = simultaneous_access_ceiling()
-    acc = result["isolated_access"]["acc"]
-    result["isolated_access"].update(ceiling=ceiling, excess_over_ceiling=acc - ceiling)
+    access = result["isolated_access"]
+    access.update(ceiling=ceiling, excess_over_ceiling=access["acc"] - ceiling)
+    if getattr(model, "reader", None) is not None:
+        access.update(_isolated_shortlist_stats(model, isolated, device, directory_bf16, access["per_family"]))
     return result, to_device(isolated[0], device)
 
 
-def _interference(model, device, args, ablations, *, controlled=False, force_sequential: bool = False):
+def _interference(model, device, args, ablations, *, controlled=False, force_sequential: bool = False,
+                  directory_bf16: bool = False):
     from .benchmarks.f2_interference import generate_f2_eval_set
 
     no_reader = hasattr(model, "reader") and model.reader is None
@@ -362,26 +400,30 @@ def _interference(model, device, args, ablations, *, controlled=False, force_seq
     other_indices = [i for i, b in enumerate(eval_set) if b.meta["condition"] not in ("M4", "M6")]
     m7_indices = [i for i, b in enumerate(eval_set) if b.meta["condition"] == "M7"]
 
-    run_m4_abl = (not controlled) and (not no_reader)
-    m4_variants = [base_opt, ("force_k16", None), (None, 2)] if run_m4_abl else [base_opt]
+    base = _directory_variants([base_opt], directory_bf16)
+    m4_options = {"force_k16": ("force_k16", None), "payload_budget_2": (None, 2)}
+    names = [key for key in m4_options if key in ablations and not controlled]
+    m4_variants = [base_opt]
+    if not no_reader:
+        m4_variants.extend(m4_options[name] for name in names)
     m4_res = _eval_variants_batch(
-        model, [eval_set[i] for i in m4_indices], m4_variants, device,
+        model, [eval_set[i] for i in m4_indices], _directory_variants(m4_variants, directory_bf16), device,
         force_sequential=force_sequential,
     )
     other_res = _eval_variants_batch(
-        model, [eval_set[i] for i in other_indices], [base_opt], device,
+        model, [eval_set[i] for i in other_indices], base, device,
         force_sequential=force_sequential,
     )
     m7_twin_res = _eval_variants_batch(
-        model, [counterfactual(eval_set[i]) for i in m7_indices], [base_opt], device,
+        model, [counterfactual(eval_set[i]) for i in m7_indices], base, device,
         force_sequential=force_sequential,
     )
     m6_res = _eval_variants_batch(
-        model, [eval_set[i] for i in m6_indices], [base_opt], device,
+        model, [eval_set[i] for i in m6_indices], base, device,
         decode=True, force_sequential=force_sequential,
     )
     m6_twin_res = _eval_variants_batch(
-        model, [counterfactual(eval_set[i]) for i in m6_indices], [base_opt], device,
+        model, [counterfactual(eval_set[i]) for i in m6_indices], base, device,
         decode=True, force_sequential=force_sequential,
     )
 
@@ -406,15 +448,10 @@ def _interference(model, device, args, ablations, *, controlled=False, force_seq
             sensitivity.append(sens)
         if lam is not None:
             lambdas.append(lam)
-        if key == "M4" and not controlled:
-            if no_reader:
-                ablations["force_k16"].add(batch, correct)
-                ablations["payload_budget_2"].add(batch, correct)
-            else:
-                fk_pred, fk_gold, *_ = m4_res[(m4_pos[orig], 1)]
-                pb_pred, pb_gold, *_ = m4_res[(m4_pos[orig], 2)]
-                ablations["force_k16"].add(batch, fk_pred == fk_gold)
-                ablations["payload_budget_2"].add(batch, pb_pred == pb_gold)
+        if key == "M4":
+            for v, name in enumerate(names, 1):
+                pred, target, *_ = m4_res[(pos, 0 if no_reader else v)]
+                ablations[name].add(batch, pred == target)
         if key in original:
             original[key].add(batch, correct)
             if key == "M6":
@@ -436,13 +473,15 @@ def _interference(model, device, args, ablations, *, controlled=False, force_seq
     return result
 
 
-def _revision(model, device, args, ablations, *, force_sequential: bool = False):
+def _revision(model, device, args, ablations, *, force_sequential: bool = False,
+              directory_bf16: bool = False):
     from .atms import compute_record_eligibility
     from .benchmarks.f3_atms_revision import generate_f3_eval_set
 
     no_reader = hasattr(model, "reader") and model.reader is None
     result = {}
     closure, safe, preserved = _Families(), _Families(), _Families()
+    names = [name for name in ("lww", "no_quarantine", "shuffle_proofs") if name in ablations]
     probes = {k: _Families() for k in ("circular_trap", "surviving_proof", "restoration", "aliasing")}
     for tier in ("typed", "learned"):
         decisions = _Families()
@@ -452,12 +491,12 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
         paired_hits = {case: {1: set(), 2: set()} for case in ("aliasing", "conflicting_scopes")}
         s1_selected_null = s1_abstain_pred = s2_null = 0
         eval_set = generate_f3_eval_set(tier=tier, **args)
+        variants = [(None, None)]
         if tier == "typed" and not no_reader:
-            variants = [(None, None), ("lww", None), ("no_quarantine", None), ("shuffle_proofs", None)]
-        else:
-            variants = [(None, None)]
+            variants.extend((name, None) for name in names)
         res = _eval_variants_batch(
-            model, eval_set, variants, device, force_sequential=force_sequential,
+            model, eval_set, _directory_variants(variants, directory_bf16), device,
+            force_sequential=force_sequential,
         )
         for pos, batch in enumerate(eval_set):
             predicted, gold, selected_indices, *_ = res[(pos, 0)]
@@ -503,13 +542,9 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
                 probes["restoration"].add(batch, base_ok)
             elif case == "aliasing":
                 probes["aliasing"].add(batch, base_ok)
-            if no_reader:
-                for name in ("lww", "no_quarantine", "shuffle_proofs"):
-                    ablations[name].add(batch, base_ok)
-            else:
-                for v_idx, name in enumerate(("lww", "no_quarantine", "shuffle_proofs"), start=1):
-                    ap, ag, *_ = res[(pos, v_idx)]
-                    ablations[name].add(batch, ap == ag)
+            for v, name in enumerate(names, 1):
+                ap, ag, *_ = res[(pos, 0 if no_reader else v)]
+                ablations[name].add(batch, ap == ag)
         result[f"{tier}_tier"] = decisions.cell()
         metrics = {f"{key}_acc": mean(hits) if hits else None for key, hits in events.items()}
         for group, abstained in abstentions.items():
@@ -554,7 +589,7 @@ def _revision(model, device, args, ablations, *, force_sequential: bool = False)
     return result
 
 
-def _capacity(model, device, seed, quick):
+def _capacity(model, device, seed, quick, **options):
     from .benchmarks.f3_atms_revision import make_c3_capacity_sweep
 
     groups = {}
@@ -562,7 +597,7 @@ def _capacity(model, device, seed, quick):
     sizes, alphabet = ([4, 16], 16) if quick else ([16, 64, 256, 512, 1024], 2**32)
     for i in range(2 if quick else 32):
         for batch in make_c3_capacity_sweep(sizes, alphabet, seed + i):
-            predicted, gold, out = _answers(model, to_device(batch, device))
+            predicted, gold, out = _answers(model, to_device(batch, device), **options)
             key = batch.meta["N"], batch.meta["info_bits"], int(out.state_bits)
             groups.setdefault(key, []).append(predicted == gold)
     return [
@@ -573,10 +608,11 @@ def _capacity(model, device, seed, quick):
     ]
 
 
-def _long_probe(model, mixer, length, device):
+def _long_probe(model, mixer, length, device, *, start_offset: int = 0, forbid_wrap: bool = False):
     """Measure a full-length forward without document splits shortening the context."""
     try:
-        batch, = mixer.get_val_text_batches("fineweb_val", length, 1)
+        options = dict(start_offset=start_offset, forbid_wrap=forbid_wrap) if start_offset or forbid_wrap else {}
+        batch, = mixer.get_val_text_batches("fineweb_val", length, 1, **options)
         probe = to_device(replace(batch, doc_ids=None), device)
         out = model.forward_sample(probe)
         return bool(torch.isfinite(out.logits[:, -1]).all())
@@ -599,12 +635,31 @@ def _kv_mib(cfg, arm):
     return positions * 2 * cfg.n_kv_heads * cfg.head_dim * 2 / 2**20
 
 
+def _family_manifest(args, f1, f2, f3):
+    """Record the ordered parent families, counting paired conditions only once."""
+    manifest = {"split": args["split"], "eval_benchmark_seed": args["seed"],
+                "n_families": args["n_families"]}
+    panels = {
+        "f1_std": f1["std"], "f1_reord": f1["reord"], "f1_depth3_4": f1["depth3_4"],
+        "f1_isolated": f1["isolated_access"], "f2": f2["M4"],
+        "f3_typed": f3["typed_tier"], "f3_learned": f3["learned_tier"],
+    }
+    for name, cell in panels.items():
+        ids = cell["family_ids"]
+        manifest[name] = {"count": len(ids), "sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest()}
+    return manifest
+
+
 @torch.inference_mode()
 def evaluate_model(
     model, cfg: ModelConfig, data_dir, seed, arm, slot_id, train_meta,
     n_eval_families=512, n_text_batches=16, allow_synthetic_text=False, quick_smoke=False,
     _force_sequential=False, eval_benchmark_seed: int = EVAL_BENCHMARK_SEED,
     run_long_probes: bool = True, benchmark_split: str = "eval",
+    strict_na_unsupported: bool = False, text_val_offsets: dict[str, int] | None = None,
+    long_probe_offsets: dict[int, int] | None = None, forbid_text_wrap: bool = False,
+    directory_bf16: bool = False, skip_f1_depth3_4: bool = False, config_id: str | None = None,
+    synthetic_val_tokens: int = 0,
 ) -> dict[str, Any]:
     """Evaluate a slot in place and restore its previous training mode."""
     from .data_mix import RegimeSDataMixer
@@ -618,6 +673,7 @@ def evaluate_model(
     mixer = RegimeSDataMixer(
         data_dir, cfg, TrainConfig(), eval_benchmark_seed,
         allow_synthetic_text_for_unit_test=allow_synthetic_text,
+        **({"synthetic_val_tokens": synthetic_val_tokens} if synthetic_val_tokens else {}),
     )
     device = next(model.parameters()).device
     cuda = device.type == "cuda"
@@ -627,34 +683,53 @@ def evaluate_model(
         "payload_budget_2": "M4", "lww": "typed_tier", "no_quarantine": "typed_tier",
         "shuffle_proofs": "typed_tier",
     }
-    ablations = {name: _Families() for name in panels}
     no_reader = hasattr(model, "reader") and model.reader is None
-    c1_competing = getattr(model, "arm", None) in ("c1_sparse", "c1_diff")
+    c1_competing = getattr(model, "arm", arm) in ("c1_sparse", "c1_diff")
+    unsupported = set()
+    if strict_na_unsupported:
+        if no_reader:
+            unsupported = set(panels)
+        elif c1_competing:
+            unsupported = {"no_binding", "force_k16", "payload_budget_2"}
+        elif arm == "direct_ptr":
+            unsupported = {"no_binding", "force_k16"}
+        elif arm == "c2_fixed":
+            unsupported = {"force_k16"}
+    ablations = {name: _Families() for name in panels if name not in unsupported}
+    directory_options = {"directory_bf16": True} if directory_bf16 else {}
+    batch_options = dict(force_sequential=_force_sequential, **directory_options)
     was_training = model.training
     model.eval()
     try:
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
             length = min(128 if quick_smoke else 4096, cfg.max_seq_len)
-            lm, text = _text_eval(model, mixer, cfg, device, length, n_text_batches)
+            lm, text = _text_eval(model, mixer, cfg, device, length, n_text_batches,
+                                  offsets=text_val_offsets, forbid_wrap=forbid_text_wrap)
             g0 = _causality(model, cfg, text)
-            f1, isolated = _binding(model, device, args, ablations, force_sequential=_force_sequential)
+            f1, isolated = _binding(model, device, args, ablations, skip_f1_depth3_4=skip_f1_depth3_4,
+                                    **batch_options)
             if arm == "c4_rtr":
-                _payload_probe(model, isolated, g0)
-            g1 = _replay(model, (text, isolated), bf16)
+                _payload_probe(model, isolated, g0, **directory_options)
+            g1 = _replay(model, (text, isolated), bf16, **directory_options)
             g1["applicable"] = arm not in ("full_causal", "swa_256")
-            f2 = _interference(model, device, args, ablations, force_sequential=_force_sequential)
-            if (no_reader or c1_competing) and not _force_sequential:
+            f2 = _interference(model, device, args, ablations, **batch_options)
+            if strict_na_unsupported and (no_reader or c1_competing):
+                f2_controlled = {"status": "N/A", "applicable": False,
+                                 "reason": "no_single_record_oracle_route_intervention"}
+            elif (no_reader or c1_competing) and not _force_sequential:
                 f2_controlled = copy.deepcopy(f2)
             else:
-                f2_controlled = _interference(
-                    model, device, args, ablations, controlled=True, force_sequential=_force_sequential,
-                )
-            f3 = _revision(model, device, args, ablations, force_sequential=_force_sequential)
+                f2_controlled = _interference(model, device, args, ablations, controlled=True, **batch_options)
+            f3 = _revision(model, device, args, ablations, **batch_options)
             f3["c3_chi_sweep"] = _capacity(
                 model, device, eval_benchmark_seed, quick_smoke or cfg.max_seq_len < 4096,
+                **directory_options,
             )
             long_context = {
-                f"eval_{k}k_ok": _long_probe(model, mixer, k * 1024, device) if run_long_probes else None
+                f"eval_{k}k_ok": _long_probe(
+                    model, mixer, k * 1024, device, start_offset=(long_probe_offsets or {}).get(k * 1024, 0),
+                    forbid_wrap=forbid_text_wrap,
+                ) if run_long_probes else None
                 for k in (16, 32)
             }
     finally:
@@ -682,14 +757,17 @@ def evaluate_model(
     return {
         "slot_id": slot_id, "arm": arm, "seed": seed, "train_meta": train_meta,
         "eval_benchmark_seed": eval_benchmark_seed,
+        "family_manifest": _family_manifest(args, f1, f2, f3),
+        "directory_bf16": directory_bf16,
+        **({"config_id": config_id} if config_id is not None else {}),
         "is_diagnostic_canary": train_meta.get("is_diagnostic_canary", train_meta.get("hot_canary", False)),
         **{key: train_meta[key] for key in ("planned_total_updates", "projected_full_gpu_h")
            if key in train_meta},
         "lm_eval": lm, "gate_g0_causality": g0, "gate_g1_replay": g1,
         "f1_binding": f1, "f2_interference": f2, "f2_interference_controlled": f2_controlled,
         "f3_atms": f3,
-        "ablations": {name: dict(values.cell(), panel=panels[name])
-                      for name, values in ablations.items()},
+        "ablations": {name: _na_cell() if name in unsupported else dict(ablations[name].cell(), panel=panel)
+                      for name, panel in panels.items()},
         "systems": systems,
     }
 
