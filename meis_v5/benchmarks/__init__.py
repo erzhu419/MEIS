@@ -76,16 +76,14 @@ def make_sample(
     mask[:, -len(answer):] = True
     docs = torch.zeros_like(inputs)
     docs[:, :pad] = -1
-    positions = torch.arange(seq_len).unsqueeze(0)
-    positions[:, pad:] -= pad
     if memory.isolate_query_segment:
         # Reset the lower encoder too, even when the query shares a physical chunk.
         docs[:, start:] = 1
-        positions[:, start:] -= start - pad
         targets[:, start - 1] = -100
     metadata = {"family_id": family_id, **(meta or {})}
     return BatchSample(
         kind=kind, input_ids=inputs, target_ids=targets, answer_mask=mask,
-        doc_ids=docs, boundary_pos=positions % chunk_size, family_id=family_id,
+        doc_ids=docs, boundary_pos=torch.arange(seq_len).unsqueeze(0) % chunk_size,
+        family_id=family_id,
         memory=replace(memory, query_start_idx=start, meta=metadata), meta=metadata,
     )

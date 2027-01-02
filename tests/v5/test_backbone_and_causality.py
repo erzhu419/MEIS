@@ -14,6 +14,9 @@ from meis_v5.atms import (
     evaluate_graph_eligibility,
 )
 from meis_v5.backbone import SharedBackbone
+from meis_v5.benchmarks.f1_binding import make_f1_isolated_access_sample, make_f1_sample
+from meis_v5.benchmarks.f2_interference import CONDITIONS, make_f2_sample
+from meis_v5.benchmarks.f3_atms_revision import make_f3_sample
 from meis_v5.config import (
     ALL_ARMS,
     ANS_ID,
@@ -182,6 +185,178 @@ def test_gate_g0_c4_counterfactual_invariance():
     ids[:, start + 3] += 1
     later = model.forward_sample(replace(sample, input_ids=ids))
     assert torch.equal(later.logits[:, :start + 3], out.logits[:, :start + 3])
+
+
+@pytest.mark.parametrize("arm", ALL_ARMS)
+@torch.no_grad()
+def test_generated_query_reset_by_arm(arm):
+    cfg = ModelConfig.tiny()
+    model = build_model(arm, cfg).eval()
+    for make in (make_f1_sample, make_f1_isolated_access_sample, make_f2_sample, make_f3_sample):
+        sample = make(41, chunk_size=cfg.chunk_size)
+        start = sample.memory.query_start_idx
+        raw = sample.input_ids.clone()
+        raw[:, :start] ^= 1
+        out = model(sample)
+        other = model(replace(sample, input_ids=raw))
+        isolated = sample.memory.isolate_query_segment or arm not in ("full_causal", "swa_256", "local4_swa12")
+        assert torch.equal(out.logits[:, start:], other.logits[:, start:]) == isolated
+
+
+@torch.no_grad()
+def test_c4_generated_m6_competitor_substitution():
+    model = build_model("c4_rtr", ModelConfig.tiny()).eval()
+    sample = make_f2_sample(27, split="eval", condition="M6", chunk_size=16)
+    start = sample.memory.query_start_idx
+    assert not sample.memory.isolate_query_segment
+    assert not torch.equal(sample.input_ids[:, :start], sample.cf_input_ids[:, :start])
+    assert sum(a != b for a, b in zip(sample.memory.records, sample.cf_memory.records)) == 15
+    # The controlled pair replaces every competitor while keeping the authorized value fixed.
+    twin = replace(sample, input_ids=sample.cf_input_ids, memory=sample.cf_memory)
+    out = model(sample, ablation="oracle_route")
+    other = model(twin, ablation="oracle_route")
+    selected, = out.selected_terminal_indices
+    assert sample.memory.records[selected].record_id in sample.memory.valid_terminal_ids
+    assert (out.logits[:, start:] - other.logits[:, start:]).abs().max().item() == 0.0
+
+    # A learned route can miss. Change every rejected value in both copies.
+    out = model(sample)
+    selected, = out.selected_terminal_indices
+    other = model(_mutate_generated(sample, set(range(16)) - {selected}))
+    assert out.selected_terminal_indices == other.selected_terminal_indices
+    assert (out.logits[:, start:] - other.logits[:, start:]).abs().max().item() == 0.0
+
+
+def _mutate_generated(sample, indices):
+    raw = sample.input_ids.clone()
+    records = list(sample.memory.records)
+    markers = (raw[0] == REC_VAL_ID).nonzero().flatten().tolist()
+    assert indices and len(markers) == len(records)
+    for i in indices:
+        start = markers[i] + 1
+        payload = records[i].payload_token_ids
+        span = raw[0, start:start + len(payload)]
+        assert tuple(span.tolist()) == payload
+        span ^= 1
+        records[i] = replace(records[i], payload_token_ids=tuple(span.tolist()))
+    return replace(sample, input_ids=raw, memory=replace(sample.memory, records=tuple(records)))
+
+
+@pytest.mark.parametrize("case,all_revoked", [("version_replacement", False), ("chain", True)])
+@torch.no_grad()
+def test_c4_generated_f3_revoked_substitution(case, all_revoked):
+    model = build_model("c4_rtr", ModelConfig.tiny()).eval()
+    sample = make_f3_sample(27, split="eval", case=case, step=2, chunk_size=16)
+    start = sample.memory.query_start_idx
+    revoked = {i for i, live in enumerate(sample.memory.eligible_mask) if not live}
+    assert (len(revoked) == len(sample.memory.records)) == all_revoked
+    out = model(sample)
+    other = model(_mutate_generated(sample, revoked))
+    assert len(out.selected_terminal_indices) == (0 if all_revoked else 1)
+    assert out.selected_terminal_indices == other.selected_terminal_indices
+    assert (out.logits[:, start:] - other.logits[:, start:]).abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("arm", ["c1_sparse", "c1_diff", "direct_ptr", "c2_fixed", "c4_rtr"])
+@torch.no_grad()
+def test_f2_competition_and_hard_scope(arm):
+    model = build_model(arm, ModelConfig.tiny()).eval()
+    competing = arm in ("c1_sparse", "c1_diff")
+    for condition in CONDITIONS:
+        sample = make_f2_sample(55, split="eval", condition=condition, chunk_size=16)
+        records = sample.memory.records
+        out = model(sample)
+        assert len(out.selected_terminal_indices) == (len(records) if competing else 1)
+        controlled = model(sample, ablation="oracle_route")
+        assert len(controlled.selected_terminal_indices) == len(out.selected_terminal_indices)
+        assert any(records[i].record_id in sample.memory.valid_terminal_ids
+                   for i in controlled.selected_terminal_indices)
+        if condition == "M7":
+            twin = replace(sample, input_ids=sample.cf_input_ids, memory=sample.cf_memory)
+            other = model(twin, ablation="oracle_route")
+            assert any(twin.memory.records[i].record_id in twin.memory.valid_terminal_ids
+                       for i in other.selected_terminal_indices)
+            # Compare at <ans>, before a different gold prefix could reveal the swap.
+            pos = sample.answer_mask[0].nonzero()[0, 0]
+            assert not torch.equal(controlled.logits[:, pos], other.logits[:, pos])
+        if condition == "M4":
+            assert len(model(sample, payload_budget=2).selected_terminal_indices) == (16 if competing else 2)
+            assert len(model(sample, ablation="force_k16").selected_terminal_indices) == 16
+            if competing:
+                twin = _mutate_generated(sample, {i for i, r in enumerate(records)
+                                                   if r.record_id not in sample.memory.valid_terminal_ids})
+                assert not torch.equal(out.logits[sample.answer_mask], model(twin).logits[sample.answer_mask])
+
+
+@pytest.mark.parametrize("make", [make_f1_sample, make_f1_isolated_access_sample])
+@torch.no_grad()
+def test_generated_f1_physical_header_inspections(make):
+    sample = make(18, split="eval", chunk_size=16)
+    totals = {}
+    for arm in ("direct_ptr", "c2_fixed", "c4_rtr"):
+        model = build_model(arm, ModelConfig.tiny()).eval()
+        rows = []
+        model.reader.addr.register_forward_pre_hook(lambda module, args: rows.append(len(args[0])))
+        out = model(sample)
+        info = out.extras
+        assert rows == ([8, 8] if arm == "c4_rtr" else [16])
+        assert len(out.valid_logits) == len(out.valid_targets) == sum(rows)
+        assert info["inspected_headers_pass1"] == rows[0]
+        assert info["inspected_headers_pass2_new"] == sum(rows[1:])
+        if arm == "c4_rtr":
+            assert info["inspected_headers_pass2"] == 8
+            assert set(info["pass1_indices"]).isdisjoint(info["pass2_indices"])
+        elif arm == "c2_fixed":
+            assert len(info["shortlist"]) == 16
+            assert set(info["pass2_indices"]) <= set(info["shortlist"])
+        else:
+            assert info["inspected_headers_pass2"] == 0
+        totals[arm] = info["inspected_headers_total"]
+    assert totals["c4_rtr"] == totals["c2_fixed"] == totals["direct_ptr"] == 16
+
+
+def test_c4_bucket_miss_has_dense_supervision_without_label_peeking():
+    model = build_model("c4_rtr", ModelConfig.tiny())
+    sample = make_f1_isolated_access_sample(31, chunk_size=16)
+    with torch.no_grad():
+        original = model(sample)
+    unseen = next(r.record_id for i, r in enumerate(sample.memory.records)
+                  if r.is_terminal_record and i not in original.extras["pass2_indices"])
+    b = sample.memory.records[original.selected_binding_idx].record_id
+    memory = replace(sample.memory, valid_binding_ids=(b,), valid_terminal_ids=(unseen,),
+                     valid_paths=((b, unseen),))
+    out = model(replace(sample, memory=memory))
+    assert torch.equal(original.logits, out.logits)
+    assert original.extras["pass2_indices"] == out.extras["pass2_indices"]
+    assert out.extras["inspected_headers_total"] == 16
+    p = out.extras["bucket_probs"][1 - out.extras["bucket_index"]]
+    torch.testing.assert_close(out.route_loss, -(_probs(out, 1)[out.selected_binding_idx] * p).log())
+    out.route_loss.backward()
+    for layer in (model.reader.q1, model.reader.q2, model.reader.binding, model.reader.addr):
+        assert layer.weight.grad.isfinite().all()
+        assert layer.weight.grad.abs().sum() > 0
+
+
+@torch.no_grad()
+def test_f1_continuation_links_reach_the_conditional_address():
+    model = build_model("c4_rtr", ModelConfig.tiny()).eval()
+    sample = make_f1_sample(52, split="eval", depth=4, chunk_size=16)
+    # Hold the selected root and the candidate set fixed, and exchange the
+    # final public links on the two paths. No value is changed.
+    out = model(sample, ablation="oracle_route")
+    records = list(sample.memory.records)
+    source = records[out.selected_binding_idx].entity_id
+    edges = [i for i in out.extras["pass1_indices"] if records[i].entity_id != source]
+    sources = {records[i].entity_id for i in edges}
+    a, b = [i for i in edges if records[i].binding_key not in sources]
+    for i, dst in ((a, records[b]), (b, records[a])):
+        records[i] = replace(records[i], binding_key=dst.binding_key,
+                             header_token_ids=records[i].header_token_ids[:-1] + dst.header_token_ids[-1:])
+    twin = replace(sample, memory=replace(sample.memory, records=tuple(records)))
+    other = model(twin, ablation="oracle_route")
+    assert out.selected_binding_idx == other.selected_binding_idx
+    assert out.extras["pass2_indices"] == other.extras["pass2_indices"]
+    assert not torch.equal(out.pass2_probs, other.pass2_probs)
 
 
 def test_gate_g0_c1_diff_quarantine_zero_grad():

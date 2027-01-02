@@ -16,6 +16,8 @@ import torch.nn.functional as F
 from .config import REC_VAL_ID, ModelConfig, TrainConfig
 from .contracts import BatchSample, ForwardOutput
 
+EVAL_BENCHMARK_SEED = 202601
+
 
 def to_device(sample: BatchSample, device: torch.device) -> BatchSample:
     """Move tensor fields, leaving host-side records and graph metadata intact."""
@@ -30,6 +32,7 @@ def counterfactual(sample: BatchSample) -> BatchSample:
         sample,
         input_ids=sample.input_ids if sample.cf_input_ids is None else sample.cf_input_ids,
         memory=sample.cf_memory or sample.memory,
+        meta={**sample.meta, **sample.cf_memory.meta} if sample.cf_memory else sample.meta,
         cf_input_ids=None, cf_memory=None, cf_preserves_answer=False,
     )
 
@@ -150,7 +153,8 @@ def _payload_probe(model, sample, g0):
         return
     twin = replace(sample, input_ids=raw, memory=replace(sample.memory, records=tuple(records)))
     other = model.forward_sample(twin)
-    diff = (out.logits[sample.answer_mask] - other.logits[sample.answer_mask]).abs().max().item()
+    start = sample.memory.query_start_idx
+    diff = (out.logits[:, start:] - other.logits[:, start:]).abs().max().item()
     g0["rejected_payload_max_abs_diff"] = diff
     g0["pass"] &= diff == 0 and out.selected_terminal_indices == other.selected_terminal_indices
 
@@ -217,27 +221,28 @@ def _binding(model, device, args, ablations):
     return result, to_device(isolated[0], device)
 
 
-def _interference(model, device, args, ablations):
+def _interference(model, device, args, ablations, *, controlled=False):
     from .benchmarks.f2_interference import generate_f2_eval_set
 
     cells = {f"M{i}": _Families() for i in range(1, 8)}
     original = {k: _Families() for k in ("M6", "M7")}
     sensitivity, lambdas = [], []
-    for batch in generate_f2_eval_set(**args):
+    options = {"ablation": "oracle_route"} if controlled else {}
+    for batch in generate_f2_eval_set(**args, retrieval_controlled=controlled):
         sample = to_device(batch, device)
         key = sample.meta["condition"]
-        predicted, gold, out = _answers(model, sample, decode=key == "M6")
+        predicted, gold, out = _answers(model, sample, decode=key == "M6", **options)
         correct = predicted == gold
         if out.distractor_sensitivity is not None:
             sensitivity.append(out.distractor_sensitivity.float().mean().item())
         if out.diff_lambda is not None:
             lambdas.append(float(out.diff_lambda))
-        if key == "M4":
+        if key == "M4" and not controlled:
             _ablate(model, sample, "force_k16", ablations)
             _ablate(model, sample, "payload_budget_2", ablations)
         if key in original:
             original[key].add(sample, correct)
-            twin, _, _ = _answers(model, counterfactual(sample), decode=key == "M6")
+            twin, _, _ = _answers(model, counterfactual(sample), decode=key == "M6", **options)
             if key == "M6":
                 correct = predicted == twin
             else:
@@ -361,9 +366,10 @@ def evaluate_model(
         n_text_batches = min(2, n_text_batches)
     if min(n_eval_families, n_text_batches) < 1:
         raise ValueError("Evaluation needs at least one family and one text batch")
-    args = dict(split="eval", n_families=n_eval_families, cfg=cfg, seed=seed)
+    args = dict(split="eval", n_families=n_eval_families, cfg=cfg, seed=EVAL_BENCHMARK_SEED)
     mixer = RegimeSDataMixer(
-        data_dir, cfg, TrainConfig(), seed, allow_synthetic_text_for_unit_test=allow_synthetic_text,
+        data_dir, cfg, TrainConfig(), EVAL_BENCHMARK_SEED,
+        allow_synthetic_text_for_unit_test=allow_synthetic_text,
     )
     device = next(model.parameters()).device
     cuda = device.type == "cuda"
@@ -387,8 +393,11 @@ def evaluate_model(
             g1 = _replay(model, (text, isolated), bf16)
             g1["applicable"] = arm not in ("full_causal", "swa_256")
             f2 = _interference(model, device, args, ablations)
+            f2_controlled = _interference(model, device, args, ablations, controlled=True)
             f3 = _revision(model, device, args, ablations)
-            f3["c3_chi_sweep"] = _capacity(model, device, seed, quick_smoke or cfg.max_seq_len < 4096)
+            f3["c3_chi_sweep"] = _capacity(
+                model, device, EVAL_BENCHMARK_SEED, quick_smoke or cfg.max_seq_len < 4096,
+            )
             long_context = {
                 f"eval_{k}k_ok": _long_probe(model, mixer, k * 1024, device) for k in (16, 32)
             }
@@ -412,8 +421,13 @@ def evaluate_model(
     )
     return {
         "slot_id": slot_id, "arm": arm, "seed": seed, "train_meta": train_meta,
+        "eval_benchmark_seed": EVAL_BENCHMARK_SEED,
+        "is_diagnostic_canary": train_meta.get("is_diagnostic_canary", train_meta.get("hot_canary", False)),
+        **{key: train_meta[key] for key in ("planned_total_updates", "projected_full_gpu_h")
+           if key in train_meta},
         "lm_eval": lm, "gate_g0_causality": g0, "gate_g1_replay": g1,
-        "f1_binding": f1, "f2_interference": f2, "f3_atms": f3,
+        "f1_binding": f1, "f2_interference": f2, "f2_interference_controlled": f2_controlled,
+        "f3_atms": f3,
         "ablations": {name: dict(values.cell(), panel=panels[name])
                       for name, values in ablations.items()},
         "systems": systems,
@@ -442,7 +456,9 @@ def main(argv=None):
         model, cfg, args.data_dir, state["seed"], state["arm"], state["slot_id"], state["train_meta"],
         args.n_eval_families, args.n_text_batches, args.allow_synthetic_text, args.quick_smoke,
     )
-    path = args.out_json or args.out_dir / f"{state['slot_id']}_result.json"
+    filename = (f"canary_{state['arm']}_s{state['seed']}.json" if result["is_diagnostic_canary"]
+                else f"{state['slot_id']}_result.json")
+    path = args.out_json or args.out_dir / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 

@@ -22,6 +22,11 @@ CELLS = {
 }
 F1 = ("f1_std", "f1_reord", "f1_isolated")
 F2 = ("f2_M4", "f2_R_m")
+F2_PANELS = {
+    "f2_interference": "End-to-end",
+    "f2_interference_controlled": "Retrieval-controlled",
+}
+F2_METRICS = tuple(f"M{i}" for i in range(1, 8))
 PRIMARY = (
     ("c4_rtr", "direct_ptr", F1),
     ("c4_rtr", "c2_fixed", F1),
@@ -86,27 +91,7 @@ def _estimate(metric, means):
     return means[..., 0]
 
 
-def _contrast(matrix, left, right, metric, n_boot, rng):
-    clusters = defaultdict(list)
-    by_seed = {}
-    for seed, arms in matrix.items():
-        ordinary = arms.get("c1_sparse")
-        if left not in arms or right not in arms or (metric == "f2_R_m" and not ordinary):
-            continue
-        pairs = _pairs(metric, arms[left], arms[right], ordinary)
-        if not pairs:
-            continue
-        means = np.mean(list(pairs.values()), axis=0)
-        if metric == "f2_R_m" and means[1] < 0.05:
-            return {"status": "UNINFORMATIVE", "ordinary_gap": float(means[1]), "n_families": len(pairs)}
-        by_seed[str(seed)] = float(_estimate(metric, means))
-        for family, row in pairs.items():
-            clusters[family].append(row)
-    if not clusters:
-        return {"status": "MISSING"}
-
-    # Average repeated training seeds within a family before resampling it.
-    x = np.array([np.mean(clusters[i], axis=0) for i in sorted(clusters)])
+def _paired_interval(metric, x, n_boot, rng):
     n = len(x)
     samples = np.empty(n_boot)
     for start in range(0, n_boot, 512):
@@ -115,15 +100,53 @@ def _contrast(matrix, left, right, metric, n_boot, rng):
         block[:] = _estimate(metric, x[indices].mean(axis=1))
     # Recovery is interpretable only with a positive resampled ordinary gap.
     valid = samples[np.isfinite(samples)]
+    return (np.quantile(valid, [0.025, 0.975]).tolist() if len(valid) else None), len(valid)
+
+
+def _contrast(matrix, left, right, metric, n_boot, rng):
+    clusters = defaultdict(list)
+    by_seed, rows = {}, {}
+    for seed, arms in matrix.items():
+        required = [left, right]
+        if metric == "f2_R_m":
+            required.append("c1_sparse")
+        if not all(arm in arms for arm in required):
+            continue
+        # Older evaluations generated worlds with the training seed. Match the
+        # world generator as well as the training seed before joining family IDs.
+        worlds = {arms[arm].get("eval_benchmark_seed", seed) for arm in required}
+        if len(worlds) != 1:
+            continue
+        world, = worlds
+        pairs = _pairs(metric, arms[left], arms[right], arms.get("c1_sparse"))
+        if not pairs:
+            continue
+        rows[str(seed)] = np.array([pairs[i] for i in sorted(pairs)])
+        means = rows[str(seed)].mean(axis=0)
+        if metric == "f2_R_m" and means[1] < 0.05:
+            return {"status": "UNINFORMATIVE", "ordinary_gap": float(means[1]), "n_families": len(pairs)}
+        by_seed[str(seed)] = float(_estimate(metric, means))
+        for family, row in pairs.items():
+            clusters[world, family].append(row)
+    if not clusters:
+        return {"status": "MISSING"}
+
+    # Replicates of the same world form a single bootstrap and sign-test unit.
+    x = np.array([np.mean(clusters[i], axis=0) for i in sorted(clusters)])
+    ci, valid = _paired_interval(metric, x, n_boot, rng)
+    ci_by_seed = {
+        s: ci if len(rows) == 1 else _paired_interval(metric, data, n_boot, rng)[0]
+        for s, data in rows.items()
+    }
     signs = x[:, 0]
     if metric == "ppl_ratio":
         signs = x[:, 2] / x[:, 3] - x[:, 0] / x[:, 1]
     wins, losses = int((signs > 0).sum()), int((signs < 0).sum())
     return {
-        "status": "OK", "by_seed": by_seed, "n_families": n,
+        "status": "OK", "by_seed": by_seed, "ci95_by_seed": ci_by_seed,
+        "n_families": len(x), "n_families_by_seed": {s: len(data) for s, data in rows.items()},
         "estimate": float(_estimate(metric, x.mean(axis=0))),
-        "ci95": np.quantile(valid, [0.025, 0.975]).tolist() if len(valid) else None,
-        "valid_bootstraps": len(valid), "wins": wins, "losses": losses,
+        "ci95": ci, "valid_bootstraps": valid, "wins": wins, "losses": losses,
         "p_raw": _sign_test(wins, losses),
     }
 
@@ -270,9 +293,10 @@ def _gates(matrix, contrasts, hours, missing):
         forecast = hours["overhead"]
         for run in runs:
             meta = run.get("train_meta", {})
-            tokens = meta.get("updates", TrainConfig.updates) * meta.get(
-                "global_tokens_per_update", TrainConfig.global_tokens_per_update
+            planned = run.get(
+                "planned_total_updates", meta.get("planned_total_updates", TrainConfig.updates)
             )
+            tokens = planned * meta.get("global_tokens_per_update", TrainConfig.global_tokens_per_update)
             forecast += tokens / run["systems"]["final_32_tokens_per_sec"] / 3600
         gates["G6"] = _verdict(
             peak < 10.8 and max(forecast, hours["total"]) <= 24,
@@ -307,11 +331,15 @@ def aggregate(results_dir: Path, overhead_gpu_h=4.0, n_boot=10_000, seed=501):
             missing.append(sid)
             continue
         r = json.loads(path.read_text(encoding="utf-8"))
+        meta = r.get("train_meta", {})
+        if r.get("is_diagnostic_canary") or meta.get("is_diagnostic_canary") or meta.get("hot_canary"):
+            diagnostics.append(sid)
+            missing.append(sid)
+            continue
         if (r["slot_id"], r["arm"], r["seed"]) != (sid, spec.arm, spec.seed):
             raise ValueError(f"{path} does not match its registered slot, arm and seed")
         matrix[spec.seed][spec.arm] = r
-        meta = r.get("train_meta", {})
-        if meta.get("hot_canary") or meta.get("tiny"):
+        if meta.get("tiny"):
             diagnostics.append(sid)
         system = r["systems"]
         training += system["train_wall_sec"] / 3600
@@ -320,6 +348,15 @@ def aggregate(results_dir: Path, overhead_gpu_h=4.0, n_boot=10_000, seed=501):
             peak_vram_mib=system["peak_vram_mib"], tokens_per_sec=system["final_32_tokens_per_sec"],
             **{key: r[suite][cell]["acc"] for key, (suite, cell) in CELLS.items()},
         )
+        for name in F2_PANELS:
+            if name in r:
+                panel = r[name]
+                slot[name] = {
+                    **{k: panel[k]["acc"] for k in F2_METRICS if k in panel},
+                    "D_m": panel["D_m"],
+                    "distractor_sensitivity": panel.get("distractor_sensitivity"),
+                    "diff_lambda": panel.get("diff_lambda"),
+                }
     hours = {"overhead": overhead_gpu_h, "training": training, "total": overhead_gpu_h + training}
     contrasts = _contrasts(matrix, n_boot, seed)
     gates, switches, recovery = _gates(matrix, contrasts, hours, missing)
@@ -341,18 +378,33 @@ def _markdown(summary):
         f"= **{hours['total']:.3f} GPU-h** for available slots.", "",
     ]
     if summary["diagnostic_slots"]:
-        lines += ["Exploratory only. Tiny or canary runs include " + ", ".join(summary["diagnostic_slots"]) + ".", ""]
+        lines += ["Diagnostic slots include " + ", ".join(summary["diagnostic_slots"])
+                  + ". Canary results are excluded from graduation gates.", ""]
     lines += [
-        "| Slot | Arm | Seed | FineWeb PPL | F1 std | Reordered | Isolated | M4 | M5 − M4 | F3 learned |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Slot | Arm | Seed | FineWeb PPL | F1 std | Reordered | Isolated | F3 learned |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for sid, r in summary["slots"].items():
         prefix = f"| {sid} | {r['arm']} | {r['seed']} |"
         if r["status"] == "MISSING":
-            lines.append(prefix + " MISSING | — | — | — | — | — | — |")
+            lines.append(prefix + " MISSING | — | — | — | — |")
         else:
-            keys = (*F1, "f2_M4", "D_m", "f3_learned")
+            keys = (*F1, "f3_learned")
             lines.append(prefix + f" {r['ppl']:.2f} |" + "".join(f" {r[k]:.2%} |" for k in keys))
+    lines += [
+        "", "## F2 interference", "",
+        "M6 measures invariance and M7 requires joint correctness after the authority swap. "
+        "G4 uses the end-to-end panel.", "",
+        "| Slot | Panel | M1 | M2 | M3 | M4 | M5 | M6 | M7 | M5 − M4 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for sid, r in summary["slots"].items():
+        if r["status"] == "MISSING":
+            continue
+        for panel, label in F2_PANELS.items():
+            values = r.get(panel, {})
+            cells = [f"{values[k]:.2%}" if k in values else "—" for k in (*F2_METRICS, "D_m")]
+            lines.append(f"| {sid} | {label} | " + " | ".join(cells) + " |")
     lines += [
         "", "## Decisions", "",
         "F1–F3 and G2–G5 use seed 501. G7 examines both paired seeds.", "",
@@ -370,17 +422,23 @@ def _markdown(summary):
         "", f"With 0/512 errors in independent families, the one-sided 95% upper error bound is "
         f"{summary['zero_error_upper_95_512']:.2%}.", "",
         "## Primary paired contrasts", "",
-        "| Contrast | Estimate | 95% CI | Families | Wins / losses | Exact p | Holm p |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Contrast | Seed 501 (95% CI) | Seed 502 (95% CI) | Pooled (95% CI) | Families | Wins / losses | Exact p | Holm p |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
+
+    def estimate(value, ci):
+        interval = f"[{ci[0]:.4f}, {ci[1]:.4f}]" if ci else "—"
+        return f"{value:.4f} {interval}"
+
     for key, r in summary["contrasts"].items():
         label = key.replace("_vs_", " vs ").replace(".", " · ")
         if r["status"] != "OK":
-            lines.append(f"| {label} | {r['status']} | — | — | — | — | — |")
+            lines.append(f"| {label} | — | — | {r['status']} | — | — | — | — |")
             continue
-        ci = r["ci95"]
-        interval = f"[{ci[0]:.4f}, {ci[1]:.4f}]" if ci else "—"
-        lines.append(f"| {label} | {r['estimate']:.4f} | {interval} | {r['n_families']} | "
+        per_seed = [estimate(r["by_seed"][s], r["ci95_by_seed"][s]) if s in r["by_seed"] else "—"
+                    for s in ("501", "502")]
+        pooled = estimate(r["estimate"], r["ci95"])
+        lines.append(f"| {label} | {per_seed[0]} | {per_seed[1]} | {pooled} | {r['n_families']} | "
                      f"{r['wins']} / {r['losses']} | {r['p_raw']:.4g} | {r['p_holm']:.4g} |")
     lines += [
         "", "Estimates are first minus second in proportion units, except for the FineWeb PPL ratio "

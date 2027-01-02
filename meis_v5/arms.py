@@ -153,6 +153,7 @@ class _ValueAttention(nn.Module):
 
     def forward(
         self, query: Tensor, values: Tensor, eligible: Tensor, distractors: Tensor | None = None,
+        log_prior: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         def heads(x: Tensor) -> Tensor:
             return x.unflatten(-1, (self.heads, -1)).transpose(-3, -2)
@@ -160,13 +161,16 @@ class _ValueAttention(nn.Module):
         q, k, v = heads(self.q(query)), heads(self.k(values)), heads(self.v(values))
         sensitivity = None
         if self.diff_lambda is None:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=eligible[..., None, None, :])
+            mask = eligible if log_prior is None else log_prior.masked_fill(~eligible, -torch.inf)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[..., None, None, :])
         else:
             q1, q2 = q.chunk(2, -1)
             k1, k2 = k.chunk(2, -1)
 
             def weights(q: Tensor, k: Tensor) -> Tensor:
                 scores = q @ k.transpose(-1, -2) / sqrt(q.size(-1))
+                if log_prior is not None:
+                    scores = scores + log_prior[..., None, None, :]
                 return _masked_log_probs(scores, eligible[..., None, None, :]).exp()
 
             alpha = weights(q1, k1) - self.diff_lambda * weights(q2, k2)
@@ -243,118 +247,200 @@ class _MemoryReader(nn.Module):
             first = self.q2(q) + self.binding(F.silu(first))
         return first
 
+    @staticmethod
+    def _binding_vectors(records, bindings, keys, allowed):
+        """Include public continuation links from the same inspected binding set."""
+        links = {records[i].entity_id: i for i in bindings
+                 if allowed[i] and records[i].role == "binding"}
+        vectors = {}
+        for i in bindings:
+            path = [i]
+            while (link := links.get(records[path[-1]].binding_key)) is not None and link not in path:
+                path.append(link)
+            vectors[i] = keys[i]
+            for link in path[1:]:
+                vectors[i] = vectors[i] + keys[link]
+        return vectors
+
     def _resolve(
-        self, q: Tensor, keys: Tensor, memory: MemoryContext, ablation: str | None, k: int,
+        self, q: Tensor, embedding: nn.Embedding, sample: BatchSample, ablation: str | None, k: int,
     ) -> dict:
-        """Score the payload-blind directory, then gather only the hard read set."""
-        cfg, records = self.cfg, memory.records
+        """Open fine headers only after selecting a directory page."""
+        memory = sample.memory
+        records = memory.records
         verified, allowed = _permissions(memory, ablation)
-        scale = sqrt(cfg.address_dim)
-        z = (keys @ self.valid(q)).float() / scale
-        bias = (z.sigmoid() + 1e-6).log()
-        mask = torch.tensor(allowed, device=q.device)
-        first = self._first_query(q)
+        scale = sqrt(self.cfg.address_dim)
+        two_pass = self.arm in ("c4_rtr", "c2_fixed")
+        adaptive = self.arm == "c4_rtr"
+        competing = sample.kind == "f2_interference" and self.arm in ("c1_sparse", "c1_diff")
+        # F1 and F2 use the registered access limits even on a tiny decoder.
+        limits = ModelConfig if sample.kind in ("f1_binding", "f2_interference") else self.cfg
+        b_limit, t_limit = limits.binding_header_budget, limits.terminal_header_budget
+        budget = b_limit + t_limit
         bindings = memory.pass1_candidate_indices
         if bindings is None:
             bindings = tuple(i for i, r in enumerate(records) if r.is_binding_header or r.role == "binding")
         terminals = tuple(i for i, r in enumerate(records)
                           if r.is_terminal_record or r.role in ("terminal", "neutral", "distractor"))
-        budget = cfg.binding_header_budget + cfg.terminal_header_budget
-        extras = {}
-        out = dict(valid_logits=z, valid_targets=torch.tensor(verified, device=q.device, dtype=torch.float32),
-                   extras=extras)
+        oracle = ablation == "oracle_route" and not competing
+        if oracle:
+            # The diagnostic supplies a valid route directly, without a bucket search.
+            live = {r.record_id for i, r in enumerate(records) if allowed[i]}
+            oracle_b = set(memory.valid_binding_ids)
+            oracle_t = set(memory.valid_terminal_ids)
+            if two_pass and memory.valid_paths:
+                pair = next(((b, t) for b, t in memory.valid_paths if b in live and t in live), None)
+                oracle_b, oracle_t = ({pair[0]}, {pair[1]}) if pair else (set(), set())
 
-        def lookup(indices: tuple[int, ...], address: Tensor, limit: int) -> tuple[int, ...]:
-            """Retrieve eligible directory keys, then apply relevance within the budget."""
-            live = [i for i in indices if allowed[i]]
+        def directory(indices, limit):
+            # Keep spare slots for validity supervision on small, partly revoked histories.
+            indices = tuple(dict.fromkeys(indices))
             if ablation == "lww":
-                live.sort(key=lambda i: (records[i].epoch, records[i].physical_pos), reverse=True)
-                return tuple(live[:limit])
-            scores = (keys[live] @ address).float() / scale
-            chosen = scores.topk(min(len(live), limit)).indices
-            order = chosen[(scores[chosen] + bias[live][chosen]).argsort(descending=True)].tolist()
-            return tuple(live[i] for i in order)
+                indices = sorted(indices, key=lambda i: (records[i].epoch, records[i].physical_pos),
+                                 reverse=True)
+            elif oracle:
+                indices = sorted(indices, key=lambda i: records[i].record_id not in oracle_b | oracle_t)
+            elif len(indices) > limit:
+                indices = sorted(indices, key=lambda i: not allowed[i])
+            return tuple(indices[:limit])
 
-        def distribution(indices: tuple[int, ...], address: Tensor, stage: int) -> Tensor:
-            """Dense pre-pruning probabilities for supervision of every valid path."""
-            idx = list(indices)
-            scores = (keys[idx] @ address).float() / scale + bias[idx]
-            lp = _masked_log_probs(scores, mask[idx])
+        if adaptive:
+            initial = directory(bindings, b_limit)
+        elif two_pass and ablation != "force_k16":
+            initial = directory(bindings + terminals, budget)
+        else:
+            initial = directory(terminals + bindings, budget)
+        extras = {"shortlist": initial, "inspected_headers_pass1": len(initial)}
+        out = {"extras": extras}
+        first = self._first_query(q)
+        valid_query = self.valid(q)
+        mask = torch.tensor(allowed, device=q.device)
+        # A dual-role header may recur on the second pass. Reuse its fine key and score.
+        keys, validity = {}, {}
+
+        def inspect(indices):
+            fresh = tuple(i for i in indices if i not in keys)
+            if fresh:
+                encoded = self.encode_addresses(tuple(records[i] for i in fresh), embedding)
+                z = (encoded @ valid_query).float() / scale
+                keys.update(zip(fresh, encoded.unbind()))
+                validity.update(zip(fresh, z.unbind()))
+            return len(fresh)
+
+        def fine_scores(indices, address):
+            if not indices:
+                return address.new_empty((*address.shape[:-1], 0), dtype=torch.float32)
+            headers = torch.stack([keys[i] for i in indices])
+            z = torch.stack([validity[i] for i in indices])
+            scores = (address @ headers.T).float() / scale + (z.sigmoid() + 1e-6).log()
+            return _masked_log_probs(scores, mask[list(indices)])
+
+        def distribution(indices, address, stage):
+            lp = fine_scores(indices, address)
             extras[f"pass{stage}_indices"] = indices
             out[f"pass{stage}_probs"] = lp.exp()
-            return lp
+            order = range(len(indices)) if ablation == "lww" else lp.argsort(descending=True).tolist()
+            return lp, tuple(indices[j] for j in order if allowed[indices[j]])
 
-        # Learned directory scores support a dense training loss before the
-        # discrete lookup. Inspection and payload budgets apply to the hard path.
-        two_pass = self.arm in ("c4_rtr", "c2_fixed")
-        if self.arm == "c2_fixed":
-            shortlist = lookup(tuple(dict.fromkeys(bindings + terminals)), first, budget)
-            extras["shortlist"] = shortlist
-            bindings = tuple(i for i in bindings if i in shortlist)
-            terminals = tuple(i for i in terminals if i in shortlist)
-        elif self.arm == "c4_rtr":
-            shortlist = lookup(bindings, first, cfg.binding_header_budget)
-            extras["shortlist"] = shortlist
-
+        inspect(initial)
         binding_idx = None
+        conditional = first
         if two_pass:
-            log_b = distribution(bindings, first, 1)
-            binding_idx = next((i for i in shortlist if i in bindings), None)
-            if ablation == "oracle_route":
-                valid = set(memory.valid_binding_ids) | {b for b, _ in memory.valid_paths}
-                binding_idx = next((i for i in bindings if allowed[i] and records[i].record_id in valid), None)
+            bindings = tuple(i for i in initial if i in bindings)
+            log_b, ranked_b = distribution(bindings, first, 1)
+            binding_idx = next(iter(ranked_b), None)
+            if oracle:
+                binding_idx = next((i for i in ranked_b if records[i].record_id in oracle_b), None)
             out["selected_binding_idx"] = binding_idx
             base = self.q2(q)
             conditional = base
+            vectors = self._binding_vectors(records, bindings, keys, allowed)
             if binding_idx is not None and ablation != "no_binding":
-                conditional = base + self.binding(keys[binding_idx])
-            elif self.arm == "c2_fixed" and shortlist and not bindings and ablation != "no_binding":
-                # A terminal-only database can still refine its fixed shortlist.
-                idx = list(shortlist)
-                weights = ((keys[idx] @ first).float() / scale + bias[idx]).softmax(0)
-                summary = weights.to(keys.dtype) @ keys[idx]
-                conditional = base + self.binding(summary)
-            log_t = distribution(terminals, conditional, 2)
-            limit = cfg.terminal_header_budget if self.arm == "c4_rtr" else budget
-        else:
-            conditional, limit = first, budget
-            log_t = distribution(terminals, first, 1)
+                conditional = base + self.binding(vectors[binding_idx])
+            elif not adaptive and initial and not bindings and ablation != "no_binding":
+                weights = fine_scores(initial, first).exp()
+                headers = torch.stack([keys[i] for i in initial])
+                conditional = base + self.binding(weights.to(headers.dtype) @ headers)
 
-        ranked = lookup(terminals, conditional, 16 if ablation == "force_k16" else limit)
-        if not two_pass:
-            extras["shortlist"] = ranked
-        extras["terminal_shortlist"] = ranked
+        bucket_keys = None
+        bucket_of = {}
+        all_terminals = terminals
+        if adaptive:
+            if ablation == "lww" or oracle:
+                terminals = directory(terminals, t_limit)
+            elif len(terminals) > t_limit:
+                # The directory stores one centroid per page of public address tokens.
+                # No full header, validity score or supervision label enters this lookup.
+                live = sorted((i for i in terminals if allowed[i]),
+                              key=lambda i: records[i].header_token_ids[-1])
+                pages = [tuple(live[j:j + t_limit]) for j in range(0, len(live), t_limit)]
+                terminals = pages[0] if pages else ()
+                if len(pages) > 1:
+                    summaries = [tuple(records[i].header_token_ids[-1] for i in page) for page in pages]
+                    bucket_keys = self.q1(_pool_ids(summaries, embedding))
+                    bucket_logits = (conditional @ bucket_keys.T).float() / scale
+                    chosen = int(bucket_logits.argmax())
+                    terminals = pages[chosen]
+                    bucket_of = {records[i].record_id: j for j, page in enumerate(pages) for i in page}
+                    extras.update(bucket_index=chosen, bucket_probs=bucket_logits.softmax(-1))
+        else:
+            terminals = tuple(i for i in initial if i in terminals)
+
+        fresh = inspect(terminals)
+        inspected = tuple(sorted(keys))
+        extras.update(inspected_headers_pass2=len(terminals) if two_pass else 0,
+                      inspected_headers_pass2_new=fresh, inspected_headers_total=len(inspected),
+                      inspected_header_indices=inspected)
+        out["valid_logits"] = torch.stack([validity[i] for i in inspected]) if inspected else q.new_empty(0)
+        out["valid_targets"] = torch.tensor([verified[i] for i in inspected], device=q.device,
+                                            dtype=torch.float32)
+        log_t, ranked = distribution(terminals, conditional, 2 if two_pass else 1)
         if two_pass and bindings and binding_idx is None:
             ranked = ()
-        if ablation == "oracle_route":
-            valid = set(memory.valid_terminal_ids)
-            if two_pass and memory.valid_paths:
-                valid = {t for b, t in memory.valid_paths
-                         if binding_idx is not None and records[binding_idx].record_id == b}
-            ranked = tuple(i for i in terminals if allowed[i] and records[i].record_id in valid)
+        if competing:
+            k = 16
+            # A permutation of all values alone would erase the key swap in M7.
+            # Keep the learned header probability attached to each competing span.
+            extras["value_log_prior"] = log_t[[terminals.index(i) for i in ranked]]
+        elif ablation == "force_k16" and adaptive:
+            # Expand the value read without fine-scoring any additional headers.
+            ranked += tuple(i for i in all_terminals if allowed[i] and i not in ranked)
+        elif oracle:
+            ranked = tuple(i for i in ranked if records[i].record_id in oracle_t)
+        extras["terminal_shortlist"] = ranked
         out["selected_terminal_indices"] = ranked[:k]
 
-        # Only the objective below uses labels in the learned policy. Marginalize
-        # all successful paths, including paths through non-argmax bindings.
+        # Supervise every valid binding, not just the argmax. A missed page
+        # still teaches the conditional address where to look. On hits, add
+        # the within-page log probability using only the already open keys.
         tpos = {records[i].record_id: j for j, i in enumerate(terminals) if allowed[i]}
-        if two_pass and memory.valid_paths:
-            bpos = {records[i].record_id: j for j, i in enumerate(bindings) if allowed[i]}
-            pairs = [(bpos[b], tpos[t]) for b, t in dict.fromkeys(memory.valid_paths)
-                     if b in bpos and t in tpos]
-            if pairs:
-                bs, ts = map(list, zip(*pairs))
-                addresses = base.expand(len(bs), -1)
-                if ablation != "no_binding":
-                    addresses = addresses + self.binding(keys[[bindings[j] for j in bs]])
-                idx = list(terminals)
-                logits = (addresses @ keys[idx].T).float() / scale + bias[idx]
-                lp = _masked_log_probs(logits, mask[idx])
-                paths = log_b[bs] + lp[range(len(ts)), ts]
-                out["route_loss"] = -torch.logsumexp(paths, 0)
-        else:
-            targets = [tpos[t] for t in set(memory.valid_terminal_ids) if t in tpos]
-            if targets:
-                out["route_loss"] = -torch.logsumexp(log_t[targets], 0)
+        bpos = {records[i].record_id: j for j, i in enumerate(bindings) if allowed[i]}
+        pairs = [(bpos[b], t) for b, t in dict.fromkeys(memory.valid_paths)
+                 if b in bpos and (t in tpos or t in bucket_of)]
+        if two_pass and pairs:
+            bs, targets = zip(*pairs)
+            addresses = base.expand(len(bs), -1)
+            if ablation != "no_binding":
+                addresses = addresses + self.binding(torch.stack([vectors[bindings[j]] for j in bs]))
+            paths = log_b[list(bs)]
+            if bucket_keys is not None:
+                lp = F.log_softmax((addresses @ bucket_keys.T).float() / scale, -1)
+                paths = paths + lp[range(len(bs)), [bucket_of[t] for t in targets]]
+            lp = fine_scores(terminals, addresses)
+            terms = [paths[j] + lp[j, tpos[t]] for j, t in enumerate(targets) if t in tpos]
+            # Count a missed (binding, bucket) only once for aliases on that page.
+            missed = {(b, bucket_of[t]): paths[j] for j, (b, t) in enumerate(pairs) if t not in tpos}
+            out["route_loss"] = -torch.logsumexp(torch.stack([*terms, *missed.values()]), 0)
+        elif not two_pass or not memory.valid_paths or adaptive:
+            targets = set(memory.valid_terminal_ids)
+            terms = [log_t[tpos[t]] for t in targets if t in tpos]
+            if bucket_keys is not None:
+                log_page = bucket_logits.log_softmax(-1)
+                terms = [term + log_page[chosen] for term in terms]
+                terms.extend(log_page[j] for j in {bucket_of[t] for t in targets
+                                                  if t in bucket_of and t not in tpos})
+            if terms:
+                out["route_loss"] = -torch.logsumexp(torch.stack(terms), 0)
         return out
 
     def structured(
@@ -371,8 +457,7 @@ class _MemoryReader(nn.Module):
             anchor = max(start, read_at - 1)
         else:
             anchor = read_at = x.size(1) - 1
-        keys = self.encode_addresses(memory.records, backbone.embedding)
-        out = self._resolve(x[0, anchor], keys, memory, ablation, k)
+        out = self._resolve(x[0, anchor], backbone.embedding, sample, ablation, k)
         selected = [memory.records[i] for i in out["selected_terminal_indices"]]
         cross = self.cross_attention
         if cross.diff_lambda is not None:
@@ -390,7 +475,10 @@ class _MemoryReader(nn.Module):
             labels = [r.role == "distractor" or (bool(targets) and r.record_id not in targets)
                       for r in selected]
             distractors = torch.tensor(labels, device=x.device)[:, None].expand_as(keep)[keep]
-        delta, sensitivity = cross(x[0, read_at:], values, eligible, distractors)
+        prior = out["extras"].get("value_log_prior")
+        if prior is not None:
+            prior = prior[:, None].expand_as(keep)[keep]
+        delta, sensitivity = cross(x[0, read_at:], values, eligible, distractors, prior)
         if sample.doc_ids is not None:
             docs = sample.doc_ids[0, read_at:]
             delta = delta * (docs == docs[0]).unsqueeze(-1)
@@ -485,7 +573,9 @@ class _RegimeS(nn.Module):
     ) -> ForwardOutput:
         memory = sample.memory
         start = memory.query_start_idx if memory else 0
-        isolate = memory is not None and (memory.isolate_query_segment or self.ordered is not None)
+        isolate = memory is not None and (
+            memory.isolate_query_segment or self.reader is not None or self.ordered is not None
+        )
         if memory and not start:
             sep = (sample.input_ids[0] == QUERY_SEP_ID).nonzero()
             if sep.numel():

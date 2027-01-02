@@ -26,10 +26,11 @@ from .eval_regime_s import counterfactual, evaluate_model, to_device
 DIAGNOSTIC_STEPS = {1, 32, 64, 128, 256, 512}
 
 
-def learning_rate(step: int, cfg: TrainConfig) -> float:
+def learning_rate(step: int, cfg: TrainConfig, lr_total_updates: int | None = None) -> float:
     if step <= cfg.warmup_updates:
         return cfg.lr * step / cfg.warmup_updates
-    progress = (step - cfg.warmup_updates) / (cfg.updates - cfg.warmup_updates)
+    horizon = cfg.updates if lr_total_updates is None else lr_total_updates
+    progress = (step - cfg.warmup_updates) / (horizon - cfg.warmup_updates)
     return cfg.min_lr + (cfg.lr - cfg.min_lr) * (1 + math.cos(math.pi * progress)) / 2
 
 
@@ -102,7 +103,7 @@ def _gradient_report(grads):
     return {"norms": norms, "cosines": cosines}
 
 
-def _update(model, optimizer, samples, step, cfg, device, bf16, diagnose):
+def _update(model, optimizer, samples, step, cfg, device, bf16, diagnose, lr):
     # Token denominators are known before forwarding. Route and validity sizes
     # depend on model outputs, so accumulate their gradients separately until
     # the last sequence. Never retain graphs across microbatches.
@@ -165,7 +166,6 @@ def _update(model, optimizer, samples, step, cfg, device, bf16, diagnose):
             else:
                 p.grad.add_(g, alpha=weights[name])
     grads.clear()
-    lr = learning_rate(step, cfg)
     for group in optimizer.param_groups:
         group["lr"] = lr
     norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip, error_if_nonfinite=True)
@@ -247,6 +247,8 @@ def _parse_args(argv):
     parser.add_argument("--ckpt-dir", type=Path, default=Path("checkpoints"))
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--updates", type=int, default=TrainConfig.updates)
+    parser.add_argument("--lr-total-updates", type=int,
+                        help="Cosine schedule horizon (defaults to --updates or 512 for a hot canary)")
     parser.add_argument("--seq-len-stage1", type=int)
     parser.add_argument("--seq-len-stage2", type=int)
     parser.add_argument("--stage1-end-update", type=int, default=TrainConfig.stage1_end_update)
@@ -285,6 +287,10 @@ def _parse_args(argv):
     )
     if cfg.updates < 1 or cfg.global_tokens_per_update < 1 or cfg.stage1_end_update < 0:
         parser.error("updates and token budget must be positive, and stage 1 end must be non-negative")
+    if args.lr_total_updates is None:
+        args.lr_total_updates = TrainConfig.updates if args.hot_canary else cfg.updates
+    if args.lr_total_updates < cfg.updates:
+        parser.error("--lr-total-updates must cover all requested updates")
     for length in {_length(cfg, 1), _length(cfg, cfg.updates)}:
         if length < 1 or cfg.global_tokens_per_update % length:
             parser.error("each active sequence length must divide --global-tokens-per-update")
@@ -313,8 +319,9 @@ def main(argv=None):
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.ckpt_dir.mkdir(parents=True, exist_ok=True)
-    opt_path = args.ckpt_dir / f"{args.slot_id}.opt.pt"
-    final_path = args.ckpt_dir / f"{args.slot_id}_final_model.pt"
+    run_id = f"canary_{args.arm}_s{args.seed}" if args.hot_canary else args.slot_id
+    opt_path = args.ckpt_dir / f"{run_id}.opt.pt"
+    final_path = args.ckpt_dir / f"{run_id}_final_model.pt"
     cfg = replace(ModelConfig.tiny() if args.tiny else ModelConfig(),
                   grad_checkpoint_upper=args.grad_checkpoint_upper)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -346,15 +353,25 @@ def main(argv=None):
             raise ValueError("Only the total update count may change on resume")
         if saved["step"] > train_cfg.updates:
             raise ValueError("Checkpoint already exceeds the requested update count")
+        meta = saved["train_meta"]
+        if meta["hot_canary"] != args.hot_canary:
+            raise ValueError("Cannot switch between a diagnostic canary and a registered run on resume")
+        saved_horizon = meta.get("planned_total_updates", meta["updates"])
+        if saved["step"] > train_cfg.warmup_updates and saved_horizon != args.lr_total_updates:
+            raise ValueError("Cannot change --lr-total-updates after cosine decay has started")
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
-        meta = saved["train_meta"]
         _restore_rng(saved["rng"], device)
         del saved
-    meta.update(updates=train_cfg.updates, precision="bf16" if bf16 else "fp32")
+    meta.update(updates=train_cfg.updates, planned_total_updates=args.lr_total_updates,
+                is_diagnostic_canary=args.hot_canary, precision="bf16" if bf16 else "fp32")
     model.train()
 
     def checkpoint(step):
+        meta["projected_full_gpu_h"] = (
+            args.lr_total_updates * train_cfg.global_tokens_per_update
+            / (meta["final_32_tokens_per_sec"] * 3600)
+        )
         state = {
             "model": model.state_dict(), "step": step, "elapsed_sec": meta["train_wall_sec"],
             "train_meta": meta, "arm": args.arm, "seed": args.seed, "slot_id": args.slot_id,
@@ -372,8 +389,9 @@ def main(argv=None):
             model, cfg, args.data_dir, args.seed, args.arm, args.slot_id, meta,
             allow_synthetic_text=args.tiny and not args.data_dir, quick_smoke=args.tiny,
         )
-        name = args.slot_id if final else f"{args.slot_id}_step_{step}"
-        _atomic_save(args.out_dir / f"{name}_result.json", result)
+        name = run_id if final else f"{run_id}_step_{step}"
+        filename = f"{name}.json" if args.hot_canary else f"{name}_result.json"
+        _atomic_save(args.out_dir / filename, result)
         if final and not args.keep_opt_ckpt:
             opt_path.unlink()
         model.train()
@@ -389,7 +407,8 @@ def main(argv=None):
         n = train_cfg.global_tokens_per_update // length
         samples = [mixer.next_sample(seq_len=length, step=meta["samples_seen"] + i) for i in range(n)]
         diagnose = step in DIAGNOSTIC_STEPS or step == train_cfg.updates
-        row, report = _update(model, optimizer, samples, step, train_cfg, device, bf16, diagnose)
+        lr = learning_rate(step, train_cfg, args.lr_total_updates)
+        row, report = _update(model, optimizer, samples, step, train_cfg, device, bf16, diagnose, lr)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         seconds = time.perf_counter() - start

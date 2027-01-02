@@ -118,8 +118,8 @@ def adapters(monkeypatch):
         return [_sample("f1_binding", i, depth=1, layout="isolated_access")
                 for i in range(n_families)]
 
-    def f2(split, n_families, cfg, seed):
-        return [_sample("f2_interference", i, condition=f"M{m}")
+    def f2(split, n_families, cfg, seed, retrieval_controlled=False):
+        return [_sample("f2_interference", i, condition=f"M{m}", retrieval_controlled=retrieval_controlled)
                 for i in range(n_families) for m in range(1, 8)]
 
     def f3(split, n_families, tier, cfg, seed):
@@ -201,6 +201,37 @@ def test_train_resume_and_opt_cleanup(adapters, tmp_path, capsys, monkeypatch):
         train.main([*args, "--updates", "1"])
 
 
+def test_cosine_horizon_and_canary_budget(adapters, tmp_path, monkeypatch):
+    # Keep the real optimizer and checkpoint loop, with a scalar loss per update.
+    def loss(model, sample, force_expansion):
+        key = "text" if sample.kind == "text" else "synth_ntp"
+        return {key: model.weights[0, 0].square()}, {}
+
+    monkeypatch.setattr(train, "_loss_sums", loss)
+    args = ["--tiny", "--slot-id", "slot_08", "--out-dir", str(tmp_path),
+            "--ckpt-dir", str(tmp_path), "--global-tokens-per-update", "8",
+            "--seq-len-stage1", "8", "--seq-len-stage2", "8"]
+    early = train.main([*args, "--updates", "96", "--lr-total-updates", "512", "--keep-opt-ckpt"])
+    opt = tmp_path / "slot_08.opt.pt"
+    with pytest.raises(ValueError, match="--lr-total-updates"):
+        train.main([*args, "--updates", "256", "--resume-from", str(opt)])
+    full = train.main([*args, "--updates", "512", "--keep-opt-ckpt"])
+    lr96 = full["train_meta"]["updates_log"][95]["lr"]
+    assert lr96 == train.learning_rate(96, TrainConfig())
+    assert early["train_meta"]["updates_log"][-1]["lr"] == lr96
+    assert early["planned_total_updates"] == 512
+
+    train.main([*args, "--hot-canary"])
+    canary = json.loads((tmp_path / "canary_c4_rtr_s501.json").read_text())
+    assert canary["is_diagnostic_canary"] is True and canary["planned_total_updates"] == 512
+    meta = canary["train_meta"]
+    assert meta["step"] == 96 and meta["updates_log"][-1]["lr"] == lr96
+    assert canary["projected_full_gpu_h"] == 512 * 8 / (meta["final_32_tokens_per_sec"] * 3600)
+    assert json.loads((tmp_path / "slot_08_result.json").read_text())["train_meta"]["step"] == 512
+    assert torch.load(opt, weights_only=True)["step"] == 512
+    assert torch.load(tmp_path / "slot_08_final_model.pt", weights_only=True)["step"] == 512
+
+
 def test_eval_schema_and_oom_safety(adapters):
     model = _Model()
     result = evaluate.evaluate_model(
@@ -254,6 +285,7 @@ def _slot_result(slot, ordinary_correct=16):
     competing = {"c4_rtr": 31, "c1_diff": 24, "c1_sparse": ordinary_correct}.get(arm, 16)
     return {
         "slot_id": slot.slot_id, "seed": slot.seed, "arm": arm,
+        "eval_benchmark_seed": evaluate.EVAL_BENCHMARK_SEED,
         "gate_g0_causality": {"pass": True}, "gate_g1_replay": {"pass": True},
         "lm_eval": {
             "fineweb_val_ppl": math.exp(loss), "boundary_nll": {"0-3": loss},

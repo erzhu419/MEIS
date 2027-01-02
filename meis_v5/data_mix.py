@@ -63,7 +63,6 @@ class RegimeSDataMixer:
         starts = self._starts[split]
         cycles, pos = np.divmod(np.arange(offset, offset + seq_len + 1), len(tokens))
         doc = np.searchsorted(starts, pos, side="right") - 1
-        boundary = (pos[:-1] - starts[doc[:-1]]) % self.cfg.chunk_size
         doc += cycles * len(starts)
         window = tokens[pos].astype(np.int64)
         if window.max() >= self.cfg.vocab_size:
@@ -73,7 +72,8 @@ class RegimeSDataMixer:
         return BatchSample(
             kind="text", input_ids=torch.from_numpy(window[None, :-1]),
             target_ids=torch.from_numpy(targets[None, :]),
-            doc_ids=torch.from_numpy(doc[None, :-1]), boundary_pos=torch.from_numpy(boundary[None, :]),
+            doc_ids=torch.from_numpy(doc[None, :-1]),
+            boundary_pos=torch.arange(seq_len).unsqueeze(0) % self.cfg.chunk_size,
             meta={"split": split, "offset": offset},
         )
 

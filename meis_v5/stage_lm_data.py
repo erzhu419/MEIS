@@ -8,8 +8,10 @@ import json
 import os
 import sys
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import closing
 from itertools import chain
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
@@ -31,7 +33,7 @@ def split_fineweb_documents(rows: Iterable[Document]) -> Iterator[tuple[str, str
     seen = set()
     for index, row in enumerate(rows):
         text = row if isinstance(row, str) else row["text"]
-        key = text if isinstance(row, str) else row.get("id") or text
+        key = text if isinstance(row, str) else row.get("id") or row.get("url") or text
         if key in seen or not text.strip():
             continue
         seen.add(key)
@@ -191,13 +193,37 @@ class _FetchError(RuntimeError):
     """Network errors can occur both while opening and while iterating a stream."""
 
 
-def _stream(source: dict) -> Iterator[dict]:
-    from datasets import load_dataset
+def _parquet_rows(path: str | Path) -> Iterator[dict]:
+    """Read bounded batches across row groups, projecting only text and document IDs."""
+    from pyarrow.parquet import ParquetFile
 
+    with ParquetFile(path) as shard:
+        columns = ["text", *(name for name in ("id", "url") if name in shard.schema_arrow.names)]
+        for batch in shard.iter_batches(batch_size=1024, columns=columns):
+            yield from batch.to_pylist()
+
+
+def _stream(source: dict) -> Iterator[dict]:
+    from huggingface_hub import HfApi, hf_hub_download
+
+    if source == SOURCES["fineweb"]:
+        folder, pattern = "sample/10BT", "*.parquet"
+    else:
+        folder, pattern = source["name"], f"{source['split']}-*.parquet"
     try:
-        yield from load_dataset(
-            source["repo"], name=source["name"], split=source["split"], streaming=True
+        entries = HfApi().list_repo_tree(
+            repo_id=source["repo"], repo_type="dataset", path_in_repo=folder
         )
+        files = sorted(entry.path for entry in entries if Path(entry.path).match(pattern))
+        if not files:
+            raise FileNotFoundError(f"No shards matching {folder}/{pattern}")
+        for filename in files:
+            # Removing the private cache also removes the Hub's underlying shard blob.
+            with TemporaryDirectory(prefix="meis-parquet-") as cache:
+                path = hf_hub_download(
+                    repo_id=source["repo"], repo_type="dataset", filename=filename, cache_dir=cache
+                )
+                yield from _parquet_rows(path)
     except Exception as exc:
         raise _FetchError(f"Could not stream {source['repo']} ({source['split']}): {exc}") from exc
 
@@ -227,17 +253,16 @@ def main() -> None:
     parser.add_argument("--skip-existing", action="store_true")
     args = parser.parse_args()
     try:
-        manifest = stage_from_documents(
-            fineweb=_stream(SOURCES["fineweb"]),
-            wikitext=_wiki_articles(_stream(SOURCES["wikitext"])),
-            sources=SOURCES,
-            **vars(args),
-        )
+        # A token budget can stop either stream mid-shard. Close both before any retry.
+        with closing(_stream(SOURCES["fineweb"])) as fineweb, closing(_stream(SOURCES["wikitext"])) as wiki:
+            manifest = stage_from_documents(
+                fineweb=fineweb, wikitext=_wiki_articles(wiki), sources=SOURCES, **vars(args)
+            )
     except _FetchError as exc:
         if os.environ.get("HF_ENDPOINT") == MIRROR:
             raise
         print(f"{exc}\nRetrying with HF_ENDPOINT={MIRROR}", file=sys.stderr, flush=True)
-        # The Hub and datasets both cache endpoint constants at import time.
+        # The Hub caches its endpoint at import time.
         argv = [sys.executable, "-m", "meis_v5.stage_lm_data", *sys.argv[1:]]
         os.execve(sys.executable, argv, {**os.environ, "HF_ENDPOINT": MIRROR})
     print(json.dumps(manifest, indent=2, sort_keys=True))

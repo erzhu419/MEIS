@@ -122,12 +122,14 @@ def make_f2_sample(
 
 
 def generate_f2_eval_set(
-    split: str, n_families: int, cfg: ModelConfig, seed: int
+    split: str, n_families: int, cfg: ModelConfig, seed: int, *,
+    retrieval_controlled: bool = False,
 ) -> list[BatchSample]:
     """Return all seven paired conditions for each parent family."""
     return [
         make_f2_sample(
-            seed, split=split, condition=condition, family_index=i, chunk_size=cfg.chunk_size
+            seed, split=split, condition=condition, family_index=i, chunk_size=cfg.chunk_size,
+            retrieval_controlled=retrieval_controlled,
         )
         for i in family_indices(split, n_families)
         for condition in CONDITIONS

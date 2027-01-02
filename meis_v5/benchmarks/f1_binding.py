@@ -61,15 +61,16 @@ def make_f1_sample(
 
     # Fill the remaining address space with unrelated bindings and terminals.
     keys = [path[-1], links[1 - links.index(path[-1])]]
-    n_terminals = 16 - max(8, len(edges))
+    n_terminals = 16
     keys.extend(next(addresses) for _ in range(n_terminals - 2))
     while len(edges) < 8:
         edges.append((_SHARED, next(addresses), _LINK, rng.choice(keys[2:])))
     entities = [active, alternate] + rng.sample(
         [i for i in range(32, 96) if i not in pair], n_terminals - 2
     )
-    epochs = [recent, 1 - recent] + [rng.randrange(2) for _ in range(14)]
-    codes = draw_codes(rng, 16)
+    count = n_terminals + len(edges)
+    epochs = [recent, 1 - recent] + [rng.randrange(2) for _ in range(count - 2)]
+    codes = draw_codes(rng, count)
     # Balance the winning code's lexical rank independently of its ID rank.
     codes[:2] = sorted(codes[:2], reverse=bool(swap ^ pair_rng.randrange(2)))
     records = []
@@ -91,16 +92,18 @@ def make_f1_sample(
             payload_token_ids=codes[i], is_binding_header=True,
         ))
 
-    # A random matching of the slots covers each target position once in 16
-    # parents. Reverse the entire display for the paired reordered probe.
-    slots = random.Random(f"{block}:slots:{index // 16}").sample(range(16), 16)
-    offset = 2 * (cell % 8)
+    # Parents eight apart flip display order on the same pair of slots.
+    # Deal each physical position once per matching, including binding slots.
+    pair_number = 8 * (index // 16) + index % 8
+    matching, pair_index = divmod(pair_number, count // 2)
+    slots = random.Random(f"f1:{split}:{base}:slots:{matching}").sample(range(count), count)
+    offset = 2 * pair_index
     positions = sorted(slots[offset:offset + 2], reverse=bool(display))
-    others = [p for p in range(16) if p not in positions]
+    others = [p for p in range(count) if p not in positions]
     rng.shuffle(others)
     order = positions + others
     if layout == "reord":
-        order = [15 - p for p in order]
+        order = [count - 1 - p for p in order]
     display_records = tuple(sorted(
         (replace(r, physical_pos=p) for r, p in zip(records, order)),
         key=lambda r: r.physical_pos,
@@ -109,11 +112,15 @@ def make_f1_sample(
     binding = next(r for r in records if r.header_token_ids[:3] == query)
     target = records[0]
     memory = MemoryContext(
-        records=display_records, eligible_mask=(True,) * 16,
+        records=display_records, eligible_mask=(True,) * count,
         valid_binding_ids=(binding.record_id,), valid_terminal_ids=(target.record_id,),
         valid_paths=((binding.record_id, target.record_id),),
-        pass1_candidate_indices=tuple(r.physical_pos for r in display_records
-                                      if r.is_binding_header and r.entity_id == str(source)),
+        # At depth four, the two other-scope roots would displace live links
+        # from the eight-header lookup. The query scope is public.
+        pass1_candidate_indices=tuple(
+            r.physical_pos for r in display_records
+            if r.is_binding_header and (len(edges) <= 8 or int(r.scope_id) in (scope, _SHARED))
+        ),
     )
     return make_sample(
         "f1_binding", family_id, memory, query, target.payload_token_ids,
@@ -145,10 +152,19 @@ def make_f1_isolated_access_sample(
         binding_key=str(j), support_node="resolver", header_token_ids=(32, 16 + j),
         payload_token_ids=(), is_binding_header=True,
     )
+    bindings = [resolver]
+    for i in range(1, 8):
+        key = rng.randrange(16)
+        bindings.append(replace(
+            resolver, record_id=f"b{i}", support_node=f"b{i}", entity_id=f"index{i}",
+            binding_key=str(key), header_token_ids=(32 + i, 16 + key),
+        ))
+    rng.shuffle(bindings)
+    bindings = tuple(replace(r, physical_pos=i) for i, r in enumerate(bindings))
     terminals = tuple(
         StructuredRecord(
             record_id=f"r{i}", role="terminal", canonical_role="value", scope_id="0",
-            entity_id=str(i), relation="value", epoch=0, physical_pos=i + 1,
+            entity_id=str(i), relation="value", epoch=0, physical_pos=i + len(bindings),
             binding_key=str(i), support_node=f"r{i}", header_token_ids=(16 + i,),
             payload_token_ids=(256 + rng.randrange(16),), is_terminal_record=True,
         )
@@ -156,8 +172,8 @@ def make_f1_isolated_access_sample(
     )
     target = terminals[j]
     memory = MemoryContext(
-        records=(resolver, *terminals), eligible_mask=(True,) * 17,
-        pass1_candidate_indices=(0,), valid_binding_ids=("resolver",),
+        records=bindings + terminals, eligible_mask=(True,) * (len(bindings) + len(terminals)),
+        pass1_candidate_indices=tuple(range(len(bindings))), valid_binding_ids=("resolver",),
         valid_terminal_ids=(target.record_id,), valid_paths=(("resolver", target.record_id),),
         isolate_query_segment=True,
     )

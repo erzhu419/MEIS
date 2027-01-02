@@ -56,6 +56,17 @@ def _check_records(records):
     assert all(256 <= token < ModelConfig.tiny().vocab_size for token in payloads)
 
 
+def _check_f1_directory(memory):
+    records = memory.records
+    _check_records(records)
+    bindings = [records[i] for i in memory.pass1_candidate_indices if memory.eligible_mask[i]]
+    terminals = [r for r, live in zip(records, memory.eligible_mask) if live and r.is_terminal_record]
+    assert len(records) >= 24 and len(bindings) >= 8 and len(terminals) == 16
+    assert all(r.is_binding_header and not r.is_terminal_record for r in bindings)
+    assert sum(r.record_id in memory.valid_binding_ids for r in bindings) == 1
+    return bindings, terminals
+
+
 def test_f1_counterbalance_and_no_dag_shortcut():
     _check_splits("f1", make_f1_sample)
     cells, edges, slots, rank = Counter(), Counter(), Counter(), Counter()
@@ -63,8 +74,8 @@ def test_f1_counterbalance_and_no_dag_shortcut():
     assert len(samples) == 3 * 512
     for sample in samples:
         records, m = sample.memory.records, sample.meta
-        assert sample.kind == "f1_binding" and len(records) == 16
-        _check_records(records)
+        assert sample.kind == "f1_binding"
+        _check_f1_directory(sample.memory)
         assert all(len(r.payload_token_ids) == 4 for r in records)
         # Resolve from the public query and headers alone, including the deeper hops.
         start = sample.memory.query_start_idx
@@ -92,7 +103,8 @@ def test_f1_counterbalance_and_no_dag_shortcut():
         rank[terminal.payload_token_ids > other.payload_token_ids] += 1
 
     assert cells == Counter({cell: 4 for cell in product(range(2), repeat=7)})
-    assert slots == Counter({i: 32 for i in range(16)})
+    assert set(slots) == set(range(24))
+    assert max(slots.values()) - min(slots.values()) == 1
     assert rank == {False: 256, True: 256}
     # Every edge has its reverse with the same weight. Every total order scores 50%.
     assert all(a != b and edges[b, a] == count for (a, b), count in edges.items())
@@ -116,9 +128,10 @@ def test_f1_isolated_access_ceiling():
     for seed in range(4096):
         sample = make_f1_isolated_access_sample(seed, split="train", chunk_size=16)
         memory = sample.memory
-        resolver, *terminals = memory.records
-        assert memory.isolate_query_segment and memory.pass1_candidate_indices == (0,)
-        assert len(terminals) == 16 and all(memory.eligible_mask)
+        bindings, terminals = _check_f1_directory(memory)
+        resolver, = [r for r in bindings if r.header_token_ids[0] == 32]
+        assert memory.isolate_query_segment and all(memory.eligible_mask)
+        assert torch.equal(sample.boundary_pos, torch.arange(sample.input_ids.size(1))[None] % 16)
         assert sample.input_ids[0, memory.query_start_idx:].tolist() == [QUERY_SEP_ID, 32, ANS_ID]
         assert sample.doc_ids[0, memory.query_start_idx - 1] != sample.doc_ids[0, memory.query_start_idx]
         j = int(resolver.binding_key)
@@ -243,6 +256,7 @@ def test_data_mix_proportions_and_boundary_pos(tmp_path):
         counts[sample.kind] += 1
         assert sample.input_ids.shape == sample.target_ids.shape == (1, 64)
         assert sample.doc_ids.shape == sample.boundary_pos.shape == (1, 64)
+        assert torch.equal(sample.boundary_pos, torch.arange(64)[None] % cfg.chunk_size)
         if sample.kind != "text":
             assert _answer(sample)
         assert sample.input_ids.max() < cfg.vocab_size
@@ -262,7 +276,7 @@ def test_data_mix_proportions_and_boundary_pos(tmp_path):
         assert first.input_ids.tolist() == [ids[:64]]
         assert first.target_ids.tolist() == [ids[1:65]]
         assert first.boundary_pos.tolist() == [list(range(64))]
-        assert second.boundary_pos.tolist() == [list(range(8)) + list(range(3)) + list(range(53))]
+        assert second.boundary_pos.tolist() == [list(range(64))]
         assert second.doc_ids.tolist() == [[0] * 8 + [1] * 3 + [2] * 53]
         assert second.target_ids[0, 6:11].tolist() == [DOC_SEP_ID, -100, 202, EOS_ID, -100]
     offset = 0
