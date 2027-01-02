@@ -1,0 +1,451 @@
+"""Regime S evaluation on held-out text and paired structured worlds."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from dataclasses import replace
+from pathlib import Path
+from statistics import mean
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from .config import REC_VAL_ID, ModelConfig, TrainConfig
+from .contracts import BatchSample, ForwardOutput
+
+
+def to_device(sample: BatchSample, device: torch.device) -> BatchSample:
+    """Move tensor fields, leaving host-side records and graph metadata intact."""
+    return replace(sample, **{
+        key: value.to(device) for key, value in vars(sample).items()
+        if isinstance(value, torch.Tensor)
+    })
+
+
+def counterfactual(sample: BatchSample) -> BatchSample:
+    return replace(
+        sample,
+        input_ids=sample.input_ids if sample.cf_input_ids is None else sample.cf_input_ids,
+        memory=sample.cf_memory or sample.memory,
+        cf_input_ids=None, cf_memory=None, cf_preserves_answer=False,
+    )
+
+
+class _Families:
+    """Count a trajectory or a matched set once, requiring every decision."""
+
+    def __init__(self):
+        self.passed: dict[str, bool] = {}
+
+    def add(self, sample: BatchSample, passed: bool):
+        key = sample.family_id
+        self.passed[key] = self.passed.get(key, True) and bool(passed)
+
+    def cell(self):
+        values = list(self.passed.values())
+        return {"acc": mean(values) if values else None,
+                "family_ids": list(self.passed), "per_family": values}
+
+
+_BUCKETS = ((0, 3), (4, 7), (8, 15), (16, 31), (32, 63))
+
+
+def _boundary_means(sums, counts):
+    return {f"{lo}-{hi}": total / count if count else None
+            for (lo, hi), total, count in zip(_BUCKETS, sums, counts)}
+
+
+def _text_eval(model, mixer, cfg, device, seq_len, n_batches):
+    result = {}
+    totals = torch.zeros(2, len(_BUCKETS), dtype=torch.float64)
+    first = None
+    for split in ("fineweb_val", "wikitext103_val"):
+        rows = []
+        stats = torch.zeros_like(totals)
+        for i, batch in enumerate(mixer.get_val_text_batches(split, seq_len, n_batches)):
+            sample = to_device(batch, device)
+            if first is None:
+                first = sample
+            logits = model.forward_sample(sample).logits
+            losses = F.cross_entropy(
+                logits.flatten(0, 1), sample.target_ids.flatten(), reduction="none",
+            ).view_as(sample.target_ids)
+            valid = sample.target_ids != -100
+            pos = sample.boundary_pos
+            if pos is None:
+                pos = torch.arange(seq_len, device=device) % cfg.chunk_size
+            rows.append({"family_id": batch.family_id or f"{split}_{i}",
+                         "nll_sum": losses.sum().item(), "tokens": valid.sum().item()})
+            for j, (lo, hi) in enumerate(_BUCKETS):
+                mask = valid & (pos >= lo) & (pos <= hi)
+                stats[0, j] += losses[mask].sum().item()
+                stats[1, j] += mask.sum().item()
+            del logits
+        loss = sum(r["nll_sum"] for r in rows) / sum(r["tokens"] for r in rows)
+        result[f"{split}_loss"] = loss
+        result[f"{split}_ppl"] = math.exp(loss)
+        result[f"{split}_batches"] = rows
+        result[f"{split}_boundary_nll"] = _boundary_means(*stats.tolist())
+        totals += stats
+    result["boundary_nll"] = _boundary_means(*totals.tolist())
+    return result, first
+
+
+def _causality(model, cfg, text):
+    """Perturb the future within one document, then the preceding document."""
+    ids = text.input_ids[:, :2 * cfg.chunk_size]
+    # Place the document cut inside a chunk to exercise both encoder and upper masks.
+    mid = ids.size(1) // 2 - 1
+    changed = (ids + 1) % cfg.vocab_size
+    docs = torch.zeros_like(ids)
+    probe = BatchSample("text", ids, ids, doc_ids=docs)
+    base = model.forward_sample(probe).logits
+    future = torch.cat((ids[:, :mid], changed[:, mid:]), dim=1)
+    other = model.forward_sample(replace(probe, input_ids=future)).logits
+    future_diff = (base[:, :mid] - other[:, :mid]).abs().max().item()
+    docs[:, :mid] = 1
+    base = model.forward_sample(probe).logits
+    past = torch.cat((changed[:, :mid], ids[:, mid:]), dim=1)
+    other = model.forward_sample(replace(probe, input_ids=past)).logits
+    doc_diff = (base[:, mid:] - other[:, mid:]).abs().max().item()
+    return {"future_max_abs_diff": future_diff, "cross_doc_max_abs_diff": doc_diff,
+            "pass": future_diff == doc_diff == 0}
+
+
+def _replay(model, samples, bf16):
+    total = peak = count = 0
+    for sample in samples:
+        original = model.forward_sample(sample).logits
+        replay = model.forward_sample(sample, replay_raw_ids=True).logits
+        diff = (original.float() - replay.float()).abs()
+        peak = max(diff.max().item(), peak)
+        total += diff.sum().item()
+        count += diff.numel()
+        del original, replay, diff
+    tolerance = 5e-3 if bf16 else 1e-5
+    return {"max_abs_diff": peak, "mean_abs_diff": total / count,
+            "tolerance": tolerance, "pass": peak < tolerance}
+
+
+def _payload_probe(model, sample, g0):
+    """Intervene on every unselected value in the isolated reader's archive."""
+    out = model.forward_sample(sample)
+    records = list(sample.memory.records)
+    raw = sample.input_ids.clone()
+    markers = (raw[0] == REC_VAL_ID).nonzero().flatten().tolist()
+    changed = 0
+    for i, record in enumerate(records):
+        if i not in out.selected_terminal_indices and record.is_terminal_record:
+            ids = tuple(256 + (x - 255) % 16 for x in record.payload_token_ids)
+            records[i] = replace(record, payload_token_ids=ids)
+            if len(markers) == len(records):
+                start = markers[i] + 1
+                raw[0, start:start + len(ids)] = raw.new_tensor(ids)
+            changed += 1
+    if not changed:
+        g0["pass"] = None if g0["pass"] else False
+        return
+    twin = replace(sample, input_ids=raw, memory=replace(sample.memory, records=tuple(records)))
+    other = model.forward_sample(twin)
+    diff = (out.logits[sample.answer_mask] - other.logits[sample.answer_mask]).abs().max().item()
+    g0["rejected_payload_max_abs_diff"] = diff
+    g0["pass"] &= diff == 0 and out.selected_terminal_indices == other.selected_terminal_indices
+
+
+def _answers(model, sample, *, decode=False, **options) -> tuple[list[int], list[int], ForwardOutput]:
+    """Greedy EM can use all gold prefixes in one causal pass.
+
+    The first mismatch already disproves EM. For invariance even two wrong
+    answers must be compared, so feed back each generated token in that case.
+    """
+    mask = sample.answer_mask & (sample.target_ids != -100)
+    gold = sample.target_ids[mask].tolist()
+    if not gold:
+        raise ValueError(f"Missing answer in {sample.family_id}")
+    output = model.forward_sample(sample, **options)
+    if not decode:
+        predicted = output.logits[mask].argmax(-1).tolist()
+    else:
+        positions = mask[0].nonzero().flatten().tolist()
+        ids = sample.input_ids.clone()
+        predicted = []
+        for i, pos in enumerate(positions):
+            if i:
+                ids[0, positions[i - 1] + 1] = predicted[-1]
+                output = model.forward_sample(replace(sample, input_ids=ids), **options)
+            predicted.append(output.logits[0, pos].argmax().item())
+    return predicted, gold, output
+
+
+def _ablate(model, sample, name, cells):
+    opts = {"payload_budget": 2} if name == "payload_budget_2" else {"ablation": name}
+    predicted, gold, _ = _answers(model, sample, **opts)
+    cells[name].add(sample, predicted == gold)
+
+
+def _binding(model, device, args, ablations):
+    from .benchmarks.f1_binding import (
+        generate_f1_eval_set, make_f1_isolated_access_set, simultaneous_access_ceiling,
+    )
+
+    cells = {k: _Families() for k in (
+        "std", "reord", "depth3_4", "isolated_access", "no_binding_isolated"
+    )}
+    for batch in generate_f1_eval_set(**args):
+        sample = to_device(batch, device)
+        key = "depth3_4" if sample.meta["depth"] >= 3 else sample.meta["layout"]
+        predicted, gold, _ = _answers(model, sample)
+        cells[key].add(sample, predicted == gold)
+        if key == "std":
+            _ablate(model, sample, "no_binding", ablations)
+            _ablate(model, sample, "oracle_route", ablations)
+    isolated = make_f1_isolated_access_set(**args)
+    for batch in isolated:
+        sample = to_device(batch, device)
+        predicted, gold, _ = _answers(model, sample)
+        cells["isolated_access"].add(sample, predicted == gold)
+        predicted, gold, _ = _answers(model, sample, ablation="no_binding")
+        cells["no_binding_isolated"].add(sample, predicted == gold)
+    result = {k: v.cell() for k, v in cells.items()}
+    result["no_binding"] = ablations["no_binding"].cell()
+    ceiling = simultaneous_access_ceiling()
+    acc = result["isolated_access"]["acc"]
+    result["isolated_access"].update(ceiling=ceiling, excess_over_ceiling=acc - ceiling)
+    return result, to_device(isolated[0], device)
+
+
+def _interference(model, device, args, ablations):
+    from .benchmarks.f2_interference import generate_f2_eval_set
+
+    cells = {f"M{i}": _Families() for i in range(1, 8)}
+    original = {k: _Families() for k in ("M6", "M7")}
+    sensitivity, lambdas = [], []
+    for batch in generate_f2_eval_set(**args):
+        sample = to_device(batch, device)
+        key = sample.meta["condition"]
+        predicted, gold, out = _answers(model, sample, decode=key == "M6")
+        correct = predicted == gold
+        if out.distractor_sensitivity is not None:
+            sensitivity.append(out.distractor_sensitivity.float().mean().item())
+        if out.diff_lambda is not None:
+            lambdas.append(float(out.diff_lambda))
+        if key == "M4":
+            _ablate(model, sample, "force_k16", ablations)
+            _ablate(model, sample, "payload_budget_2", ablations)
+        if key in original:
+            original[key].add(sample, correct)
+            twin, _, _ = _answers(model, counterfactual(sample), decode=key == "M6")
+            if key == "M6":
+                correct = predicted == twin
+            else:
+                correct = correct and predicted != twin and twin == list(sample.meta["cf_answer_ids"])
+        cells[key].add(sample, correct)
+    result = {k: v.cell() for k, v in cells.items()}
+    for key, values in original.items():
+        result[key]["original_exact"] = values.cell()
+    result.update(
+        invariance_rate=result["M6"]["acc"], responsiveness_rate=result["M7"]["acc"],
+        D_m=result["M5"]["acc"] - result["M4"]["acc"],
+        distractor_sensitivity=mean(sensitivity) if sensitivity else None,
+        diff_lambda=mean(lambdas) if lambdas else None,
+    )
+    return result
+
+
+def _revision(model, device, args, ablations):
+    from .atms import compute_record_eligibility
+    from .benchmarks.f3_atms_revision import generate_f3_eval_set
+
+    result = {}
+    closure, safe, preserved = _Families(), _Families(), _Families()
+    probes = {k: _Families() for k in ("circular_trap", "surviving_proof", "restoration", "aliasing")}
+    for tier in ("typed", "learned"):
+        decisions = _Families()
+        for batch in generate_f3_eval_set(tier=tier, **args):
+            sample = to_device(batch, device)
+            predicted, gold, out = _answers(model, sample)
+            decisions.add(sample, predicted == gold)
+            if tier != "typed":
+                continue
+            memory = sample.memory
+            expected = tuple(r.is_valid_gt for r in memory.records)
+            actual = compute_record_eligibility(memory.records, memory.graph)
+            closure.add(sample, actual == expected == memory.eligible_mask)
+            safe.add(sample, all(expected[i] for i in out.selected_terminal_indices))
+            case, step = sample.meta["case"], sample.meta["step"]
+            if case == "circular" and step == 2:
+                probes["circular_trap"].add(sample, predicted == gold)
+            elif case == "alternative" and step in (2, 3):
+                probes["surviving_proof"].add(sample, predicted == gold)
+                preserved.add(sample, all(
+                    actual[i] and memory.eligible_mask[i] for i, r in enumerate(memory.records)
+                    if r.record_id in memory.valid_terminal_ids
+                ))
+            elif case == "alternative" and step in (6, 7):
+                probes["restoration"].add(sample, predicted == gold)
+            elif case == "aliasing":
+                probes["aliasing"].add(sample, predicted == gold)
+            for name in ("lww", "no_quarantine", "shuffle_proofs"):
+                _ablate(model, sample, name, ablations)
+        result[f"{tier}_tier"] = decisions.cell()
+    for name, families in probes.items():
+        suffix = "detection_rate" if name == "aliasing" else "pass_rate"
+        result[f"{name}_{suffix}"] = families.cell()["acc"]
+        result[f"{name}_n"] = len(families.passed)
+    for name, families in (("typed_closure", closure), ("stale_exposure", safe),
+                           ("collateral_invalidation", preserved)):
+        suffix = "errors" if name == "typed_closure" else "count"
+        result[f"{name}_{suffix}"] = sum(not ok for ok in families.passed.values())
+        result[f"{name}_n"] = len(families.passed)
+    return result
+
+
+def _capacity(model, device, seed, quick):
+    from .benchmarks.f3_atms_revision import make_c3_capacity_sweep
+
+    groups = {}
+    # With the registered 16,384-bit C3 state, the full sweep crosses chi=1.
+    sizes, alphabet = ([4, 16], 16) if quick else ([16, 64, 256, 512, 1024], 2**32)
+    for i in range(2 if quick else 32):
+        for batch in make_c3_capacity_sweep(sizes, alphabet, seed + i):
+            predicted, gold, out = _answers(model, to_device(batch, device))
+            key = batch.meta["N"], batch.meta["info_bits"], int(out.state_bits)
+            groups.setdefault(key, []).append(predicted == gold)
+    return [
+        {"N": n, "alphabet_size": alphabet, "info_bits": info,
+         "state_bits": bits, "chi": info / bits if bits else None,
+         "acc": mean(matches), "n_queries": len(matches)}
+        for (n, info, bits), matches in groups.items()
+    ]
+
+
+def _long_probe(model, mixer, length, device):
+    """Measure a full-length forward without document splits shortening the context."""
+    try:
+        batch, = mixer.get_val_text_batches("fineweb_val", length, 1)
+        probe = to_device(replace(batch, doc_ids=None), device)
+        out = model.forward_sample(probe)
+        return bool(torch.isfinite(out.logits[:, -1]).all())
+    except RuntimeError as exc:
+        if not isinstance(exc, torch.cuda.OutOfMemoryError) and "out of memory" not in str(exc).lower():
+            raise
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return "oom"
+
+
+def _kv_mib(cfg, arm):
+    if arm == "full_causal":
+        positions = cfg.n_layers * 4096
+    elif arm == "swa_256":
+        positions = cfg.n_layers * cfg.upper_sliding_window
+    else:
+        positions = cfg.encoder_layers * cfg.chunk_size + cfg.upper_layers * cfg.upper_sliding_window
+    # K and V at two bytes per element for the registered BF16 comparison.
+    return positions * 2 * cfg.n_kv_heads * cfg.head_dim * 2 / 2**20
+
+
+@torch.inference_mode()
+def evaluate_model(
+    model, cfg: ModelConfig, data_dir, seed, arm, slot_id, train_meta,
+    n_eval_families=512, n_text_batches=16, allow_synthetic_text=False, quick_smoke=False,
+) -> dict[str, Any]:
+    """Evaluate a slot in place and restore its previous training mode."""
+    from .data_mix import RegimeSDataMixer
+
+    if quick_smoke:
+        n_eval_families = min(4, n_eval_families)
+        n_text_batches = min(2, n_text_batches)
+    if min(n_eval_families, n_text_batches) < 1:
+        raise ValueError("Evaluation needs at least one family and one text batch")
+    args = dict(split="eval", n_families=n_eval_families, cfg=cfg, seed=seed)
+    mixer = RegimeSDataMixer(
+        data_dir, cfg, TrainConfig(), seed, allow_synthetic_text_for_unit_test=allow_synthetic_text,
+    )
+    device = next(model.parameters()).device
+    cuda = device.type == "cuda"
+    bf16 = cuda and torch.cuda.is_bf16_supported()
+    panels = {
+        "no_binding": "f1_std", "oracle_route": "f1_std", "force_k16": "M4",
+        "payload_budget_2": "M4", "lww": "typed_tier", "no_quarantine": "typed_tier",
+        "shuffle_proofs": "typed_tier",
+    }
+    ablations = {name: _Families() for name in panels}
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+            length = min(128 if quick_smoke else 4096, cfg.max_seq_len)
+            lm, text = _text_eval(model, mixer, cfg, device, length, n_text_batches)
+            g0 = _causality(model, cfg, text)
+            f1, isolated = _binding(model, device, args, ablations)
+            if arm == "c4_rtr":
+                _payload_probe(model, isolated, g0)
+            g1 = _replay(model, (text, isolated), bf16)
+            g1["applicable"] = arm not in ("full_causal", "swa_256")
+            f2 = _interference(model, device, args, ablations)
+            f3 = _revision(model, device, args, ablations)
+            f3["c3_chi_sweep"] = _capacity(model, device, seed, quick_smoke or cfg.max_seq_len < 4096)
+            long_context = {
+                f"eval_{k}k_ok": _long_probe(model, mixer, k * 1024, device) for k in (16, 32)
+            }
+    finally:
+        model.train(was_training)
+
+    systems = {key: train_meta.get(key) for key in (
+        "train_wall_sec", "final_32_tokens_per_sec", "gpu_model", "gpu_uuid", "peak_temp_c",
+    )}
+    if cuda and not systems["gpu_model"]:
+        systems["gpu_model"] = torch.cuda.get_device_name(device)
+        uuid = getattr(torch.cuda.get_device_properties(device), "uuid", None)
+        systems["gpu_uuid"] = str(uuid) if uuid else None
+    systems.update(
+        params_dict=model.count_params(),
+        state_bits=max(row["state_bits"] for row in f3["c3_chi_sweep"]),
+        local_kv_mib_4k=_kv_mib(cfg, arm),
+        peak_vram_mib=train_meta.get("peak_vram_mib",
+                                    torch.cuda.max_memory_allocated(device) / 2**20 if cuda else 0),
+        **long_context,
+    )
+    return {
+        "slot_id": slot_id, "arm": arm, "seed": seed, "train_meta": train_meta,
+        "lm_eval": lm, "gate_g0_causality": g0, "gate_g1_replay": g1,
+        "f1_binding": f1, "f2_interference": f2, "f3_atms": f3,
+        "ablations": {name: dict(values.cell(), panel=panels[name])
+                      for name, values in ablations.items()},
+        "systems": systems,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", "--ckpt", type=Path, required=True)
+    parser.add_argument("--data-dir")
+    parser.add_argument("--out-dir", type=Path, default=Path("."))
+    parser.add_argument("--out-json", type=Path)
+    parser.add_argument("--n-eval-families", type=int, default=512)
+    parser.add_argument("--n-text-batches", type=int, default=16)
+    parser.add_argument("--quick-smoke", action="store_true")
+    parser.add_argument("--allow-synthetic-text", action="store_true")
+    args = parser.parse_args(argv)
+    from .arms import build_model
+
+    state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    cfg = ModelConfig(**state["cfg"])
+    model = build_model(state["arm"], cfg)
+    model.load_state_dict(state.pop("model"))
+    model.to("cuda" if torch.cuda.is_available() else "cpu")
+    result = evaluate_model(
+        model, cfg, args.data_dir, state["seed"], state["arm"], state["slot_id"], state["train_meta"],
+        args.n_eval_families, args.n_text_batches, args.allow_synthetic_text, args.quick_smoke,
+    )
+    path = args.out_json or args.out_dir / f"{state['slot_id']}_result.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
