@@ -608,11 +608,19 @@ def _capacity(model, device, seed, quick, **options):
     ]
 
 
-def _long_probe(model, mixer, length, device, *, start_offset: int = 0, forbid_wrap: bool = False):
+def _long_probe(model, mixer, length, device, *, start_offset: int = 0, forbid_wrap: bool = False,
+                manifests=None):
     """Measure a full-length forward without document splits shortening the context."""
     try:
         options = dict(start_offset=start_offset, forbid_wrap=forbid_wrap) if start_offset or forbid_wrap else {}
         batch, = mixer.get_val_text_batches("fineweb_val", length, 1, **options)
+        if manifests is not None and hasattr(mixer, "val_span_manifest"):
+            # Use the raw span, including the last target before document masking.
+            span = mixer.val_span_manifest("fineweb_val", length, 1, start_offset=start_offset)
+            manifests[f"{length // 1024}k"] = {
+                "corpus": "fineweb_val", "start_offset": start_offset, "length": length,
+                "end_exclusive": span["end_offset"], "forbid_wrap": forbid_wrap, "sha256": span["sha256"],
+            }
         probe = to_device(replace(batch, doc_ids=None), device)
         out = model.forward_sample(probe)
         return bool(torch.isfinite(out.logits[:, -1]).all())
@@ -725,10 +733,12 @@ def evaluate_model(
                 model, device, eval_benchmark_seed, quick_smoke or cfg.max_seq_len < 4096,
                 **directory_options,
             )
+            if run_long_probes:
+                lm["long_probe_manifests"] = {}
             long_context = {
                 f"eval_{k}k_ok": _long_probe(
                     model, mixer, k * 1024, device, start_offset=(long_probe_offsets or {}).get(k * 1024, 0),
-                    forbid_wrap=forbid_text_wrap,
+                    forbid_wrap=forbid_text_wrap, manifests=lm["long_probe_manifests"],
                 ) if run_long_probes else None
                 for k in (16, 32)
             }

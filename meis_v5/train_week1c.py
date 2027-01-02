@@ -161,8 +161,11 @@ def _parse_args(argv):
     args = parser.parse_args(argv)
     if args.confirm_eval and args.eval_timing_fixture:
         raise ValueError("--confirm-eval cannot be combined with --eval-timing-fixture")
-    if args.confirm_eval and not args.tiny and args.updates != args.lr_total_updates:
-        raise ValueError("--confirm-eval requires the final update of the full training schedule")
+    if args.confirm_eval:
+        if args.updates != args.lr_total_updates:
+            raise ValueError("--confirm-eval requires --updates to equal --lr-total-updates")
+        if not args.tiny and args.updates != 512:
+            raise ValueError("--confirm-eval requires the full 512-update schedule unless --tiny is set")
     if not args.tiny and args.data_dir is None:
         parser.error("--data-dir is required unless --tiny is set")
     if not 1 <= args.updates <= args.lr_total_updates:
@@ -176,11 +179,16 @@ def _evaluate(args, model, slot_id, meta):
     if args.confirm_eval:
         panel = dict(benchmark_split="eval", eval_benchmark_seed=WEEK1C_EVAL_SEED,
                      n_eval_families=512, n_text_batches=16,
-                     text_val_offsets=WEEK1C_CONFIRM_TEXT_OFFSETS)
+                     text_val_offsets=WEEK1C_CONFIRM_TEXT_OFFSETS,
+                     long_probe_offsets=WEEK1C_LONG_PROBE_OFFSETS)
     else:
+        end = args.text_batches * min(4096, model.cfg.max_seq_len) + 1
+        if not args.tiny and end > min(WEEK1C_CONFIRM_TEXT_OFFSETS.values()):
+            raise ValueError("--text-batches would overlap the confirmation text")
         panel = dict(benchmark_split="train", eval_benchmark_seed=WEEK1C_TIMING_SEED,
                      n_eval_families=args.eval_families, n_text_batches=args.text_batches,
                      text_val_offsets={"fineweb_val": 0, "wikitext103_val": 0},
+                     long_probe_offsets={16384: 0, 32768: 0},
                      skip_f1_depth3_4=True,
                      quick_smoke=args.tiny and args.eval_families <= 4 and args.text_batches <= 2)
     if args.tiny and args.data_dir is None:
@@ -190,7 +198,7 @@ def _evaluate(args, model, slot_id, meta):
     return evaluate_model(
         model, model.cfg, args.data_dir, args.seed, model.arm, slot_id, meta,
         config_id=args.config_id, strict_na_unsupported=True, run_long_probes=not args.tiny,
-        forbid_text_wrap=True, long_probe_offsets=WEEK1C_LONG_PROBE_OFFSETS,
+        directory_bf16=(args.config_id in ("A8", "A9", "A10")), forbid_text_wrap=True,
         allow_synthetic_text=args.tiny and args.data_dir is None, **panel,
     )
 

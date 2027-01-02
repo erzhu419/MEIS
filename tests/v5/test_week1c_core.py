@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,7 +16,7 @@ from meis_v5.arms import build_model
 from meis_v5.benchmarks.f1_binding import make_f1_isolated_access_sample
 from meis_v5.benchmarks.f2_interference import make_f2_sample
 from meis_v5.config import (
-    WEEK1C_CONFIGS, WEEK1C_SEEDS, WEEK1C_SLOTS_33, WEEK1C_TIMING_SEED,
+    WEEK1C_CONFIGS, WEEK1C_LONG_PROBE_OFFSETS, WEEK1C_SEEDS, WEEK1C_SLOTS_33, WEEK1C_TIMING_SEED,
     ModelConfig, TrainConfig, build_week1c_cfg, get_week1c_config,
 )
 from meis_v5.data_mix import RegimeSDataMixer
@@ -118,10 +119,10 @@ def test_native_c1_answer_gradients(config_id, device):
     assert not teacher["extras"]["train_used_log_prior"]
 
 
-def _evaluate(model, **options):
+def _evaluate(model, *, run_long_probes=False, **options):
     return evaluate_model(
         model, model.cfg, None, 511, model.arm, "test", {}, n_eval_families=2,
-        n_text_batches=1, quick_smoke=True, allow_synthetic_text=True, run_long_probes=False,
+        n_text_batches=1, quick_smoke=True, allow_synthetic_text=True, run_long_probes=run_long_probes,
         strict_na_unsupported=True, **options,
     )
 
@@ -234,6 +235,46 @@ def test_validation_spans_count_the_last_target():
             mixer.val_span_manifest(*args[:3], start_offset=args[3])
 
 
+def test_long_probe_manifests_include_last_target_even_on_oom(monkeypatch):
+    model = build_model("full_causal", ModelConfig.tiny())
+    forward = model.forward_sample
+
+    def probe_forward(sample, **kwargs):
+        if sample.input_ids.size(1) == 32768:
+            raise torch.cuda.OutOfMemoryError("synthetic CUDA out of memory")
+        if sample.input_ids.size(1) == 16384:
+            return SimpleNamespace(logits=torch.zeros(1, 1, 1))
+        return forward(sample, **kwargs)
+
+    monkeypatch.setattr(model, "forward_sample", probe_forward)
+    size = WEEK1C_LONG_PROBE_OFFSETS[32768] + 32768 + 1
+    result = _evaluate(model, run_long_probes=True, long_probe_offsets=WEEK1C_LONG_PROBE_OFFSETS,
+                       forbid_text_wrap=True, synthetic_val_tokens=size)
+    assert result["systems"]["eval_16k_ok"] is True
+    assert result["systems"]["eval_32k_ok"] == "oom"
+    mixer = RegimeSDataMixer(None, model.cfg, TrainConfig(), EVAL_BENCHMARK_SEED, True,
+                             synthetic_val_tokens=size)
+    for length, start in WEEK1C_LONG_PROBE_OFFSETS.items():
+        span = mixer.val_span_manifest("fineweb_val", length, 1, start_offset=start)
+        assert result["lm_eval"]["long_probe_manifests"][f"{length // 1024}k"] == dict(
+            corpus="fineweb_val", start_offset=start, length=length, end_exclusive=span["end_offset"],
+            forbid_wrap=True, sha256=span["sha256"],
+        )
+
+
+def test_timing_and_confirmation_spans(monkeypatch):
+    model = SimpleNamespace(cfg=ModelConfig(), arm="full_causal")
+    monkeypatch.setattr(runner, "evaluate_model", lambda *args, **kwargs: kwargs)
+    flags = ["--config-id", "A0", "--data-dir", "."]
+    confirm = runner._parse_args([*flags, "--confirm-eval"])
+    assert runner._evaluate(confirm, model, "test", {})["long_probe_offsets"] == WEEK1C_LONG_PROBE_OFFSETS
+    timing = runner._parse_args([*flags, "--eval-timing-fixture", "--text-batches", "31"])
+    assert runner._evaluate(timing, model, "test", {})["long_probe_offsets"] == {16384: 0, 32768: 0}
+    timing.text_batches = 32  # The last target is the first confirmation token.
+    with pytest.raises(ValueError, match="--text-batches"):
+        runner._evaluate(timing, model, "test", {})
+
+
 def test_tiny_validation_fixture_beyond_default_corpus():
     args = runner._parse_args(["--config-id", "A0", "--tiny", "--eval-timing-fixture",
                                "--eval-families", "5", "--text-batches", "3"])
@@ -329,6 +370,7 @@ def test_timing_canary_and_resume(key, tmp_path, monkeypatch):
 
     result, weights = run(tmp_path, 2)
     timing = json.loads((tmp_path / f"{slot}_timing_fixture.json").read_text())
+    assert timing["directory_bf16"] is (key in ("A8", "A9", "A10"))
     assert timing["family_manifest"]["split"] == "train"
     assert timing["eval_benchmark_seed"] == WEEK1C_TIMING_SEED == 202799
     assert timing["f1_binding"]["depth3_4"] == EMPTY
@@ -377,6 +419,11 @@ def test_confirmation_guard_before_training(monkeypatch, tmp_path):
     flags = ["--config-id", "A6", "--updates", "1", "--out-dir", str(tmp_path), "--ckpt-dir", str(tmp_path)]
     with pytest.raises(ValueError):
         runner.main([*flags, "--confirm-eval", "--lr-total-updates", "2", "--data-dir", str(tmp_path)])
+    with pytest.raises(ValueError, match="--lr-total-updates"):
+        runner._parse_args([*flags, "--confirm-eval", "--tiny", "--lr-total-updates", "2"])
+    with pytest.raises(ValueError, match="512"):
+        runner._parse_args(["--config-id", "A6", "--data-dir", str(tmp_path), "--confirm-eval",
+                            "--updates", "96", "--lr-total-updates", "96"])
     with pytest.raises(ValueError):
         runner.main([*flags, "--confirm-eval", "--tiny", "--lr-total-updates", "1", "--eval-timing-fixture"])
     runner.main([*flags, "--tiny", "--lr-total-updates", "1"])
