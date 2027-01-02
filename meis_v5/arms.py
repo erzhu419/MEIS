@@ -556,6 +556,14 @@ class _MemoryReader(nn.Module):
         self, live_phys, t_pos, records, embedding, address, t_limit, *, family_id: str = "",
     ) -> Tensor:
         """Gold-page logit minus the other page's logit for every balanced split."""
+        return self._exhaustive_margins_and_scores(
+            live_phys, t_pos, records, embedding, address, t_limit, family_id=family_id,
+        )[0]
+
+    def _exhaustive_margins_and_scores(
+        self, live_phys, t_pos, records, embedding, address, t_limit, *, family_id: str = "",
+    ) -> tuple[Tensor, Tensor, int]:
+        """Return balanced margins, the underlying key scores and the target in score order."""
         device = embedding.weight.device
         k = self.cfg.page_directory_num_prototypes
         if k > 1:
@@ -576,9 +584,10 @@ class _MemoryReader(nn.Module):
                 g = t_limit // k
                 pair_scores = (self._page_tau() / sqrt(g)) * z[I].sum(dim=-1)
                 page_logits = torch.logsumexp(pair_scores, dim=-1) - log(k)
-                return S[:, t_canon] * (page_logits[:, 0] - page_logits[:, 1])
+                margins = S[:, t_canon] * (page_logits[:, 0] - page_logits[:, 1])
+                return margins, z, t_canon
             delta = (self._page_tau() / sqrt(t_limit)) * (S @ z)
-            return delta * S[:, t_pos]
+            return delta * S[:, t_pos], z, t_pos
 
     def encode_values(
         self, records: list[StructuredRecord], backbone: SharedBackbone, replay: bool,
@@ -866,12 +875,30 @@ class _MemoryReader(nn.Module):
                 live_phys = [i for page in pages for i in page] if exhaustive else []
                 gold_positions = [j for j, i in enumerate(live_phys) if records[i].record_id in targets]
                 if len(live_phys) == 2 * t_limit and len(gold_positions) == 1:
-                    margins = self._exhaustive_margins(
-                        live_phys, gold_positions[0], records, embedding, address, t_limit,
-                        family_id=sample.family_id,
-                    )
+                    w_sing = self.cfg.page_directory_singleton_ce_weight
+                    if w_sing > 0.0:
+                        margins, z_gold, t_canon = self._exhaustive_margins_and_scores(
+                            live_phys, gold_positions[0], records, embedding, address, t_limit,
+                            family_id=sample.family_id,
+                        )
+                    else:
+                        margins = self._exhaustive_margins(
+                            live_phys, gold_positions[0], records, embedding, address, t_limit,
+                            family_id=sample.family_id,
+                        )
                     with torch.autocast(embedding.weight.device.type, enabled=False):
-                        stages["bucket"] = F.softplus(-margins).mean()
+                        loss_exh = F.softplus(-margins.float()).mean()
+                        if w_sing > 0.0:
+                            sing_scale = self.cfg.page_directory_singleton_ce_scale
+                            loss_sing = F.cross_entropy(
+                                (sing_scale * z_gold.float()).unsqueeze(0),
+                                torch.tensor([t_canon], dtype=torch.long, device=z_gold.device),
+                            )
+                            stages["bucket"] = loss_exh + w_sing * loss_sing
+                            extras["dir_exh_softplus"] = float(loss_exh.detach().item())
+                            extras["dir_sing_ce"] = float(loss_sing.detach().item())
+                        else:
+                            stages["bucket"] = loss_exh
                         nat_margins = (
                             margins.detach() if address is conditional else
                             self._exhaustive_margins(

@@ -93,6 +93,8 @@ class ModelConfig:
     page_directory_supervision: str = "single"
     role_specific_matching: bool = False
     page_directory_num_prototypes: int = 1
+    page_directory_singleton_ce_weight: float = 0.0
+    page_directory_singleton_ce_scale: float = 16.0
 
     def __post_init__(self) -> None:
         if self.encoder_layers + self.upper_layers != self.n_layers:
@@ -114,6 +116,14 @@ class ModelConfig:
             raise ValueError("page_directory_train_layout must be sorted or random_balanced")
         if self.page_directory_supervision not in ("single", "exhaustive_balanced"):
             raise ValueError("page_directory_supervision must be single or exhaustive_balanced")
+        if self.page_directory_singleton_ce_weight < 0.0:
+            raise ValueError("page_directory_singleton_ce_weight must be nonnegative")
+        if self.page_directory_singleton_ce_scale <= 0.0:
+            raise ValueError("page_directory_singleton_ce_scale must be positive")
+        if self.page_directory_singleton_ce_weight > 0.0:
+            if (self.page_directory_mode != "norm_additive"
+                    or self.page_directory_supervision != "exhaustive_balanced"):
+                raise ValueError("Singleton CE requires norm_additive mode and exhaustive_balanced supervision")
         if not 0 < self.page_directory_tau_min <= self.page_directory_tau_init <= self.page_directory_tau_max:
             raise ValueError("page directory requires 0 < tau_min <= tau_init <= tau_max")
 
@@ -126,7 +136,8 @@ class ModelConfig:
         )
         v3_fields = ("page_directory_train_layout", "page_directory_supervision", "role_specific_matching")
         v4_fields = ("page_directory_num_prototypes",)
-        for fields in (v2_fields, v3_fields, v4_fields):
+        v5_fields = ("page_directory_singleton_ce_weight", "page_directory_singleton_ce_scale")
+        for fields in (v2_fields, v3_fields, v4_fields, v5_fields):
             if all(config[k] == getattr(ModelConfig, k) for k in fields):
                 for k in fields:
                     del config[k]

@@ -55,7 +55,9 @@ def test_prototype_config_and_checkpoint_schemas():
         assert restored == cfg and restored.page_directory_num_prototypes == 1
         state = build_model("c4_rtr", cfg).state_dict()
         build_model("c4_rtr", restored).load_state_dict(state, strict=True)
-    assert v3.to_dict() == {k: v for k, v in asdict(v3).items() if k != "page_directory_num_prototypes"}
+    assert v3.to_dict() == {k: v for k, v in asdict(v3).items() if k not in {
+        "page_directory_num_prototypes", "page_directory_singleton_ce_weight", "page_directory_singleton_ce_scale",
+    }}
     assert CFG.to_dict() == {**v3.to_dict(), "page_directory_num_prototypes": 4}
     build_model("c4_rtr", CFG).load_state_dict(build_model("c4_rtr", v3).state_dict(), strict=True)
 
